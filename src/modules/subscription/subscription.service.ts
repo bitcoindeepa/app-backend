@@ -45,10 +45,14 @@ export class SubscriptionService {
     order_id: string,
     user_id: string,
     package_id: string,
+    replaces_payhere_sub_id?: string,
   ): Promise<void> {
-    await this.knexService
-      .knex('buy_order')
-      .insert({ order_id, user_id, package_id });
+    await this.knexService.knex('buy_order').insert({
+      order_id,
+      user_id,
+      package_id,
+      replaces_payhere_sub_id: replaces_payhere_sub_id ?? null,
+    });
   }
 
   async getCurrentSubscriptionDetailsForUser(
@@ -160,8 +164,14 @@ export class SubscriptionService {
     }
 
     try {
+      // PayHere has just confirmed the cancel, so both times are now
       await knex('subscription')
-        .update({ is_active: false })
+        .update({
+          is_active: false,
+          ended_at: knex.fn.now(),
+          ended_reason: 'CANCELLED_BY_MEMBER',
+          payhere_cancelled_at: knex.fn.now(),
+        })
         .where('payhere_sub_id', payhere_sub_id);
     } catch (error) {
       // PayHere stopped billing, but the app still shows the plan as active
@@ -170,7 +180,7 @@ export class SubscriptionService {
       );
       await this.telegramLogger.logAlert(
         'Subscription',
-        'Cancelled at PayHere, but marking it inactive here failed. Set subscription.is_active = false.',
+        "Cancelled at PayHere, but marking it inactive here failed. Set is_active = false, ended_at and payhere_cancelled_at = now(), ended_reason = 'CANCELLED_BY_MEMBER'.",
         {
           level: 'stopped',
           title: 'cancelled at PayHere only',

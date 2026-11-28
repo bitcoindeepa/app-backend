@@ -12,6 +12,7 @@ function knexStub(tables: Record<string, Record<string, unknown>[]>) {
         'whereRaw',
         'whereNull',
         'whereNotNull',
+        'whereIn',
         'select',
         'orderBy',
       ]) {
@@ -65,6 +66,43 @@ describe('ReviewReminderService', () => {
     expect(text).toContain('- and 4 more');
     expect(text).not.toContain(longReason);
     expect(details.richHtml).not.toContain('xxxx'.repeat(100));
+  });
+
+  it('lists ended plans PayHere may still bill, with why each ended', async () => {
+    const logAlert = jest.fn().mockResolvedValue(undefined);
+    const service = new ReviewReminderService(
+      knexStub({
+        subscription: [
+          {
+            payhere_sub_id: 'S1',
+            user_id: '111',
+            ended_reason: 'SWITCHED',
+            replaced_by_payhere_sub_id: 'S2',
+          },
+          {
+            payhere_sub_id: 'S3',
+            user_id: '222',
+            ended_reason: 'DUPLICATE',
+            replaced_by_payhere_sub_id: null,
+          },
+        ],
+      }) as never,
+      { setIfAbsent: jest.fn().mockResolvedValue(true) } as never,
+      { logAlert } as never,
+    );
+
+    await service.remind();
+
+    const [, text, details] = logAlert.mock.calls[0] as [
+      string,
+      string,
+      { richHtml: string },
+    ];
+    expect(text).toContain('Ended plans PayHere may still bill');
+    expect(text).toContain('S1: replaced by S2, #UID111');
+    expect(text).toContain('S3: duplicate checkout, #UID222');
+    expect(text).toContain('POST /transaction/payhere-cancel/<id>');
+    expect(details.richHtml).toContain('<td>replaced by S2</td>');
   });
 });
 

@@ -164,6 +164,23 @@ export class TransactionController {
     return this.transactionService.releaseHold(paymentId);
   }
 
+  /**
+   * A switched or duplicate plan whose automatic PayHere cancel failed (it's
+   * in the review reminder): cancel it at PayHere again, or with
+   * ?already_cancelled=true record that someone cancelled it in the portal.
+   */
+  @Post('payhere-cancel/:subId')
+  @UseGuards(AdminKeyGuard)
+  async confirmPayHereCancel(
+    @Param('subId') subId: string,
+    @Query('already_cancelled') alreadyCancelled?: string,
+  ) {
+    return this.transactionService.confirmPayHereCancel(
+      subId,
+      alreadyCancelled === 'true',
+    );
+  }
+
   @Get('list')
   @UseGuards(ConditionalAuthGuard)
   async getUserTransactions(
