@@ -117,6 +117,13 @@ export interface DcaSummary {
   };
   total_balance: number;
   total_lkr: string;
+  /**
+   * Which price `total_lkr` used: `ours` (`getBtcLkrRate()`, like the rest of
+   * the app) or `bot` (the bot's `balance_lkr`, about 1% higher, only while
+   * our price is down or the balance couldn't be read). The app can mark a
+   * `bot` value as approximate.
+   */
+  total_lkr_source: 'ours' | 'bot';
   /** False when the BitcoinDeepa wallet balance couldn't be fetched (total_* are then 0, not real) */
   balance_available: boolean;
   /**
@@ -1877,14 +1884,15 @@ export class TransactionService {
     // the app. The bot's balance_lkr uses another BTC/USD source and the bank
     // USD selling rate (~1% higher), so it's only a fallback while our price
     // is down.
-    const total_lkr =
-      balance_available && rate
-        ? lkrValueOfSats(total_balance, rate.btcLkr)
-        : botLkr;
+    const priced = balance_available && rate;
+    const total_lkr = priced
+      ? lkrValueOfSats(total_balance, rate.btcLkr)
+      : botLkr;
 
     return {
       total_balance,
       total_lkr,
+      total_lkr_source: priced ? 'ours' : 'bot',
       balance_available,
       spendable_balance,
       pot_balance,

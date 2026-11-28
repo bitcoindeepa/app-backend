@@ -292,6 +292,7 @@ describe('wallet summary total_lkr', () => {
     await expect(market(serviceWith())).resolves.toMatchObject({
       total_balance: 152_340,
       total_lkr: '29941.42',
+      total_lkr_source: 'ours',
       balance_available: true,
       current_btc_price: { usd: 59_182, lkr: 19_654_342.2 },
     });
@@ -302,6 +303,7 @@ describe('wallet summary total_lkr', () => {
       total_balance: 152_340,
       // The bot sends '30,342.75': no thousands separators, like our own figure
       total_lkr: '30342.75',
+      total_lkr_source: 'bot',
       current_btc_price: undefined,
     });
   });
