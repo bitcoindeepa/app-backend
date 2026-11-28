@@ -15,6 +15,7 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ### Fixed
 
+- **`updated_at` now moves when a row changes** on `transaction`, `user`, `subscription`, `buy_order`, `package` and `user_bank_account`: a `set_updated_at()` trigger sets it (only when the row actually changed). Before, `transaction`, `user` and `buy_order` never updated it, so `/transaction/latest` returned the creation time. `sell_order` is left out on purpose: its sell timers count from `updated_at` (#148, closes #110)
 - **Wallet total value is priced with our own BTC/LKR** (`GET /transaction/dca-summary` `total_lkr`), like buys, sells and the wallet's current value, instead of the bot's figure (about 1% higher: another BTC/USD source × the bank USD selling rate). The bot's figure is only a fallback while our price is down. `total_lkr` is always a plain 2-dp string (`"29941.42"`, no thousands separators), and the new `total_lkr_source` (`ours` | `bot`) says which price it used (#147)
 
 ## [2.1.0] - 2026-11-26
