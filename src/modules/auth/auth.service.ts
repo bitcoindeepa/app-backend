@@ -4,23 +4,14 @@ import * as crypto from 'crypto';
 import * as dayjs from 'dayjs';
 import type { JWTPayload, JWTVerifyGetKey } from 'jose';
 import { errorMessage } from '../../common/error-message';
+import { importEsm } from '../../common/import-esm';
 
 const TELEGRAM_OIDC_ISSUER = 'https://oauth.telegram.org';
 const TELEGRAM_OIDC_JWKS_URL =
   'https://oauth.telegram.org/.well-known/jwks.json';
 
-// jose is ESM-only. tsc compiles this project to CommonJS and rewrites
-// `await import(...)` into `Promise.resolve().then(() => require(...))` —
-// still a require() under the hood, which throws ERR_REQUIRE_ESM on Node 18
-// (unlike Node 22+, it has no require(esm) support at all). Routing the
-// import through `new Function` hides it from tsc's rewrite so Node executes
-// a real dynamic import() instead.
-// Not eval of user input; this is the standard escape hatch to stop tsc
-// rewriting import() into require().
-// eslint-disable-next-line @typescript-eslint/no-implied-eval
-const importJose = new Function('return import("jose")') as () => Promise<
-  typeof import('jose')
->;
+// jose is ESM-only (see importEsm)
+const importJose = () => importEsm<typeof import('jose')>('jose');
 
 let telegramJwksPromise: Promise<JWTVerifyGetKey> | null = null;
 async function getTelegramJwks(): Promise<JWTVerifyGetKey> {

@@ -74,6 +74,7 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - Automatic user KYC status updates via webhooks: `X-Signature` (HMAC of raw body), `X-Timestamp` must be within 5 minutes; `DIDIT_WEBHOOK_SECRET` required in production
    - Sessions API v3 (`/v3/session/`); late `Not Started`/`In Progress` webhooks never overwrite a final KYC result; `Resubmitted` → `IN_PROGRESS`
    - A `Declined` result posts a Telegram alert (`logAlert('KYC', ...)`) with the reason, each check's warnings from the webhook `decision` (`kyc-issues.util.ts`) and the Didit session id; once per decline (not when the user was already `DECLINED`), best effort (never fails the webhook)
+   - An `In Review` result posts a card to the Lark KYC group (`src/modules/lark/`, custom bot webhook `LARK_KYC_WEBHOOK_URL`, signed with `LARK_KYC_WEBHOOK_SECRET` when set; same card as CeyPay's): name from the ID, user id, usernames, email and an "Open in Didit" button (`DIDIT_CONSOLE_PATH`, else the session id). Once per move into review (not when the user was already `IN_REVIEW`), best effort (5 s timeout, never fails the webhook); unset URL = skipped
    - Uses strongly typed KYC status enum for database consistency
 
 10. **Admin Module** (`src/modules/admin/`) - everything behind the admin dashboard. `AdminModule` bundles one Nest module per area: `auth/`, `analytics/`, `transactions/`, `members/`. List endpoints share `common/pagination.ts` (`PaginationQueryDto`, `@SearchQuery()`, `toPage`, `likeEscape`). Add new admin areas as sibling folders and import them in `admin.module.ts`
@@ -86,6 +87,14 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - better-auth is ESM-only: it's loaded with a real dynamic `import()` (same trick as jose), so never import it statically outside `import type`
    - CORS: origins in `ADMIN_APP_URL` get an exact-match credentialed response; other origins keep `CORS_ORIGIN`, without credentials. Cookies are `SameSite=Lax` (`Secure` in production), so **sign-in only works when the dashboard and the API share a registrable domain** (`admin.<domain>` / `api.<domain>`). A dashboard on another site (a `vercel.app` preview against a `railway.app` API; `*.up.railway.app` and `*.vercel.app` are public suffixes, so even two Railway subdomains are different sites) signs in and then gets 401s. For dev/staging only, `ADMIN_COOKIE_SAME_SITE=none` makes it `SameSite=None; Secure` (HTTPS required; refused in production; Safari still blocks it). Admin requests other than GET/HEAD/OPTIONS must carry an `Origin` from `ADMIN_APP_URL` (CSRF)
    - **bank-reviews/**: admin review of users' payout bank accounts (uses `BankAccountService`)
+   - **audit-log/**: `GET /admin/audit-log` reads the audit trail (see Audit Module)
+
+16. **Audit Module** (`src/modules/audit/`, global) - the audit trail, `audit_log`: who did what as an admin, like CeyPay's (request level; no before/after row snapshots yet)
+   - **Dashboard requests:** `AdminAuditInterceptor` (global) writes an entry for every request that got past `AdminSessionGuard` (`request.admin`), reads and writes, succeeded or refused: method, path, route, params, query, body (writes only), status, duration, error message (HttpException text only). Defaults: GET `READ` / POST `CREATE` / PUT, PATCH `UPDATE` / DELETE `DELETE`, entity `admin_request`. Name what an endpoint acts on with `@Audited({ action?, entity, idFrom? })` (`idFrom`: route param, default `id`, or `'response'` for a created row's `id`); leave a polled harmless endpoint out with `@SkipAudit()` (only `pending-count`). Requests a guard refuses (401, `SellEnabledGuard`'s 503) never reach an interceptor, so aren't entries
+   - **Sign-in:** Better Auth `hooks` in `admin-auth.config.ts` (`authAuditEntry`, `admin-auth-audit.ts`): every `/sign-in/email` (refused ones too, with the email tried as `actor_email`, and the OAuth client when signing in to connect one), `/sign-out` and `/oauth2/consent` (an admin allowing or denying an MCP client: `CONSENT`, entity `oauth_consent`, id = client id)
+   - **DB MCP:** every tool call, source `MCP`, entity `mcp_request` (see MCP Module)
+   - Secrets never stored: fields named like `password`, `token`, `secret`, `cookie`, `authorization`, `oauth_query`, ... are `[REDACTED]` at any depth (`redactSecrets`); long values are cut. Never results or response bodies
+   - New admin endpoint: nothing to do (it is audited); add `@Audited` when it acts on one row. Writes are fire-and-forget (`AuditService.log`): a failed insert is logged, never fails the request
 
 11. **Bank Account Module** (`src/modules/bank-account/`) - users' payout bank accounts and their admin verification
    - User uploads a statement to R2 via a temporary presigned PUT (`POST /bank-accounts/statement-upload`), then submits the account (`POST /bank-accounts`). The backend `HEAD`s the object (exists, under the user's prefix, PDF/JPEG/PNG, <= 8 MB)
@@ -120,6 +129,15 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - **Signing:** `P2pBotClient` with `BITCOINDEEPA_PRIVATE_KEY_PEM`, the same key as the send API (so its public key must be both the wallet's `ed25519_public_key` and the bot's `api.p2p.service_public_key`). `/api/v1/init`: `BDB-P2P-ED25519-V1` with `sha256(credential)` and the `X-Telegram-Init-Data`/`X-Telegram-ID-Token` header. Everything else: `BDB-P2P-ED25519-V2` with the Telegram ID on line 7 and `X-BDB-User`, no Telegram header (`bot-signer.ts`, shared with the send API). The bot rejects V1 on `/p2p/*`, so the bot and this backend deploy together. Bodies are built from the documented fields only (the bot rejects unknown fields)
    - **Errors:** the bot's `403 login_required` (user not linked) → our `403 relogin_required` (not 401: our session is fine; the app logs in again, which links them). 401 is only ever our own session. A 401 on an X-BDB-User call, `bad_service_signature`, `forbidden` or a plain-text 403 is our config → 502 `p2p_unavailable` + hourly alert. On init, the bot refusing the credential is 403 `credential_rejected`. The bot's other `{code, message}` 4xx pass through (messages are user-facing). No answer/5xx on send → 502 `outcome_unknown` (retry with the same key is safe); on reads → 503
 
+15. **MCP Module** (`src/modules/mcp/`, ported from CeyPay-BE) - read-only DB MCP for admins, added in Claude as a custom connector (`docs/mcp.md`). Off unless `MCP_DB_ENABLED=true`
+   - `POST /mcp` (Streamable HTTP, stateless; GET/DELETE 405). `serverInfo` has title `Bitcoin Deepa` and `icons` = `MCP_RESOURCE_URL`'s origin + `/icon.png` (the app icon, `src/modules/brand/`, also `/favicon.ico`; public). claude.ai shows a custom connector's icon from Google's favicon of the apex domain (bitcoindeepa.com, the website), not from these. Tools: `list_tables`, `describe_table`, `get_schema`, `query`, `explain` (`mcp-db-tools.util.ts`)
+   - **Sign-in = admin login.** The admin Better Auth is also an OAuth 2.1 server (`@better-auth/mcp` + the jwt plugin, `mcpOAuthPlugins` in `admin-auth.config.ts`; tables `admin_jwks`, `admin_oauth_*`). A 401 from `/mcp` points at `/.well-known/oauth-protected-resource/mcp`; the issuer is `BASE_URL/api/admin-auth` and its discovery documents are relayed at `/.well-known/oauth-authorization-server/api/admin-auth` (`McpOAuthMetadataController`). Claude sends the admin to the dashboard's `/login`, then `/oauth/consent` (once per client)
+   - **Claude needs no client setup:** it signs in with its Client ID Metadata Document (CIMD, `@better-auth/cimd`, profile `mcp-2026-07-28`): the client_id is an https URL on claude.ai (`/oauth/mcp-oauth-client-metadata` for the apps, `/oauth/claude-code-client-metadata` for Claude Code, loopback on any port) and the code only goes to that document's redirect URIs. Only documents on `MCP_OAUTH_CLIENT_METADATA_ORIGINS` are fetched (default `https://claude.ai,https://claude.com`; empty = none). The AS metadata must keep `client_id_metadata_document_supported: true` and `none` in `token_endpoint_auth_methods_supported`, or Claude asks for a client ID
+   - No dynamic registration and no client changes through the API (`clientPrivileges`). Other clients are public (PKCE) and created with `bun run mcp:client:create --email <admin>` (signs in as that admin); `McpAuthGuard` only accepts JWT access tokens with `aud` = `MCP_RESOURCE_URL` and `azp` either a CIMD URL on an allowed origin or in `MCP_OAUTH_ALLOWED_CLIENT_IDS` (`isAllowedMcpClient`), then re-reads the admin every request (gone, not `admin`, or banned → 403)
+   - **Two locks on what is read:** the SQL is parsed (libpg-query) and checked (`mcp-sql-guard.util.ts`: one SELECT, no writes/locks/INTO, public tables only, no credential columns or blocked tables, no dangerous functions), then runs in a READ ONLY rolled-back transaction as the Postgres login `bitcoindeepa_mcp` (`mcp-grant.util.ts`), which has SELECT on every table except `EXTRA_SENSITIVE_TABLES` and never on credential columns (`isSensitiveColumn`: `*_hash`, `*_secret`, `*_token`, `token`, `password`, `private_key`, `*challenge`, `code_verifier`, ...). Its password is HMAC(`MCP_PG_PW`); `McpDbService` creates the role and re-syncs the grants on every boot (the app's DB user needs `CREATEROLE`)
+   - **New tables:** readable through MCP from the next boot. Name credential columns so `isSensitiveColumn` hides them, or add the table to `EXTRA_SENSITIVE_TABLES`
+   - Every tool call (refused ones too) goes to the audit trail (`audit_log`, source `MCP`, entity `mcp_request`: admin, client, tool, SQL, params, row count or error; never results)
+
 ### Database Schema
 
 **Tables:**
@@ -135,6 +153,8 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
 - `user_bank_account`: Payout bank accounts (status PENDING_REVIEW/VERIFIED/REJECTED, statement R2 key, name-match score, reviewer, CeyPay bank id). `user.ceypay_user_id` links the user to CeyPay
 - `exchange_rate_log`: BTC/LKR rate history (BTC/USD, USDT/LKR, BTC/LKR, `is_active` = the current row, at most one)
 - `sell_order`: Sell orders (sats, gross LKR, fee LKR, bank charge LKR, BTC/LKR rate, promised LKR, CeyPay quote/payment ids, bank ref, status, retries)
+- `admin_jwks`, `admin_oauth_*`: OAuth server for the DB MCP (signing keys, clients, tokens, consents; Better Auth's schema in snake_case)
+- `audit_log`: the audit trail (action READ/CREATE/UPDATE/DELETE/SIGN_IN/SIGN_OUT/CONSENT, entity type + id, source ADMIN/MCP, admin, `actor_email`, `succeeded`, `snapshot` jsonb, IP, user agent)
 
 **Relationships:**
 - Users → Subscriptions (1:many)
@@ -188,6 +208,9 @@ bun run migrate:rollback  # Rollback all migrations
 # One-off backfills (dry run by default, --execute writes)
 bun run backfill:payhere-orders  # bind old subscriptions to their PayHere order_id
 bun run backfill:kyc-names       # store the verified ID name for already-approved members
+
+# DB MCP: register an OAuth client for a client other than Claude; prints the client ID
+bun run mcp:client:create --email <admin email>
 ```
 
 ## Environment Variables
@@ -213,6 +236,9 @@ BASE_URL=https://api.example.com  # Public URL of this API (required in producti
 BETTER_AUTH_URL=  # Optional, defaults to BASE_URL
 ADMIN_APP_URL=https://admin.example.com  # Admin dashboard origin(s), comma-separated (required in production)
 ADMIN_COOKIE_SAME_SITE=  # Optional, dev/staging only: 'none' for a dashboard on another site (default lax)
+MCP_DB_ENABLED=  # 'true' mounts the read-only DB MCP (POST /mcp); then MCP_RESOURCE_URL (…/mcp) and MCP_PG_PW (>= 32 chars) are required
+MCP_OAUTH_CLIENT_METADATA_ORIGINS=  # Optional: who may host a CIMD client document (default https://claude.ai,https://claude.com; empty = none)
+MCP_OAUTH_ALLOWED_CLIENT_IDS=  # Optional: pre-registered OAuth clients other than Claude (bun run mcp:client:create)
 ENABLE_AUTH=true  # Set to 'false' for development (bypasses auth)
 
 # PayHere Integration
@@ -237,6 +263,9 @@ DIDIT_API_KEY=your_didit_api_key  # Required for KYC verification
 DIDIT_BASE_URL=https://verification.didit.me  # Didit API base URL (v3 sessions API)
 DIDIT_WEBHOOK_SECRET=your_webhook_secret  # Required in production; optional in dev
 DIDIT_CALLBACK_BASE_URL=https://your-app-domain.com  # Your application base URL for webhook callbacks
+DIDIT_CONSOLE_PATH=https://business.didit.me/console/<org>/<app>/users  # Optional: session links in Lark messages
+LARK_KYC_WEBHOOK_URL=  # Optional: Lark KYC group custom bot; a card when a session goes In Review
+LARK_KYC_WEBHOOK_SECRET=  # Optional: the bot's signing secret, if signature verification is on
 
 # One-time buys (optional; defaults shown)
 BUY_MIN_LKR=100
@@ -322,6 +351,12 @@ PORT=3000
 - `GET /admin/members?page=&pageSize=&kyc=&subscription=active|none&q=` - Paginated members, newest first, with active plan, settled SUCCESS-payment totals (LKR, sats) and unsettled LKR. `q` matches Telegram id, name, email or phone
 - `GET /admin/admins` - All dashboard admins (`id`, `name`, `email`, `banned`, `createdAt`), oldest first
 - `POST /admin/admins { email, name, password }` - Add an admin (password >= 12 chars; 409 if the email exists)
+- `GET /admin/audit-log?page=&pageSize=&source=ADMIN|MCP&action=&succeeded=true|false&from=&to=&q=` - The audit trail, newest first, with the admin. `q` matches admin email or name, entity id, IP, request path or MCP SQL; `from`/`to` are Sri Lanka days
+
+### DB MCP (`MCP_DB_ENABLED=true`)
+- `POST /mcp` - read-only DB MCP (Bearer OAuth access token from the admin sign-in; 401 with `WWW-Authenticate: Bearer resource_metadata=...`)
+- `GET /.well-known/oauth-protected-resource[/mcp]`, `GET /.well-known/oauth-authorization-server[/api/admin-auth]`, `GET /.well-known/openid-configuration[/api/admin-auth]` - OAuth discovery (public)
+- `/api/admin-auth/oauth2/*` (`authorize`, `token`, `consent`, `userinfo`, `revoke`, ...), `/api/admin-auth/jwks` - the OAuth server (Better Auth)
 
 ### Bank accounts
 - `GET /bank-accounts/banks` - Supported banks (CeyPay list, cached 1h)
@@ -440,7 +475,8 @@ try {
 2. Implement `up()` and `down()` methods
 3. Run migration: `bun run migrate`
 4. Create corresponding seed file if needed
-- Production applies pending migrations on startup (`src/utils/run-migrations.ts`, before Nest boots); elsewhere only with `RUN_MIGRATIONS_ON_STARTUP=true` (`false` turns it off in production). Keep each migration compatible with the previous release: it keeps serving while the new one migrates, and a rollback starts an older build against the newer schema.
+- Every start applies pending migrations (`src/utils/run-migrations.ts`, before Nest boots), in every environment; `RUN_MIGRATIONS_ON_STARTUP=false` turns it off (e.g. a local `start:dev` against a shared database). Keep each migration compatible with the previous release: it keeps serving while the new one migrates, and a rollback starts an older build against the newer schema.
+- `updated_at`: the `set_updated_at()` trigger keeps it current (only when the row actually changes) on `transaction`, `user`, `subscription`, `buy_order`, `package` and `user_bank_account`, so don't set it by hand there. Attach it to new tables with `updated_at` (`CREATE TRIGGER <table>_set_updated_at BEFORE UPDATE ON <table> FOR EACH ROW EXECUTE FUNCTION set_updated_at()`). **Not** `sell_order`: its `updated_at` is set by hand on status changes and payout attempts only, and the sell crons time stuck orders from it. Not the Better Auth `admin_*` tables (the library sets its own)
 - Long or non-transactional (`transaction: false`) migrations: run them by hand with the CLI. Killed mid-run, they leave knex's lock set and the app won't start until `npx knex migrate:unlock`.
 
 ### PayHere Webhook Testing
@@ -543,7 +579,9 @@ src/
 │   ├── sell/             # Sell sats for LKR (quotes, CeyPay payouts, refunds)
 │   ├── ceypay/           # CeyPay aggregator off-ramp client
 │   ├── storage/          # Cloudflare R2 (presigned URLs)
-│   ├── admin/            # Admin dashboard API: auth/, analytics/, transactions/, members/, bank-reviews/, admins/
+│   ├── admin/            # Admin dashboard API: auth/, analytics/, transactions/, members/, bank-reviews/, admins/, audit-log/
+│   ├── audit/            # Audit trail (audit_log): admin requests, sign-ins, MCP calls
+│   ├── mcp/              # Read-only DB MCP for admins (OAuth via admin login)
 │   └── knex/             # Database connection
 ├── migrations/           # Database schema migrations
 └── seeds/               # Initial data seeding

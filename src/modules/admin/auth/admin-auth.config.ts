@@ -1,25 +1,28 @@
 import type { Pool } from 'pg';
 import type { betterAuth as BetterAuth } from 'better-auth';
-import type { admin as AdminPlugin } from 'better-auth/plugins';
-import type { APIError as BetterAuthAPIError } from 'better-auth/api';
+import type {
+  admin as AdminPlugin,
+  jwt as JwtPlugin,
+} from 'better-auth/plugins';
+import type { BetterAuthPlugin } from 'better-auth';
+import type { mcp as McpPlugin } from '@better-auth/mcp';
+import type { cimd as CimdPlugin } from '@better-auth/cimd';
+import type { fetchClientMetadataResource as FetchClientMetadataResource } from '@better-auth/cimd/node';
+import type {
+  APIError as BetterAuthAPIError,
+  createAuthMiddleware as CreateAuthMiddleware,
+  getIP as GetIP,
+  getSessionFromCtx as GetSessionFromCtx,
+} from 'better-auth/api';
+import type { AuditEntry } from '../../audit/audit.constants';
+import { AUDITED_AUTH_PATHS, authAuditEntry } from './admin-auth-audit';
 import type { toNodeHandler as ToNodeHandler } from 'better-auth/node';
 import {
   ADMIN_AUTH_BASE_PATH,
   ADMIN_ROLE,
   adminAppOrigins,
 } from './admin-auth.constants';
-
-// better-auth is ESM-only. tsc compiles this project to CommonJS and would
-// turn a normal import into require(), which Jest can't load - so load it the
-// same way auth.service.ts loads jose. Not eval of user input.
-// The random comment gives each module instance its own source: V8 caches
-// compiled functions by source text, and in Jest a cached copy would keep
-// importing through the first test file's (already torn down) environment.
-// eslint-disable-next-line @typescript-eslint/no-implied-eval
-const importEsm = new Function(
-  'specifier',
-  `return import(specifier) // ${Math.random()}`,
-) as <T>(specifier: string) => Promise<T>;
+import { importEsm } from '../../../common/import-esm';
 
 export interface AdminAuthOptions {
   pool: Pool;
@@ -29,6 +32,148 @@ export interface AdminAuthOptions {
   production: boolean;
   /** ADMIN_COOKIE_SAME_SITE: 'none' only for a non-production dashboard on another site */
   sameSite?: string;
+  /**
+   * When set, admin sign-in is also an OAuth 2.1 authorization server for the
+   * DB MCP endpoint (see src/modules/mcp): MCP clients send the admin here to
+   * sign in, and get a JWT access token bound to `resource`.
+   */
+  mcp?: AdminMcpOAuthOptions;
+  /**
+   * Receives an audit entry for every sign-in (also refused ones), sign-out
+   * and OAuth consent answer (AuditService.log in the app; unset in scripts).
+   */
+  onAudit?: (entry: AuditEntry) => void;
+}
+
+export interface AdminMcpOAuthOptions {
+  /** Canonical MCP resource URL (MCP_RESOURCE_URL); tokens are audience-bound to it. */
+  resource: string;
+  /** Absolute URLs on the admin dashboard. */
+  loginPage: string;
+  consentPage: string;
+  /**
+   * Origins allowed to host a Client ID Metadata Document client (Claude's).
+   * Empty = no CIMD: only pre-registered clients can connect.
+   */
+  clientMetadataOrigins?: readonly string[];
+  /**
+   * Lets a signed-in admin create OAuth clients. Only `bun run
+   * mcp:client:create` sets it; the running app never does, so nobody can
+   * create or change a client through the API.
+   */
+  allowClientCreation?: boolean;
+}
+
+/** camelCase field -> snake_case column, like the rest of the admin_* tables. */
+const snakeCase = (name: string) =>
+  name.replace(/[A-Z]+/g, (caps) => `_${caps.toLowerCase()}`);
+
+/**
+ * Maps every model of a plugin's schema to an `admin_<snake_case>` table with
+ * snake_case columns (oauthClient.redirectUris -> admin_oauth_client.redirect_uris).
+ * The tables are created by the 20261209000000 migration; the column list in
+ * mcp-oauth-schema.spec.ts pins this mapping to it.
+ */
+export function adminSnakeCaseSchema(
+  schema: Record<string, { fields: object }>,
+) {
+  return Object.fromEntries(
+    Object.entries(schema).map(([model, { fields }]) => [
+      model,
+      {
+        modelName: `admin_${snakeCase(model)}`,
+        fields: Object.fromEntries(
+          Object.keys(fields).map((field) => [field, snakeCase(field)]),
+        ),
+      },
+    ]),
+  );
+}
+
+/**
+ * OAuth provider for MCP clients (Claude). Better Auth's jwt plugin signs the
+ * access tokens (keys in admin_jwks, public set at /jwks); its own session
+ * JWT route and header are turned off, so the only JWTs it issues are these.
+ *
+ * - Claude identifies itself with a Client ID Metadata Document (CIMD): its
+ *   client_id is an https URL on claude.ai whose JSON lists its redirect URIs,
+ *   so it connects with no registration and no client id to paste. Only
+ *   documents on `clientMetadataOrigins` are fetched.
+ * - No dynamic client registration; other clients are pre-registered with
+ *   `bun run mcp:client:create`, and nobody can create or change one through
+ *   the API (clientPrivileges), not even a signed-in admin.
+ * - authorization_code + refresh_token only (no client_credentials: every
+ *   token belongs to one admin).
+ * - Sign-in and consent happen on the admin dashboard.
+ */
+async function mcpOAuthPlugins(
+  options: AdminMcpOAuthOptions,
+): Promise<BetterAuthPlugin[]> {
+  const { jwt } = await importEsm<{ jwt: typeof JwtPlugin }>(
+    'better-auth/plugins',
+  );
+  const { mcp } = await importEsm<{ mcp: typeof McpPlugin }>(
+    '@better-auth/mcp',
+  );
+  const mcpOptions = {
+    resource: options.resource,
+    loginPage: options.loginPage,
+    consentPage: options.consentPage,
+    scopes: ['openid', 'profile', 'email', 'offline_access'],
+    grantTypes: ['authorization_code', 'refresh_token'] as (
+      | 'authorization_code'
+      | 'refresh_token'
+    )[],
+    // Every client is public (PKCE, no secret): say so in the discovery document
+    advertisedMetadata: {
+      token_endpoint_auth_methods_supported: ['none' as const],
+    },
+    allowDynamicClientRegistration: false,
+    allowUnauthenticatedClientRegistration: false,
+    clientPrivileges: ({
+      action,
+      user,
+    }: {
+      action: string;
+      user?: Record<string, unknown>;
+    }) =>
+      options.allowClientCreation === true &&
+      action === 'create' &&
+      user?.role === ADMIN_ROLE,
+  };
+  // The schema option needs the plugin's own model list, so build it once to read it.
+  const jwtSchema = adminSnakeCaseSchema(jwt().schema);
+  const mcpSchema = adminSnakeCaseSchema(mcp(mcpOptions).schema);
+  const plugins: BetterAuthPlugin[] = [
+    jwt({ disableSettingJwtHeader: true, schema: jwtSchema }),
+    mcp({ ...mcpOptions, schema: mcpSchema }),
+  ];
+
+  const metadataOrigins = new Set(options.clientMetadataOrigins ?? []);
+  if (metadataOrigins.size > 0) {
+    const { cimd } = await importEsm<{ cimd: typeof CimdPlugin }>(
+      '@better-auth/cimd',
+    );
+    const { fetchClientMetadataResource } = await importEsm<{
+      fetchClientMetadataResource: typeof FetchClientMetadataResource;
+    }>('@better-auth/cimd/node');
+    plugins.push(
+      cimd({
+        // Resolves DNS once, refuses private addresses and redirects
+        fetchClientMetadataResource,
+        metadataProfile: 'mcp-2026-07-28',
+        // Only fetch documents from Claude's own origins
+        isMetadataDocumentUrlAllowed: (clientIdUrl) => {
+          try {
+            return metadataOrigins.has(new URL(clientIdUrl).origin);
+          } catch {
+            return false;
+          }
+        },
+      }),
+    );
+  }
+  return plugins;
 }
 
 /**
@@ -56,6 +201,8 @@ export async function createAdminAuth({
   baseURL,
   production,
   sameSite,
+  mcp,
+  onAudit,
 }: AdminAuthOptions) {
   const { betterAuth } = await importEsm<{ betterAuth: typeof BetterAuth }>(
     'better-auth',
@@ -63,11 +210,28 @@ export async function createAdminAuth({
   const { admin } = await importEsm<{ admin: typeof AdminPlugin }>(
     'better-auth/plugins',
   );
-  const { APIError } = await importEsm<{ APIError: typeof BetterAuthAPIError }>(
-    'better-auth/api',
-  );
+  const { APIError, createAuthMiddleware, getIP, getSessionFromCtx } =
+    await importEsm<{
+      APIError: typeof BetterAuthAPIError;
+      createAuthMiddleware: typeof CreateAuthMiddleware;
+      getIP: typeof GetIP;
+      getSessionFromCtx: typeof GetSessionFromCtx;
+    }>('better-auth/api');
 
   const timestamps = { createdAt: 'created_at', updatedAt: 'updated_at' };
+  /** Client IP (as Better Auth works it out for sessions) and user agent. */
+  const requestInfo = (ctx: {
+    request?: Request;
+    headers?: Headers;
+    context: { options: Parameters<typeof getIP>[1] };
+  }) => {
+    const headers = ctx.request?.headers ?? ctx.headers;
+    return {
+      ipAddress: headers ? getIP(headers, ctx.context.options) : null,
+      userAgent: headers?.get('user-agent') ?? null,
+    };
+  };
+  const oauthPlugins = mcp ? await mcpOAuthPlugins(mcp) : [];
 
   return betterAuth({
     appName: 'BitcoinDeepa Admin',
@@ -76,6 +240,8 @@ export async function createAdminAuth({
     baseURL,
     basePath: ADMIN_AUTH_BASE_PATH,
     trustedOrigins: adminAppOrigins(),
+    // The jwt plugin's session-JWT route (MCP access tokens come from /oauth2/token)
+    disabledPaths: mcp ? ['/token'] : [],
     emailAndPassword: {
       enabled: true,
       // Admins are created with `bun run admin:create`, never self-registered
@@ -127,7 +293,50 @@ export async function createAdminAuth({
           session: { fields: { impersonatedBy: 'impersonated_by' } },
         },
       }),
+      ...oauthPlugins,
     ],
+    // Audit trail: sign-ins (also refused ones), sign-outs and OAuth consents
+    hooks: onAudit
+      ? {
+          // A sign-out ends the session, so who it was is read before
+          before: createAuthMiddleware(async (ctx) => {
+            if (ctx.path !== '/sign-out') return;
+            const session = await getSessionFromCtx(ctx).catch(() => null);
+            const entry = authAuditEntry({
+              path: ctx.path,
+              user: session?.user,
+              ...requestInfo(ctx),
+            });
+            if (entry) onAudit(entry);
+          }),
+          after: createAuthMiddleware((ctx) => {
+            if (
+              ctx.path === '/sign-out' ||
+              !(AUDITED_AUTH_PATHS as readonly string[]).includes(ctx.path)
+            ) {
+              return Promise.resolve();
+            }
+            const returned: unknown = ctx.context.returned;
+            const failed = returned instanceof APIError;
+            const user =
+              ctx.context.newSession?.user ?? ctx.context.session?.user;
+            const entry = authAuditEntry({
+              path: ctx.path,
+              user: failed && ctx.path === '/sign-in/email' ? null : user,
+              body: ctx.body as Record<string, unknown> | undefined,
+              error: failed
+                ? {
+                    status: returned.status,
+                    message: (returned.body as { message?: unknown })?.message,
+                  }
+                : null,
+              ...requestInfo(ctx),
+            });
+            if (entry) onAudit(entry);
+            return Promise.resolve();
+          }),
+        }
+      : undefined,
     databaseHooks: {
       session: {
         create: {

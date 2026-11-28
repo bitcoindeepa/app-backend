@@ -279,4 +279,37 @@ describe('validateEnv', () => {
       /ENABLE_AUTH/,
     );
   });
+
+  describe('MCP', () => {
+    const mcp = {
+      MCP_DB_ENABLED: 'true',
+      MCP_RESOURCE_URL: 'https://api.example.com/mcp',
+      MCP_PG_PW: 'p'.repeat(32),
+    };
+
+    it('accepts a complete MCP config', () => {
+      expect(() => validateEnv({ ...base, ...mcp })).not.toThrow();
+    });
+
+    it('needs nothing while MCP is off', () => {
+      expect(() =>
+        validateEnv({ ...base, MCP_DB_ENABLED: 'false' }),
+      ).not.toThrow();
+    });
+
+    it.each([
+      ['no resource URL', { MCP_RESOURCE_URL: undefined }, /MCP_RESOURCE_URL/],
+      [
+        'another path',
+        { MCP_RESOURCE_URL: 'https://api.example.com/v1' },
+        /MCP_RESOURCE_URL/,
+      ],
+      ['a short secret', { MCP_PG_PW: 'short' }, /MCP_PG_PW/],
+      ['no secret', { MCP_PG_PW: undefined }, /MCP_PG_PW/],
+    ])('refuses %s', (_label, overrides, message) => {
+      expect(() => validateEnv({ ...base, ...mcp, ...overrides })).toThrow(
+        message,
+      );
+    });
+  });
 });
