@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AdminAdminsModule } from './admins/admin-admins.module';
 import { AdminAnalyticsModule } from './analytics/admin-analytics.module';
+import { AdminAuditLogModule } from './audit-log/admin-audit-log.module';
 import { AdminAuthModule } from './auth/admin-auth.module';
 import { AdminBankReviewsModule } from './bank-reviews/admin-bank-reviews.module';
 import { AdminMembersModule } from './members/admin-members.module';
@@ -18,6 +19,7 @@ import { AdminTransactionsModule } from './transactions/admin-transactions.modul
     AdminMembersModule,
     AdminBankReviewsModule,
     AdminAdminsModule,
+    AdminAuditLogModule,
   ],
 })
 export class AdminModule {}
