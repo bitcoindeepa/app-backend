@@ -47,6 +47,8 @@ const presentOrProduction =
 const isProduction = (env: EnvironmentVariables) =>
   env.NODE_ENV === 'production';
 
+const mcpEnabled = (env: EnvironmentVariables) => env.MCP_DB_ENABLED === 'true';
+
 /** Selling also needs CeyPay's webhook key and R2: required in production once it is switched on */
 const sellRequired = (env: EnvironmentVariables) =>
   isProduction(env) && env.SELL_ENABLED === 'true';
@@ -459,6 +461,41 @@ class EnvironmentVariables {
   @IsOptional()
   @IsUrl({ require_tld: false })
   ADMIN_DASHBOARD_URL?: string;
+
+  // Read-only DB MCP for admins (src/modules/mcp): 'true' mounts POST /mcp and
+  // makes the admin sign-in an OAuth server for it
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  MCP_DB_ENABLED?: string;
+
+  // Exact public URL of the endpoint, e.g. https://api.bitcoindeepa.com/mcp
+  @ValidateIf(mcpEnabled)
+  @IsUrl({ require_tld: false, require_protocol: true })
+  @Matches(/\/mcp\/?$/, { message: 'MCP_RESOURCE_URL must end with /mcp' })
+  MCP_RESOURCE_URL?: string;
+
+  // Secret the MCP Postgres login's password is derived from
+  @ValidateIf(mcpEnabled)
+  @IsString()
+  @MinLength(32)
+  MCP_PG_PW?: string;
+
+  // OAuth client IDs whose tokens /mcp accepts (bun run mcp:client:create)
+  @IsOptional()
+  @IsString()
+  MCP_OAUTH_ALLOWED_CLIENT_IDS?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(5000)
+  MCP_DB_MAX_ROWS?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1000)
+  @Max(120000)
+  MCP_DB_STATEMENT_TIMEOUT_MS?: number;
 }
 
 export function validateEnv(

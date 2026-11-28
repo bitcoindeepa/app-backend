@@ -6,6 +6,10 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ## [Unreleased]
 
+### New
+
+- **Read-only DB MCP for admins** (`POST /mcp`, off unless `MCP_DB_ENABLED=true`), ported from CeyPay: add it in Claude as a custom connector and sign in with your admin dashboard account. The admin sign-in is now also an OAuth 2.1 server (`/api/admin-auth/oauth2/*`, clients created with `bun run mcp:client:create`, no dynamic registration). Queries are parsed and checked, then run read-only as a dedicated Postgres login that can't read credentials; every call is logged in `mcp_audit_log`. See `docs/mcp.md`
+
 ## [2.1.0] - 2026-11-26
 
 ### New

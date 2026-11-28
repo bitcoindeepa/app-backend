@@ -120,6 +120,14 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - **Signing:** `P2pBotClient` with `BITCOINDEEPA_PRIVATE_KEY_PEM`, the same key as the send API (so its public key must be both the wallet's `ed25519_public_key` and the bot's `api.p2p.service_public_key`). `/api/v1/init`: `BDB-P2P-ED25519-V1` with `sha256(credential)` and the `X-Telegram-Init-Data`/`X-Telegram-ID-Token` header. Everything else: `BDB-P2P-ED25519-V2` with the Telegram ID on line 7 and `X-BDB-User`, no Telegram header (`bot-signer.ts`, shared with the send API). The bot rejects V1 on `/p2p/*`, so the bot and this backend deploy together. Bodies are built from the documented fields only (the bot rejects unknown fields)
    - **Errors:** the bot's `403 login_required` (user not linked) → our `403 relogin_required` (not 401: our session is fine; the app logs in again, which links them). 401 is only ever our own session. A 401 on an X-BDB-User call, `bad_service_signature`, `forbidden` or a plain-text 403 is our config → 502 `p2p_unavailable` + hourly alert. On init, the bot refusing the credential is 403 `credential_rejected`. The bot's other `{code, message}` 4xx pass through (messages are user-facing). No answer/5xx on send → 502 `outcome_unknown` (retry with the same key is safe); on reads → 503
 
+15. **MCP Module** (`src/modules/mcp/`, ported from CeyPay-BE) - read-only DB MCP for admins, added in Claude as a custom connector (`docs/mcp.md`). Off unless `MCP_DB_ENABLED=true`
+   - `POST /mcp` (Streamable HTTP, stateless; GET/DELETE 405). Tools: `list_tables`, `describe_table`, `get_schema`, `query`, `explain` (`mcp-db-tools.util.ts`)
+   - **Sign-in = admin login.** The admin Better Auth is also an OAuth 2.1 server (`@better-auth/mcp` + the jwt plugin, `mcpOAuthPlugins` in `admin-auth.config.ts`; tables `admin_jwks`, `admin_oauth_*`). A 401 from `/mcp` points at `/.well-known/oauth-protected-resource/mcp`; the issuer is `BASE_URL/api/admin-auth` and its discovery documents are relayed at `/.well-known/oauth-authorization-server/api/admin-auth` (`McpOAuthMetadataController`). Claude sends the admin to the dashboard's `/login`, then `/oauth/consent` (once per client)
+   - No dynamic registration and no client changes through the API (`clientPrivileges`). Clients are public (PKCE) and created with `bun run mcp:client:create --email <admin>` (signs in as that admin); `McpAuthGuard` only accepts JWT access tokens with `aud` = `MCP_RESOURCE_URL` and `azp` in `MCP_OAUTH_ALLOWED_CLIENT_IDS`, then re-reads the admin every request (gone, not `admin`, or banned → 403)
+   - **Two locks on what is read:** the SQL is parsed (libpg-query) and checked (`mcp-sql-guard.util.ts`: one SELECT, no writes/locks/INTO, public tables only, no credential columns or blocked tables, no dangerous functions), then runs in a READ ONLY rolled-back transaction as the Postgres login `bitcoindeepa_mcp` (`mcp-grant.util.ts`), which has SELECT on every table except `EXTRA_SENSITIVE_TABLES` and never on credential columns (`isSensitiveColumn`: `*_hash`, `*_secret`, `*_token`, `token`, `password`, `private_key`, `*challenge`, `code_verifier`, ...). Its password is HMAC(`MCP_PG_PW`); `McpDbService` creates the role and re-syncs the grants on every boot (the app's DB user needs `CREATEROLE`)
+   - **New tables:** readable through MCP from the next boot. Name credential columns so `isSensitiveColumn` hides them, or add the table to `EXTRA_SENSITIVE_TABLES`
+   - Every tool call (refused ones too) goes to `mcp_audit_log` (admin, client, tool, SQL, params, row count or error; never results)
+
 ### Database Schema
 
 **Tables:**
@@ -135,6 +143,8 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
 - `user_bank_account`: Payout bank accounts (status PENDING_REVIEW/VERIFIED/REJECTED, statement R2 key, name-match score, reviewer, CeyPay bank id). `user.ceypay_user_id` links the user to CeyPay
 - `exchange_rate_log`: BTC/LKR rate history (BTC/USD, USDT/LKR, BTC/LKR, `is_active` = the current row, at most one)
 - `sell_order`: Sell orders (sats, gross LKR, fee LKR, bank charge LKR, BTC/LKR rate, promised LKR, CeyPay quote/payment ids, bank ref, status, retries)
+- `admin_jwks`, `admin_oauth_*`: OAuth server for the DB MCP (signing keys, clients, tokens, consents; Better Auth's schema in snake_case)
+- `mcp_audit_log`: every DB MCP tool call
 
 **Relationships:**
 - Users → Subscriptions (1:many)
@@ -188,6 +198,9 @@ bun run migrate:rollback  # Rollback all migrations
 # One-off backfills (dry run by default, --execute writes)
 bun run backfill:payhere-orders  # bind old subscriptions to their PayHere order_id
 bun run backfill:kyc-names       # store the verified ID name for already-approved members
+
+# DB MCP: register an OAuth client (default: Claude); prints the client ID
+bun run mcp:client:create --email <admin email>
 ```
 
 ## Environment Variables
@@ -213,6 +226,8 @@ BASE_URL=https://api.example.com  # Public URL of this API (required in producti
 BETTER_AUTH_URL=  # Optional, defaults to BASE_URL
 ADMIN_APP_URL=https://admin.example.com  # Admin dashboard origin(s), comma-separated (required in production)
 ADMIN_COOKIE_SAME_SITE=  # Optional, dev/staging only: 'none' for a dashboard on another site (default lax)
+MCP_DB_ENABLED=  # 'true' mounts the read-only DB MCP (POST /mcp); then MCP_RESOURCE_URL (…/mcp) and MCP_PG_PW (>= 32 chars) are required
+MCP_OAUTH_ALLOWED_CLIENT_IDS=  # OAuth clients allowed to connect (bun run mcp:client:create)
 ENABLE_AUTH=true  # Set to 'false' for development (bypasses auth)
 
 # PayHere Integration
@@ -322,6 +337,11 @@ PORT=3000
 - `GET /admin/members?page=&pageSize=&kyc=&subscription=active|none&q=` - Paginated members, newest first, with active plan, settled SUCCESS-payment totals (LKR, sats) and unsettled LKR. `q` matches Telegram id, name, email or phone
 - `GET /admin/admins` - All dashboard admins (`id`, `name`, `email`, `banned`, `createdAt`), oldest first
 - `POST /admin/admins { email, name, password }` - Add an admin (password >= 12 chars; 409 if the email exists)
+
+### DB MCP (`MCP_DB_ENABLED=true`)
+- `POST /mcp` - read-only DB MCP (Bearer OAuth access token from the admin sign-in; 401 with `WWW-Authenticate: Bearer resource_metadata=...`)
+- `GET /.well-known/oauth-protected-resource[/mcp]`, `GET /.well-known/oauth-authorization-server[/api/admin-auth]`, `GET /.well-known/openid-configuration[/api/admin-auth]` - OAuth discovery (public)
+- `/api/admin-auth/oauth2/*` (`authorize`, `token`, `consent`, `userinfo`, `revoke`, ...), `/api/admin-auth/jwks` - the OAuth server (Better Auth)
 
 ### Bank accounts
 - `GET /bank-accounts/banks` - Supported banks (CeyPay list, cached 1h)
@@ -543,6 +563,7 @@ src/
 │   ├── ceypay/           # CeyPay aggregator off-ramp client
 │   ├── storage/          # Cloudflare R2 (presigned URLs)
 │   ├── admin/            # Admin dashboard API: auth/, analytics/, transactions/, members/, bank-reviews/, admins/
+│   ├── mcp/              # Read-only DB MCP for admins (OAuth via admin login)
 │   └── knex/             # Database connection
 ├── migrations/           # Database schema migrations
 └── seeds/               # Initial data seeding

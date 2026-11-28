@@ -5,12 +5,14 @@ import { Pool } from 'pg';
 import config from '../../../../knexfile';
 import {
   type AdminAuth,
+  type AdminAuthOptions,
   createAdminAuth,
   createAdminAuthHandler,
 } from './admin-auth.config';
 import { ADMIN_AUTH, ADMIN_AUTH_HANDLER } from './admin-auth.constants';
 import { AdminController } from './admin.controller';
 import { AdminSessionGuard } from './admin-session.guard';
+import { readMcpOAuthConfig } from '../../mcp/mcp-config.util';
 
 const ADMIN_AUTH_POOL = Symbol('ADMIN_AUTH_POOL');
 
@@ -28,6 +30,32 @@ export function createAdminAuthPool(): Pool {
   });
 }
 
+/** Options for createAdminAuth from the environment (also used by scripts). */
+export function adminAuthOptions(
+  pool: Pool,
+  configService: Pick<ConfigService, 'get'>,
+): AdminAuthOptions {
+  // MCP on: admin sign-in is also the OAuth server for /mcp (see src/modules/mcp)
+  const mcp = readMcpOAuthConfig();
+  return {
+    pool,
+    secret: configService.get<string>('BETTER_AUTH_SECRET'),
+    baseURL:
+      configService.get<string>('BETTER_AUTH_URL') ||
+      configService.get<string>('BASE_URL') ||
+      `http://localhost:${configService.get<string>('PORT') ?? 3000}`,
+    production: configService.get<string>('NODE_ENV') === 'production',
+    sameSite: configService.get<string>('ADMIN_COOKIE_SAME_SITE'),
+    mcp: mcp
+      ? {
+          resource: mcp.resourceUrl,
+          loginPage: mcp.loginPage,
+          consentPage: mcp.consentPage,
+        }
+      : undefined,
+  };
+}
+
 @Global()
 @Module({
   controllers: [AdminController],
@@ -37,16 +65,7 @@ export function createAdminAuthPool(): Pool {
       provide: ADMIN_AUTH,
       inject: [ConfigService, ADMIN_AUTH_POOL],
       useFactory: (configService: ConfigService, pool: Pool) =>
-        createAdminAuth({
-          pool,
-          secret: configService.get<string>('BETTER_AUTH_SECRET'),
-          baseURL:
-            configService.get<string>('BETTER_AUTH_URL') ||
-            configService.get<string>('BASE_URL') ||
-            `http://localhost:${configService.get<string>('PORT') ?? 3000}`,
-          production: configService.get<string>('NODE_ENV') === 'production',
-          sameSite: configService.get<string>('ADMIN_COOKIE_SAME_SITE'),
-        }),
+        createAdminAuth(adminAuthOptions(pool, configService)),
     },
     {
       provide: ADMIN_AUTH_HANDLER,
