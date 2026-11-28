@@ -90,6 +90,8 @@ const num = (value: string | number) => Number(value).toLocaleString('en-US');
  *   - held one-time buys
  *   - payments whose settlement stopped (attempts used up, e.g. a crash
  *     during the last attempt or an unknown transfer outcome)
+ *   - plans we ended after a switch or a duplicate checkout that PayHere
+ *     hasn't confirmed it stopped billing (the member may be charged twice)
  */
 @Injectable()
 export class ReviewReminderService {
@@ -109,6 +111,7 @@ export class ReviewReminderService {
           this.salesInReview(),
           this.heldBuys(),
           this.stoppedSettlements(),
+          this.plansStillBilling(),
         ])
       ).filter((group) => group.total > 0);
       if (groups.length === 0) return;
@@ -215,6 +218,55 @@ export class ReviewReminderService {
         row.gross_amount ?? '?',
         `#UID${row.user_id ?? '?'}`,
         richReason(row.hold_reason),
+      ]),
+    };
+  }
+
+  /**
+   * Stays until PayHere confirms (a successful cancel, or its own "stopped"
+   * notification) or POST /transaction/payhere-cancel/<id> records it: the
+   * member keeps being charged meanwhile.
+   */
+  private async plansStillBilling(): Promise<Group> {
+    const query = () =>
+      this.knexService
+        .knex('subscription')
+        .where('is_active', false)
+        .whereIn('ended_reason', ['SWITCHED', 'DUPLICATE'])
+        .whereNull('payhere_cancelled_at')
+        .whereRaw(`ended_at <= now() - interval '${MIN_AGE_MINUTES} minutes'`);
+    const rows = await query()
+      .select<
+        {
+          payhere_sub_id: string;
+          user_id: string;
+          ended_reason: string;
+          replaced_by_payhere_sub_id: string | null;
+        }[]
+      >(
+        'payhere_sub_id',
+        'user_id',
+        'ended_reason',
+        'replaced_by_payhere_sub_id',
+      )
+      .orderBy('ended_at')
+      .limit(LISTED_PER_GROUP);
+    const why = (row: (typeof rows)[number]) =>
+      row.ended_reason === 'SWITCHED'
+        ? `replaced by ${row.replaced_by_payhere_sub_id ?? '?'}`
+        : 'duplicate checkout';
+    return {
+      heading: 'Ended plans PayHere may still bill',
+      hint: 'POST /transaction/payhere-cancel/<id>, or ?already_cancelled=true after cancelling it in PayHere',
+      total: await this.count(query()),
+      lines: rows.map(
+        (row) => `${row.payhere_sub_id}: ${why(row)}, #UID${row.user_id}`,
+      ),
+      columns: ['Plan', 'Why it ended', 'User'],
+      rows: rows.map((row) => [
+        row.payhere_sub_id,
+        why(row),
+        `#UID${row.user_id}`,
       ]),
     };
   }

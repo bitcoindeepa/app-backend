@@ -43,7 +43,8 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
 4. **Subscription Module** (`src/modules/subscription/`)
    - User subscription lifecycle management
    - PayHere payment link generation
-   - Subscription cancellation via PayHere API
+   - Subscription cancellation via PayHere API: PayHere first, then `is_active = false` here, with no DB transaction held across the call; if our update fails after PayHere cancelled, a `stopped` alert asks a human to mark it inactive
+- Never hold a DB transaction or row lock across an external HTTP call (PayHere, CeyPay, Didit, the bot): claim the row in a short transaction, call with nothing held, record the result with a conditional update (#97)
 
 5. **Transaction Module** (`src/modules/transaction/`)
    - PayHere webhook processing and signature validation
@@ -87,11 +88,19 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - better-auth is ESM-only: it's loaded with a real dynamic `import()` (same trick as jose), so never import it statically outside `import type`
    - CORS: origins in `ADMIN_APP_URL` get an exact-match credentialed response; other origins keep `CORS_ORIGIN`, without credentials. Cookies are `SameSite=Lax` (`Secure` in production), so **sign-in only works when the dashboard and the API share a registrable domain** (`admin.<domain>` / `api.<domain>`). A dashboard on another site (a `vercel.app` preview against a `railway.app` API; `*.up.railway.app` and `*.vercel.app` are public suffixes, so even two Railway subdomains are different sites) signs in and then gets 401s. For dev/staging only, `ADMIN_COOKIE_SAME_SITE=none` makes it `SameSite=None; Secure` (HTTPS required; refused in production; Safari still blocks it). Admin requests other than GET/HEAD/OPTIONS must carry an `Origin` from `ADMIN_APP_URL` (CSRF)
    - **bank-reviews/**: admin review of users' payout bank accounts (uses `BankAccountService`)
+   - **audit-log/**: `GET /admin/audit-log` reads the audit trail (see Audit Module)
+
+16. **Audit Module** (`src/modules/audit/`, global) - the audit trail, `audit_log`: who did what as an admin, like CeyPay's (request level; no before/after row snapshots yet)
+   - **Dashboard requests:** `AdminAuditInterceptor` (global) writes an entry for every request that got past `AdminSessionGuard` (`request.admin`), reads and writes, succeeded or refused: method, path, route, params, query, body (writes only), status, duration, error message (HttpException text only). Defaults: GET `READ` / POST `CREATE` / PUT, PATCH `UPDATE` / DELETE `DELETE`, entity `admin_request`. Name what an endpoint acts on with `@Audited({ action?, entity, idFrom? })` (`idFrom`: route param, default `id`, or `'response'` for a created row's `id`); leave a polled harmless endpoint out with `@SkipAudit()` (only `pending-count`). Requests a guard refuses (401, `SellEnabledGuard`'s 503) never reach an interceptor, so aren't entries
+   - **Sign-in:** Better Auth `hooks` in `admin-auth.config.ts` (`authAuditEntry`, `admin-auth-audit.ts`): every `/sign-in/email` (refused ones too, with the email tried as `actor_email`, and the OAuth client when signing in to connect one), `/sign-out` and `/oauth2/consent` (an admin allowing or denying an MCP client: `CONSENT`, entity `oauth_consent`, id = client id)
+   - **DB MCP:** every tool call, source `MCP`, entity `mcp_request` (see MCP Module)
+   - Secrets never stored: fields named like `password`, `token`, `secret`, `cookie`, `authorization`, `oauth_query`, ... are `[REDACTED]` at any depth (`redactSecrets`); long values are cut. Never results or response bodies
+   - New admin endpoint: nothing to do (it is audited); add `@Audited` when it acts on one row. Writes are fire-and-forget (`AuditService.log`): a failed insert is logged, never fails the request
 
 11. **Bank Account Module** (`src/modules/bank-account/`) - users' payout bank accounts and their admin verification
    - User uploads a statement to R2 via a temporary presigned PUT (`POST /bank-accounts/statement-upload`), then submits the account (`POST /bank-accounts`). The backend `HEAD`s the object (exists, under the user's prefix, PDF/JPEG/PNG, <= 8 MB)
    - Every account starts `PENDING_REVIEW` (one in review/verified per user). `name_match_score` (ported CeyFi `name-match.util.ts`, account name vs **`user.kyc_full_name`**, the name Didit read from the ID) is only a reviewer hint. Never compare against `first_name`/`last_name`: those are the Telegram profile name, which the member controls. If `kyc_full_name` is missing it is fetched from Didit; without it submission is refused (503)
-   - Admin approve re-checks KYC is still `APPROVED` (409 otherwise), registers it with CeyPay (aggregator user + bank account) inside the row lock, then sets `VERIFIED`; CeyPay failure leaves it pending (502). Reject needs a reason; the same account can be resubmitted. The user gets a Telegram DM either way
+   - Admin approve re-checks KYC is still `APPROVED` (409 otherwise), registers it with CeyPay (aggregator user + bank account), then sets `VERIFIED`; CeyPay failure leaves it pending (502). Claim / call / record, never a lock across CeyPay: a short transaction claims the account (`approving_at`, 409 to a second approve, to a reject and to the member's remove while it holds; a claim older than `approvalClaimSeconds()` = max(120, 3 × `CEYPAY_TIMEOUT` + 30 s) is from a crashed approve and can be taken over, and reject/remove clear it), CeyPay is called with nothing held (an account CeyPay already lists for the member with the same bank, number **and name** is reused, since `addBankAccount` doesn't dedupe; the same number under another name, e.g. a rejected name resubmitted corrected, is added anew so payouts use the approved name), then a short transaction re-checks KYC and sets `VERIFIED` only if the claim still holds. The member's `user` row is never locked for the call (a lock there blocks every insert referencing them). Reject needs a reason; the same account can be resubmitted. The user gets a Telegram DM either way
    - `BankVerifiedGuard` (exported) gates anything that pays out to the account. Removing an account is blocked while a sell order on it is in flight
 
 12. **Sell Module** (`src/modules/sell/`) - users sell sats for LKR paid to their verified bank account by CeyPay
@@ -121,6 +130,15 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - **Signing:** `P2pBotClient` with `BITCOINDEEPA_PRIVATE_KEY_PEM`, the same key as the send API (so its public key must be both the wallet's `ed25519_public_key` and the bot's `api.p2p.service_public_key`). `/api/v1/init`: `BDB-P2P-ED25519-V1` with `sha256(credential)` and the `X-Telegram-Init-Data`/`X-Telegram-ID-Token` header. Everything else: `BDB-P2P-ED25519-V2` with the Telegram ID on line 7 and `X-BDB-User`, no Telegram header (`bot-signer.ts`, shared with the send API). The bot rejects V1 on `/p2p/*`, so the bot and this backend deploy together. Bodies are built from the documented fields only (the bot rejects unknown fields)
    - **Errors:** the bot's `403 login_required` (user not linked) → our `403 relogin_required` (not 401: our session is fine; the app logs in again, which links them). 401 is only ever our own session. A 401 on an X-BDB-User call, `bad_service_signature`, `forbidden` or a plain-text 403 is our config → 502 `p2p_unavailable` + hourly alert. On init, the bot refusing the credential is 403 `credential_rejected`. The bot's other `{code, message}` 4xx pass through (messages are user-facing). No answer/5xx on send → 502 `outcome_unknown` (retry with the same key is safe); on reads → 503
 
+15. **MCP Module** (`src/modules/mcp/`, ported from CeyPay-BE) - read-only DB MCP for admins, added in Claude as a custom connector (`docs/mcp.md`). Off unless `MCP_DB_ENABLED=true`
+   - `POST /mcp` (Streamable HTTP, stateless; GET/DELETE 405). `serverInfo` has title `Bitcoin Deepa` and `icons` = `MCP_RESOURCE_URL`'s origin + `/icon.png` (the app icon, `src/modules/brand/`, also `/favicon.ico`; public). claude.ai shows a custom connector's icon from Google's favicon of the apex domain (bitcoindeepa.com, the website), not from these. Tools: `list_tables`, `describe_table`, `get_schema`, `query`, `explain` (`mcp-db-tools.util.ts`)
+   - **Sign-in = admin login.** The admin Better Auth is also an OAuth 2.1 server (`@better-auth/mcp` + the jwt plugin, `mcpOAuthPlugins` in `admin-auth.config.ts`; tables `admin_jwks`, `admin_oauth_*`). A 401 from `/mcp` points at `/.well-known/oauth-protected-resource/mcp`; the issuer is `BASE_URL/api/admin-auth` and its discovery documents are relayed at `/.well-known/oauth-authorization-server/api/admin-auth` (`McpOAuthMetadataController`). Claude sends the admin to the dashboard's `/login`, then `/oauth/consent` (once per client)
+   - **Claude needs no client setup:** it signs in with its Client ID Metadata Document (CIMD, `@better-auth/cimd`, profile `mcp-2026-07-28`): the client_id is an https URL on claude.ai (`/oauth/mcp-oauth-client-metadata` for the apps, `/oauth/claude-code-client-metadata` for Claude Code, loopback on any port) and the code only goes to that document's redirect URIs. Only documents on `MCP_OAUTH_CLIENT_METADATA_ORIGINS` are fetched (default `https://claude.ai,https://claude.com`; empty = none). The AS metadata must keep `client_id_metadata_document_supported: true` and `none` in `token_endpoint_auth_methods_supported`, or Claude asks for a client ID
+   - No dynamic registration and no client changes through the API (`clientPrivileges`). Other clients are public (PKCE) and created with `bun run mcp:client:create --email <admin>` (signs in as that admin); `McpAuthGuard` only accepts JWT access tokens with `aud` = `MCP_RESOURCE_URL` and `azp` either a CIMD URL on an allowed origin or in `MCP_OAUTH_ALLOWED_CLIENT_IDS` (`isAllowedMcpClient`), then re-reads the admin every request (gone, not `admin`, or banned → 403)
+   - **Two locks on what is read:** the SQL is parsed (libpg-query) and checked (`mcp-sql-guard.util.ts`: one SELECT, no writes/locks/INTO, public tables only, no credential columns or blocked tables, no dangerous functions), then runs in a READ ONLY rolled-back transaction as the Postgres login `bitcoindeepa_mcp` (`mcp-grant.util.ts`), which has SELECT on every table except `EXTRA_SENSITIVE_TABLES` and never on credential columns (`isSensitiveColumn`: `*_hash`, `*_secret`, `*_token`, `token`, `password`, `private_key`, `*challenge`, `code_verifier`, ...). Its password is HMAC(`MCP_PG_PW`); `McpDbService` creates the role and re-syncs the grants on every boot (the app's DB user needs `CREATEROLE`)
+   - **New tables:** readable through MCP from the next boot. Name credential columns so `isSensitiveColumn` hides them, or add the table to `EXTRA_SENSITIVE_TABLES`
+   - Every tool call (refused ones too) goes to the audit trail (`audit_log`, source `MCP`, entity `mcp_request`: admin, client, tool, SQL, params, row count or error; never results)
+
 ### Database Schema
 
 **Tables:**
@@ -130,12 +148,14 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
 - `passkey_login_attempt`: passkey sign-ins in progress (challenge; single use, 5 min)
 - `telegram_login_attempt`: web logins in progress (state hash, PKCE verifier, return path; single use, 10 min)
 - `user`: User profiles (Telegram ID as PK, `passkey_lock_on_open` (web app asks for the passkey on open, default true), `telegram_sub` (web OIDC sub, nullable unique), personal info, address, KYC status and verification data, `avatar_seed`, `username`: the member's own Bitcoin Deepa @username, unique, lower-case, CHECK `^[a-z][a-z0-9_]{2,19}$`, claimed once; `tg_username`: their Telegram username as Telegram sent it at the last login (Mini App `user.username`, web `preferred_username`, null when none; updated on every login, not unique, for ops logs only). On the request user these are `username` (app) and `tgUsername` (Telegram); a legacy JWT's username is the Telegram one)
-- `subscription`: Active subscriptions (PayHere sub ID as PK, user ID, package ID, is_active)
+- `subscription`: Subscriptions (PayHere sub ID as PK, user ID, package ID, is_active). How a plan ended: `ended_at`, `ended_reason` (`SWITCHED`, `DUPLICATE`, `CANCELLED_BY_MEMBER`, `STOPPED_BY_PAYHERE`; null while active and for plans ended before these were recorded), `replaced_by_payhere_sub_id` (the plan that replaced it in a switch: what happened, where `buy_order.replaces_payhere_sub_id` is what was asked) and `payhere_cancelled_at` (PayHere confirmed it stopped billing: its cancel API said yes, or it notified us the plan stopped). Set them wherever a plan is turned off
 - `transaction`: Payment records (PayHere pay ID as PK, `kind` RECURRING/ONE_TIME, `transfer_memo` (the bot memo its sats are sent with), `user_id` (owner - read paths, settlement and admin use this, not the subscription), subscription ID (recurring only), `payhere_order_id` (one-time only), status, Bitcoin price, satoshis purchased, fee tracking, timestamps)
-- `buy_order`: Every checkout we start (order_id → user; `kind`; package for RECURRING, amount + currency for ONE_TIME)
+- `buy_order`: Every checkout we start (order_id → user; `kind`; package for RECURRING, amount + currency for ONE_TIME; `replaces_payhere_sub_id` = the plan a switch checkout replaces)
 - `user_bank_account`: Payout bank accounts (status PENDING_REVIEW/VERIFIED/REJECTED, statement R2 key, name-match score, reviewer, CeyPay bank id). `user.ceypay_user_id` links the user to CeyPay
 - `exchange_rate_log`: BTC/LKR rate history (BTC/USD, USDT/LKR, BTC/LKR, `is_active` = the current row, at most one)
 - `sell_order`: Sell orders (sats, gross LKR, fee LKR, bank charge LKR, BTC/LKR rate, promised LKR, CeyPay quote/payment ids, bank ref, status, retries)
+- `admin_jwks`, `admin_oauth_*`: OAuth server for the DB MCP (signing keys, clients, tokens, consents; Better Auth's schema in snake_case)
+- `audit_log`: the audit trail (action READ/CREATE/UPDATE/DELETE/SIGN_IN/SIGN_OUT/CONSENT, entity type + id, source ADMIN/MCP, admin, `actor_email`, `succeeded`, `snapshot` jsonb, IP, user agent)
 
 **Relationships:**
 - Users → Subscriptions (1:many)
@@ -189,6 +209,9 @@ bun run migrate:rollback  # Rollback all migrations
 # One-off backfills (dry run by default, --execute writes)
 bun run backfill:payhere-orders  # bind old subscriptions to their PayHere order_id
 bun run backfill:kyc-names       # store the verified ID name for already-approved members
+
+# DB MCP: register an OAuth client for a client other than Claude; prints the client ID
+bun run mcp:client:create --email <admin email>
 ```
 
 ## Environment Variables
@@ -214,6 +237,9 @@ BASE_URL=https://api.example.com  # Public URL of this API (required in producti
 BETTER_AUTH_URL=  # Optional, defaults to BASE_URL
 ADMIN_APP_URL=https://admin.example.com  # Admin dashboard origin(s), comma-separated (required in production)
 ADMIN_COOKIE_SAME_SITE=  # Optional, dev/staging only: 'none' for a dashboard on another site (default lax)
+MCP_DB_ENABLED=  # 'true' mounts the read-only DB MCP (POST /mcp); then MCP_RESOURCE_URL (…/mcp) and MCP_PG_PW (>= 32 chars) are required
+MCP_OAUTH_CLIENT_METADATA_ORIGINS=  # Optional: who may host a CIMD client document (default https://claude.ai,https://claude.com; empty = none)
+MCP_OAUTH_ALLOWED_CLIENT_IDS=  # Optional: pre-registered OAuth clients other than Claude (bun run mcp:client:create)
 ENABLE_AUTH=true  # Set to 'false' for development (bypasses auth)
 
 # PayHere Integration
@@ -311,7 +337,7 @@ PORT=3000
 
 ### Subscriptions
 - `GET /subscription/current` - Get user's current subscription (authenticated)
-- `POST /subscription/payhere-link` - Generate PayHere payment link (authenticated, **requires KYC verification**)
+- `POST /subscription/payhere-link { package_id, switch? }` - Generate PayHere payment link (authenticated, **requires KYC verification**). With an active plan: 409 unless `switch: true` (409 too for the same package); a switch checkout stores `buy_order.replaces_payhere_sub_id`, and the old plan keeps running until the new one's first SUCCESS
 - `POST /subscription/cancel` - Cancel active subscription (authenticated)
 
 ### KYC Verification
@@ -326,6 +352,12 @@ PORT=3000
 - `GET /admin/members?page=&pageSize=&kyc=&subscription=active|none&q=` - Paginated members, newest first, with active plan, settled SUCCESS-payment totals (LKR, sats) and unsettled LKR. `q` matches Telegram id, name, email or phone
 - `GET /admin/admins` - All dashboard admins (`id`, `name`, `email`, `banned`, `createdAt`), oldest first
 - `POST /admin/admins { email, name, password }` - Add an admin (password >= 12 chars; 409 if the email exists)
+- `GET /admin/audit-log?page=&pageSize=&source=ADMIN|MCP&action=&succeeded=true|false&from=&to=&q=` - The audit trail, newest first, with the admin. `q` matches admin email or name, entity id, IP, request path or MCP SQL; `from`/`to` are Sri Lanka days
+
+### DB MCP (`MCP_DB_ENABLED=true`)
+- `POST /mcp` - read-only DB MCP (Bearer OAuth access token from the admin sign-in; 401 with `WWW-Authenticate: Bearer resource_metadata=...`)
+- `GET /.well-known/oauth-protected-resource[/mcp]`, `GET /.well-known/oauth-authorization-server[/api/admin-auth]`, `GET /.well-known/openid-configuration[/api/admin-auth]` - OAuth discovery (public)
+- `/api/admin-auth/oauth2/*` (`authorize`, `token`, `consent`, `userinfo`, `revoke`, ...), `/api/admin-auth/jwks` - the OAuth server (Better Auth)
 
 ### Bank accounts
 - `GET /bank-accounts/banks` - Supported banks (CeyPay list, cached 1h)
@@ -353,12 +385,13 @@ PORT=3000
 - `POST /transaction/payhere-webhook` - PayHere webhook handler (public, MD5-signed)
 - `POST /transaction/reset-retry-count/:paymentId` - Re-enable settlement for one payment after checking it on BitcoinDeepa (internal, requires `x-admin-key`)
 - `POST /transaction/release-hold/:paymentId` - Let settlement pay a held one-time buy after a human checked it (internal, requires `x-admin-key`; 404 unless held and unsettled)
+- `POST /transaction/payhere-cancel/:subId[?already_cancelled=true]` - Stop PayHere billing a switched or duplicate plan whose automatic cancel failed: asks PayHere to cancel it again (502 if it refuses), or with `already_cancelled=true` records that someone cancelled it in the PayHere portal. Sets `payhere_cancelled_at` (internal, requires `x-admin-key`; 404 unless such a plan is still waiting)
 - `GET /transaction/list?page=&limit=` - The member's history, purchases and sales together, newest first (`created_at DESC, id DESC`; paging is across both). Returns `{ transactions, total_count, total_pages, current_page, has_more }`. Each item has a `type` (authenticated):
   - `BUY`: the `transaction` row with its package columns (as before), plus `type: 'BUY'`
   - `SELL`: `{ type: 'SELL', created_at, sell_order }`, where `sell_order` is the same view the `/sell/orders` endpoints return. No transaction fields (`payhere_pay_id`, `status`, `satoshis_purchased`...). `QUOTED` and `EXPIRED` orders are left out (nothing was sold)
   - Cached per member (`dca:history:user:<id>:*`, 120s); cleared on payment webhooks, on sale confirm and on every sell status change. Clients should treat an item with no `type` as `BUY`
 - `GET /transaction/bot-history?limit=&offset=` - The user's bot transfers (from the bot, paged by its count). Each row gets `purchase_settlement: true` when it is the transfer that settled one of the user's own SUCCESS payments (incoming, memo `... (Ref: <payment id>)`, amount = its `satoshis_purchased`; a successful transfer only once the payment is `settled`, and when `transaction.bot_payment_hash` is known (stored from `/send` or `/send/status` at settlement) only the row with that `payment_hash`, so a copied memo can't hide another transfer), so the app shows that purchase once. Each row also gets `sale_payment: true` + `sale_order_id` when it is the transfer that paid one of the user's sales (matched by `sell_order.bot_payment_hash`, the collect transfer's `payment_hash` stored when it was paid; older sales by sats + the collect memo, bare or as the bot wraps it), so the app shows that sale once, with the transfer's memo. `counterparty_username` / `counterparty_avatar_seed` are the other party's Bitcoin Deepa @username and avatar seed (null if none)
-- `GET /transaction/dca-summary` - Get DCA performance summary with total satoshis and average price (authenticated). Wallet: `total_balance` is the whole bot wallet, **savings pots included**; `spendable_balance` (what can be sold/sent), `pot_balance` and `pots` (`[{ name, balance }]`) come from the bot's `/api/v1/userbalance` (`available_balance`, `pot_balance`, `pots`). Pot sats stay in the wallet but can't move until the member withdraws them from the pot in the bot. A bot without those fields counts everything as spendable. Cached 10 s per member (`DCA_SUMMARY_TTL_SECONDS`), so a refresh shows bot-side balance and pot changes within seconds; payments, sales and sends also clear it
+- `GET /transaction/dca-summary` - Get DCA performance summary with total satoshis and average price (authenticated). Wallet: `total_balance` is the whole bot wallet, **savings pots included**; `spendable_balance` (what can be sold/sent), `pot_balance` and `pots` (`[{ name, balance }]`) come from the bot's `/api/v1/userbalance` (`available_balance`, `pot_balance`, `pots`). Pot sats stay in the wallet but can't move until the member withdraws them from the pot in the bot. A bot without those fields counts everything as spendable. Cached 10 s per member (`DCA_SUMMARY_TTL_SECONDS`), so a refresh shows bot-side balance and pot changes within seconds; payments, sales and sends also clear it. `total_lkr` prices `total_balance` with our own `getBtcLkrRate()` (`lkrValueOfSats`, rounded down to cents, like a sale's gross), not the bot's `balance_lkr` (another BTC/USD source × the bank USD selling rate), which is only the fallback while our price is down. Either way it is a plain 2-dp string (`"29941.42"`, no thousands separators; the bot's `"30,342.75"` is normalised), and `total_lkr_source` (`ours` | `bot`) says which price it used
 
 ## Development Guidelines
 
@@ -444,7 +477,8 @@ try {
 2. Implement `up()` and `down()` methods
 3. Run migration: `bun run migrate`
 4. Create corresponding seed file if needed
-- Production applies pending migrations on startup (`src/utils/run-migrations.ts`, before Nest boots); elsewhere only with `RUN_MIGRATIONS_ON_STARTUP=true` (`false` turns it off in production). Keep each migration compatible with the previous release: it keeps serving while the new one migrates, and a rollback starts an older build against the newer schema.
+- Every start applies pending migrations (`src/utils/run-migrations.ts`, before Nest boots), in every environment; `RUN_MIGRATIONS_ON_STARTUP=false` turns it off (e.g. a local `start:dev` against a shared database). Keep each migration compatible with the previous release: it keeps serving while the new one migrates, and a rollback starts an older build against the newer schema.
+- `updated_at`: the `set_updated_at()` trigger keeps it current (only when the row actually changes) on `transaction`, `user`, `subscription`, `buy_order`, `package` and `user_bank_account`, so don't set it by hand there. Attach it to new tables with `updated_at` (`CREATE TRIGGER <table>_set_updated_at BEFORE UPDATE ON <table> FOR EACH ROW EXECUTE FUNCTION set_updated_at()`). **Not** `sell_order`: its `updated_at` is set by hand on status changes and payout attempts only, and the sell crons time stuck orders from it. Not the Better Auth `admin_*` tables (the library sets its own)
 - Long or non-transactional (`transaction: false`) migrations: run them by hand with the CLI. Killed mid-run, they leave knex's lock set and the app won't start until `npx knex migrate:unlock`.
 
 ### PayHere Webhook Testing
@@ -464,6 +498,7 @@ try {
 - PayHere's md5sig (and the checkout hash) only cover merchant_id, order_id, amount, currency (and status_code). `custom_1`/`custom_2` are payer-editable and never trusted: `POST /subscription/payhere-link` stores a `buy_order` row (order_id → user, package), and the webhook creates subscriptions only from that row. Unknown order_ids are rejected with a Telegram alert. Each subscription is bound to its `payhere_order_id`.
 - Status transitions: SUCCESS can only become CHARGEBACK, CHARGEBACK is final, nothing goes back to PENDING. Out-of-order notifications are ignored.
 - A new subscription is `is_active = true` only if its first payment is SUCCESS; otherwise it is activated by its first SUCCESS.
+- **Plan switch**: a first SUCCESS while another plan is active replaces that plan only when its order's `replaces_payhere_sub_id` is exactly that plan (same member): both flip in the webhook's transaction, then the old plan is cancelled at PayHere after commit (alert if PayHere refuses or fails: a human cancels it, or it keeps billing). Otherwise it's a duplicate checkout: left inactive and cancelled at PayHere. An abandoned/declined switch changes nothing. The old plan gets `ended_reason = 'SWITCHED'` and `replaced_by_payhere_sub_id`, a duplicate `'DUPLICATE'`; `payhere_cancelled_at` only once PayHere confirms. Until then the review reminder lists it; `POST /transaction/payhere-cancel/:subId` retries or records a manual cancel.
 - `item_rec_status` -1/1 or `message_type` RECURRING_STOPPED/RECURRING_COMPLETE marks the subscription inactive.
 - SUCCESS payments saved without BTC price data (price API down and no recent rate in `exchange_rate_log`) are backfilled by a cron every minute.
 - **BitcoinDeepa bot API** (`src/modules/bitcoindeepa/`): every call is Ed25519-signed (`X-Wallet-ID`, `X-Timestamp`, `X-Nonce`, `X-Signature` over `BDB-SEND-ED25519-V1\nMETHOD\nPATH\nQUERY\nTS\nNONCE\nsha256hex(body)`; sign the exact bytes sent, new nonce per call). Env `BITCOINDEEPA_API_URL`, `BITCOINDEEPA_WALLET_ID`, `BITCOINDEEPA_PRIVATE_KEY_PEM`; `/send` timeout `BITCOINDEEPA_SEND_TIMEOUT` (95s). A 401/403 alerts at once (key/wallet/clock/IP).
@@ -482,7 +517,7 @@ try {
   - Refusal alerts are throttled per `order_id` per hour (`alertRefusedNotification`, Redis `dca:payhere:refused:<order>`): sent at the 1st, 10th, 100th... with the count.
 - **Settlement also only pays payment_ids PayHere itself lists as `RECEIVED`** (`isConfirmedByPayHere`), with the recorded amount. The webhook's md5sig doesn't cover `payment_id`, and a payer can point the unsigned `notify_url` at their own server, so a genuine signed notification can be replayed with invented `payment_id`s: this lookup is what stops those being paid. One-time buys: Retrieval API by `order_id`. Subscription charges: Subscription Manager API by subscription, then, if it isn't listed there, the Retrieval API by the subscription's `payhere_order_id` (the Subscription Manager list has come back empty in live). Not listed: deferred with backoff (PayHere can lag), then an alert after the last attempt. A lookup error (outage, 401/403) gives the attempt back and payouts wait; 401/403 alerts at once, other failures after 30 min, at most hourly. Never remove this check to keep payouts flowing during a PayHere problem.
 - Settlement re-reads the payment after the PayHere lookup and sends nothing if it is no longer an unheld, unsettled SUCCESS (a chargeback that arrived after the claim); if an earlier send had no answer it still looks for the memo, and alerts if it can't tell. A chargeback arriving during the transfer itself can't be stopped: `markSettled` marks the payment settled and a second alert says the sats were sent.
-- **Reminder** (`settlement/review-reminder.service.ts`, every 3 h, once across instances): alerts are sent once and best effort, so this repeats what still waits for a human - sales in `NEEDS_REVIEW` (until their status changes), held one-time buys and SUCCESS payments whose settlement used all attempts (both for 7 days). Items newer than 30 min are left out. The rich version shows each group as a heading, its hint and a `<table bordered striped compact>`; the plain text fallback keeps one line per item.
+- **Reminder** (`settlement/review-reminder.service.ts`, every 3 h, once across instances): alerts are sent once and best effort, so this repeats what still waits for a human - sales in `NEEDS_REVIEW` (until their status changes), held one-time buys and SUCCESS payments whose settlement used all attempts (both for 7 days), and switched or duplicate plans PayHere hasn't confirmed it stopped billing (until `payhere_cancelled_at` is set). Items newer than 30 min are left out. The rich version shows each group as a heading, its hint and a `<table bordered striped compact>`; the plain text fallback keeps one line per item.
 - Money math uses bignumber.js through `src/common/money.ts`, never floats: `toMoney` (a DB decimal string, number or BigNumber in; never `Number()`/`parseFloat` on an amount), `lkr`/`usdt`/`sats` (round at 2/8/0 dp, the rounding mode is always named), `basisPointsOf`, `sameAmount` (compare amounts, never `===` on converted floats), `satoshisFor` (sats for an amount, rounded down), `parseAmount` (PayHere's amount string, as a decimal string). Postgres `decimal`/`bigint` and `SUM()` results arrive from `pg` as strings: pass them straight to `toMoney`. Convert to a JS number only at an API response (`toApiNumber`/`toApiNumberOrNull`, for whole sats and 2-dp LKR, which a double holds exactly) and say so in a comment.
 
 ### Fee System
@@ -546,7 +581,9 @@ src/
 │   ├── sell/             # Sell sats for LKR (quotes, CeyPay payouts, refunds)
 │   ├── ceypay/           # CeyPay aggregator off-ramp client
 │   ├── storage/          # Cloudflare R2 (presigned URLs)
-│   ├── admin/            # Admin dashboard API: auth/, analytics/, transactions/, members/, bank-reviews/, admins/
+│   ├── admin/            # Admin dashboard API: auth/, analytics/, transactions/, members/, bank-reviews/, admins/, audit-log/
+│   ├── audit/            # Audit trail (audit_log): admin requests, sign-ins, MCP calls
+│   ├── mcp/              # Read-only DB MCP for admins (OAuth via admin login)
 │   └── knex/             # Database connection
 ├── migrations/           # Database schema migrations
 └── seeds/               # Initial data seeding

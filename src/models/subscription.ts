@@ -10,9 +10,26 @@ export interface Subscription {
   package_id: string;
   is_active: boolean;
   payment_processor: PaymentProcessor;
+  /** When the plan was turned off (null while active, and for plans ended before this was recorded) */
+  ended_at?: Date | null;
+  ended_reason?: SubscriptionEndReason | null;
+  /** The plan that replaced this one in a plan switch */
+  replaced_by_payhere_sub_id?: string | null;
+  /** When PayHere confirmed it stopped billing this plan */
+  payhere_cancelled_at?: Date | null;
   created_at?: Date;
   updated_at?: Date;
 }
+
+/**
+ * Why a plan ended. SWITCHED and DUPLICATE are ended by us after the member
+ * paid another checkout, so PayHere has to be told to stop billing them.
+ */
+export type SubscriptionEndReason =
+  | 'SWITCHED'
+  | 'DUPLICATE'
+  | 'CANCELLED_BY_MEMBER'
+  | 'STOPPED_BY_PAYHERE';
 
 export interface SubscriptionDetails {
   payhere_sub_id: string;

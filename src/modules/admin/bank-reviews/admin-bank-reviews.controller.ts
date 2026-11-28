@@ -20,6 +20,7 @@ import {
   RejectBankAccountDto,
 } from './dto/bank-reviews.dto';
 import { SellEnabledGuard } from '../../../common/sell-enabled';
+import { Audited, SkipAudit } from '../../audit/audited.decorator';
 
 const reviewer = ({ user }: AdminSession) => `admin:${user.email || user.id}`;
 const uuid = new ParseUUIDPipe({ version: '4' });
@@ -37,18 +38,22 @@ export class AdminBankReviewsController {
     return this.reviews.list(query);
   }
 
+  // The sidebar badge polls this every minute: not worth an audit entry each time
   @Get('pending-count')
+  @SkipAudit()
   pendingCount() {
     return this.reviews.pendingCount();
   }
 
   /** Temporary (5 min) link to the uploaded bank statement */
   @Get(':id/statement')
+  @Audited({ entity: 'user_bank_account' })
   statement(@Param('id', uuid) id: string) {
     return this.bankAccounts.statementUrl(id);
   }
 
   @Post(':id/approve')
+  @Audited({ action: 'UPDATE', entity: 'user_bank_account' })
   @UseGuards(SellEnabledGuard)
   @HttpCode(HttpStatus.OK)
   async approve(
@@ -60,6 +65,7 @@ export class AdminBankReviewsController {
   }
 
   @Post(':id/reject')
+  @Audited({ action: 'UPDATE', entity: 'user_bank_account' })
   @HttpCode(HttpStatus.OK)
   async reject(
     @Param('id', uuid) id: string,

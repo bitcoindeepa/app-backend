@@ -6,6 +6,21 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ## [Unreleased]
 
+### New
+
+- **App icon on the API**: `GET /icon.png` and `/favicon.ico` serve the Bitcoin Deepa app icon, and the DB MCP names it in `serverInfo.icons` (with `title` and `websiteUrl`), for MCP clients that show a server's icon
+- **Migrations run on every start, in every environment** (they did only in production): staging and dev databases pick up new migrations on deploy. `RUN_MIGRATIONS_ON_STARTUP=false` turns it off
+- **Read-only DB MCP for admins** (`POST /mcp`, off unless `MCP_DB_ENABLED=true`), ported from CeyPay: add it in Claude as a custom connector and sign in with your admin dashboard account. The admin sign-in is now also an OAuth 2.1 server (`/api/admin-auth/oauth2/*`). Claude connects with just the URL: it identifies itself with its published Client ID Metadata Document on claude.ai, so there is no client ID to create or paste (`MCP_OAUTH_CLIENT_METADATA_ORIGINS`); other clients are created with `bun run mcp:client:create`, and there is no dynamic registration. Queries are parsed and checked, then run read-only as a dedicated Postgres login that can't read credentials; every call is in the audit trail. See `docs/mcp.md`
+- **Audit trail** (`audit_log`, `GET /admin/audit-log`), like CeyPay's: every admin dashboard request (reads and writes, refused ones too, secrets redacted), every sign-in (failed ones too), sign-out and OAuth consent, and every DB MCP call, with the admin, IP and user agent
+- **Switch plans without cancelling first**: `POST /subscription/payhere-link { package_id, switch: true }` opens a checkout for another package while a plan is active. The old plan keeps running until the new plan's first payment succeeds; the webhook then makes the new plan active, retires the old one and cancels it at PayHere (alert if PayHere refuses). An abandoned or declined switch changes nothing. Without `switch`, a member with an active plan still gets 409. Migration: `buy_order.replaces_payhere_sub_id` (#160)
+- **How each plan ended is recorded** on `subscription`: `ended_at`, `ended_reason` (switched, duplicate, cancelled by the member, stopped by PayHere), `replaced_by_payhere_sub_id` for a switch, and `payhere_cancelled_at` once PayHere confirms it no longer bills it. Switched or duplicate plans PayHere hasn't confirmed are repeated by the 3-hourly review reminder until `POST /transaction/payhere-cancel/:subId` (`x-admin-key`) cancels them again or records a manual cancel, or PayHere's own stopped notification arrives. Plans that ended before this release keep these empty (#160)
+
+### Fixed
+
+- **`updated_at` now moves when a row changes** on `transaction`, `user`, `subscription`, `buy_order`, `package` and `user_bank_account`: a `set_updated_at()` trigger sets it (only when the row actually changed). Before, `transaction`, `user` and `buy_order` never updated it, so `/transaction/latest` returned the creation time. `sell_order` is left out on purpose: its sell timers count from `updated_at` (#148, closes #110)
+- **Wallet total value is priced with our own BTC/LKR** (`GET /transaction/dca-summary` `total_lkr`), like buys, sells and the wallet's current value, instead of the bot's figure (about 1% higher: another BTC/USD source × the bank USD selling rate). The bot's figure is only a fallback while our price is down. `total_lkr` is always a plain 2-dp string (`"29941.42"`, no thousands separators), and the new `total_lkr_source` (`ours` | `bot`) says which price it used (#147)
+- **Approving a bank account no longer locks the member while CeyPay answers** (up to ~20 s, during which their logins, payments and sell quotes waited), and **doesn't register the account at CeyPay twice** when an earlier approve's answer was lost: an account CeyPay already lists with the same bank, number and name is reused. A second approve, a reject or the member's remove during an approve gets 409. **Cancelling a subscription** no longer holds a database transaction while PayHere answers; if PayHere cancelled but our update fails, an alert asks a human to finish it (#150, closes #97)
+
 ## [2.1.0] - 2026-11-26
 
 ### New
