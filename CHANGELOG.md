@@ -13,6 +13,10 @@ To release: add the version's section below, bump `version` in `package.json`, a
 - **Read-only DB MCP for admins** (`POST /mcp`, off unless `MCP_DB_ENABLED=true`), ported from CeyPay: add it in Claude as a custom connector and sign in with your admin dashboard account. The admin sign-in is now also an OAuth 2.1 server (`/api/admin-auth/oauth2/*`). Claude connects with just the URL: it identifies itself with its published Client ID Metadata Document on claude.ai, so there is no client ID to create or paste (`MCP_OAUTH_CLIENT_METADATA_ORIGINS`); other clients are created with `bun run mcp:client:create`, and there is no dynamic registration. Queries are parsed and checked, then run read-only as a dedicated Postgres login that can't read credentials; every call is in the audit trail. See `docs/mcp.md`
 - **Audit trail** (`audit_log`, `GET /admin/audit-log`), like CeyPay's: every admin dashboard request (reads and writes, refused ones too, secrets redacted), every sign-in (failed ones too), sign-out and OAuth consent, and every DB MCP call, with the admin, IP and user agent
 
+### Fixed
+
+- **Approving a bank account no longer locks the member while CeyPay answers** (up to ~20 s, during which their logins, payments and sell quotes waited), and **doesn't register the account at CeyPay twice** when an earlier approve's answer was lost: an account CeyPay already lists with the same bank, number and name is reused. A second approve, a reject or the member's remove during an approve gets 409. **Cancelling a subscription** no longer holds a database transaction while PayHere answers; if PayHere cancelled but our update fails, an alert asks a human to finish it (#150, closes #97)
+
 ## [2.1.0] - 2026-11-26
 
 ### New

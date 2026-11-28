@@ -584,6 +584,37 @@ describe('Bank account verification (e2e)', () => {
       expect((await account(id)).ceypay_user_bank_id).toBe(existing);
     });
 
+    it('refuses a CeyPay list that is not an array, and keeps the account pending', async () => {
+      const id = await submitBankAccount(ctx, USER);
+      ctx.ceyPay.listBankAccounts.mockResolvedValueOnce({ data: [] });
+      const res = await asAdmin(ctx, cookies)
+        .post(`/admin/bank-reviews/${id}/approve`)
+        .expect(502);
+      // A clear reason, not a TypeError from calling .filter on an object
+      expect(res.body.message).toContain('unexpected bank account list');
+      expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+      const row = await account(id);
+      expect(row.status).toBe('PENDING_REVIEW');
+      expect(row.approving_at).toBeNull(); // the claim was given back
+    });
+
+    it('treats a CeyPay record without a name as another account', async () => {
+      const id = await submitBankAccount(ctx, USER);
+      ctx.ceyPay.listBankAccounts.mockResolvedValueOnce([
+        {
+          userBankId: randomUUID(),
+          bankCode: 7010,
+          bankName: 'Bank',
+          accountNumber: '1234567890',
+          accountName: null,
+        },
+      ]);
+      await asAdmin(ctx, cookies)
+        .post(`/admin/bank-reviews/${id}/approve`)
+        .expect(200, { id, status: 'VERIFIED' });
+      expect(ctx.ceyPay.addBankAccount).toHaveBeenCalledTimes(1);
+    });
+
     it("doesn't reuse a CeyPay record for the same number under another name", async () => {
       // e.g. rejected for the name, then resubmitted with it corrected:
       // payouts must go out under the name the reviewer approved

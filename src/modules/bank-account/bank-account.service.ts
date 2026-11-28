@@ -82,9 +82,11 @@ const sameAccount = (
   String(b.accountNumber).replace(/\D/g, '') ===
     account.account_number.replace(/\D/g, '');
 
-const sameName = (a: string, b: string): boolean =>
-  a.trim().replace(/\s+/g, ' ').toLowerCase() ===
-  b.trim().replace(/\s+/g, ' ').toLowerCase();
+/** Ignoring case and spacing; a missing name never matches. */
+const sameName = (a: string | null | undefined, b: string): boolean => {
+  const norm = (v: string) => v.trim().replace(/\s+/g, ' ').toLowerCase();
+  return !!a && norm(a) === norm(b);
+};
 
 export interface BankAccountRow {
   id: string;
@@ -442,9 +444,18 @@ export class BankAccountService {
             .update({ ceypay_user_id: ceypayUserId });
         });
       }
-      const known = (
-        await this.ceyPayService.listBankAccounts(ceypayUserId)
-      ).filter((b) => sameAccount(b, account));
+      const listed: unknown =
+        await this.ceyPayService.listBankAccounts(ceypayUserId);
+      // CeyPay answers a bare array (checked against its code). Anything else
+      // is refused rather than read as "none", which would add a duplicate
+      if (!Array.isArray(listed)) {
+        throw new Error(
+          'CeyPay returned an unexpected bank account list (not an array)',
+        );
+      }
+      const known = (listed as CeyPayBankAccount[]).filter((b) =>
+        sameAccount(b, account),
+      );
       const existing = known.find((b) =>
         sameName(b.accountName, account.account_name),
       );
