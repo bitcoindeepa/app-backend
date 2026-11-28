@@ -19,12 +19,10 @@ import {
   McpOAuthConfig,
   readMcpOAuthConfig,
 } from './mcp-config.util';
+import { importEsm } from '../../common/import-esm';
 
-// jose is ESM-only: loaded like in auth.service.ts
-// eslint-disable-next-line @typescript-eslint/no-implied-eval
-const importJose = new Function('return import("jose")') as () => Promise<
-  typeof import('jose')
->;
+// jose is ESM-only (see importEsm)
+const importJose = () => importEsm<typeof import('jose')>('jose');
 
 /** The admin behind one MCP request (attached as `request.mcpAdmin`). */
 export interface McpPrincipal {
