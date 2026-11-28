@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  BadGatewayException,
   NotFoundException,
   Logger,
 } from '@nestjs/common';
@@ -382,6 +383,71 @@ export class TransactionService {
   }
 
   /**
+   * Stop PayHere billing a plan we ended after a switch or a duplicate
+   * checkout, when the automatic cancel didn't go through (it's in the review
+   * reminder). Asks PayHere to cancel it again; with `alreadyCancelled` (a
+   * human cancelled it in the PayHere portal, so the API would now refuse)
+   * only records that PayHere no longer bills it. 404 unless it is such a
+   * plan still waiting for PayHere; 502 when PayHere refuses or fails.
+   */
+  async confirmPayHereCancel(
+    payhere_sub_id: string,
+    alreadyCancelled: boolean,
+  ): Promise<{ payhere_sub_id: string; ended_reason: string }> {
+    const plan = await this.knexService
+      .knex<Subscription>('subscription')
+      .select('ended_reason', 'user_id')
+      .where('payhere_sub_id', payhere_sub_id)
+      .where('is_active', false)
+      .whereIn('ended_reason', ['SWITCHED', 'DUPLICATE'])
+      .whereNull('payhere_cancelled_at')
+      .first();
+    if (!plan?.ended_reason) {
+      throw new NotFoundException(
+        `No switched or duplicate subscription ${payhere_sub_id} waiting for PayHere to stop billing it`,
+      );
+    }
+
+    if (!alreadyCancelled) {
+      let refusal: string | null = null;
+      try {
+        const result =
+          await this.payHereService.cancelSubscription(payhere_sub_id);
+        if (result.status !== 1) refusal = `PayHere refused: ${result.msg}`;
+      } catch (error: unknown) {
+        refusal = `Cancelling at PayHere failed: ${errorMessage(error)}`;
+      }
+      if (refusal) {
+        throw new BadGatewayException(
+          `${refusal}. If it is already cancelled in the PayHere portal, call again with ?already_cancelled=true.`,
+        );
+      }
+    }
+
+    await this.recordPayHereCancelled(payhere_sub_id);
+    const how = alreadyCancelled
+      ? 'marked as cancelled in PayHere by hand'
+      : 'cancelled at PayHere';
+    this.logger.warn(
+      `Subscription ${payhere_sub_id} (${plan.ended_reason}, user ${plan.user_id}) ${how}`,
+    );
+    await this.telegramLoggerService.logAlert(
+      'Subscription',
+      `${plan.ended_reason === 'SWITCHED' ? 'Replaced' : 'Duplicate'} plan ${payhere_sub_id} ${how}. PayHere no longer bills it.`,
+    );
+    return { payhere_sub_id, ended_reason: plan.ended_reason };
+  }
+
+  /** PayHere confirmed it no longer bills this plan (first time only). */
+  private async recordPayHereCancelled(payhere_sub_id: string): Promise<void> {
+    await this.knexService
+      .knex('subscription')
+      .update({ payhere_cancelled_at: this.knexService.knex.fn.now() })
+      .where('payhere_sub_id', payhere_sub_id)
+      .whereNull('payhere_cancelled_at');
+  }
+
+  /**
    * PayHere md5sig = MD5(merchant_id + order_id + amount + currency +
    * status_code + MD5(merchant_secret)). Note it does NOT cover payment_id,
    * subscription_id or custom_* - those are cross-checked against the DB in
@@ -725,11 +791,24 @@ export class TransactionService {
         }
         if (subscriptionEnded && subscription.is_active) {
           await trx('subscription')
-            .update({ is_active: false })
+            .update({
+              is_active: false,
+              ended_at: trx.fn.now(),
+              ended_reason: 'STOPPED_BY_PAYHERE',
+            })
             .where('payhere_sub_id', subscription_id);
           alerts.push(
             `PayHere ended subscription ${subscription_id} (user ${userId}): message_type=${message_type ?? '-'}, item_rec_status=${item_rec_status ?? '-'}. Marked inactive.`,
           );
+        }
+        // PayHere saying it stopped is its confirmation that it no longer
+        // bills the plan, also for a switched or duplicate plan we had
+        // already turned off (that clears it from the review reminder).
+        if (subscriptionEnded) {
+          await trx('subscription')
+            .update({ payhere_cancelled_at: trx.fn.now() })
+            .where('payhere_sub_id', subscription_id)
+            .whereNull('payhere_cancelled_at');
         }
         link = {
           kind: 'RECURRING',
@@ -1241,7 +1320,12 @@ export class TransactionService {
         order.user_id === subscription.user_id
       ) {
         await trx('subscription')
-          .update({ is_active: false })
+          .update({
+            is_active: false,
+            ended_at: trx.fn.now(),
+            ended_reason: 'SWITCHED',
+            replaced_by_payhere_sub_id: subscription.payhere_sub_id,
+          })
           .where('payhere_sub_id', otherActive.payhere_sub_id);
         await trx('subscription')
           .update({ is_active: true })
@@ -1252,6 +1336,11 @@ export class TransactionService {
         return { kind: 'SWITCHED', replacedSubId: otherActive.payhere_sub_id };
       }
 
+      // Never active, but it has started at PayHere: record it as ended so
+      // the reminder follows it until PayHere confirms the cancel.
+      await trx('subscription')
+        .update({ ended_at: trx.fn.now(), ended_reason: 'DUPLICATE' })
+        .where('payhere_sub_id', subscription.payhere_sub_id);
       this.logger.warn(
         `Subscription ${subscription.payhere_sub_id} got its first SUCCESS (${payment_id}) but user ${subscription.user_id} already has active subscription ${otherActive.payhere_sub_id} - leaving it inactive`,
       );
@@ -1283,12 +1372,13 @@ export class TransactionService {
       const result =
         await this.payHereService.cancelSubscription(replacedSubId);
       if (result.status === 1) {
+        await this.recordPayHereCancelled(replacedSubId);
         this.logger.log(`${base} Cancelled at PayHere.`);
         return null;
       }
-      return `${base} PayHere refused to cancel it (${result.msg}) - cancel it manually, or PayHere keeps billing it.`;
+      return `${base} PayHere refused to cancel it (${result.msg}) - cancel it manually, then POST /transaction/payhere-cancel/${replacedSubId}, or PayHere keeps billing it.`;
     } catch (error: unknown) {
-      return `${base} Cancelling at PayHere failed (${errorMessage(error)}) - cancel it manually, or PayHere keeps billing it.`;
+      return `${base} Cancelling at PayHere failed (${errorMessage(error)}) - retry with POST /transaction/payhere-cancel/${replacedSubId}, or PayHere keeps billing it.`;
     }
   }
 
@@ -1307,11 +1397,13 @@ export class TransactionService {
     try {
       const result =
         await this.payHereService.cancelSubscription(payhere_sub_id);
-      return result.status === 1
-        ? `${base} Cancelled at PayHere.`
-        : `${base} PayHere refused to cancel it (${result.msg}) - cancel it manually.`;
+      if (result.status === 1) {
+        await this.recordPayHereCancelled(payhere_sub_id);
+        return `${base} Cancelled at PayHere.`;
+      }
+      return `${base} PayHere refused to cancel it (${result.msg}) - cancel it manually, then POST /transaction/payhere-cancel/${payhere_sub_id}.`;
     } catch (error: unknown) {
-      return `${base} Cancelling at PayHere failed (${errorMessage(error)}) - cancel it manually.`;
+      return `${base} Cancelling at PayHere failed (${errorMessage(error)}) - retry with POST /transaction/payhere-cancel/${payhere_sub_id}.`;
     }
   }
 

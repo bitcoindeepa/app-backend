@@ -659,11 +659,21 @@ describe('PayHere webhook (e2e)', () => {
         subscription_id: 'S2',
       }).expect(200);
 
-      expect(await row('subscription', { payhere_sub_id: 'S1' })).toMatchObject(
-        { is_active: false },
-      );
+      const s1 = await row('subscription', { payhere_sub_id: 'S1' });
+      expect(s1).toMatchObject({
+        is_active: false,
+        ended_reason: 'SWITCHED',
+        replaced_by_payhere_sub_id: 'S2',
+      });
+      expect(s1.ended_at).toBeInstanceOf(Date);
+      expect(s1.payhere_cancelled_at).toBeInstanceOf(Date);
       expect(await row('subscription', { payhere_sub_id: 'S2' })).toMatchObject(
-        { is_active: true, package_id: PACKAGE_MONTHLY },
+        {
+          is_active: true,
+          package_id: PACKAGE_MONTHLY,
+          ended_at: null,
+          ended_reason: null,
+        },
       );
       expect(ctx.payHereCancel).toHaveBeenCalledWith('S1');
       expect(ctx.payHereCancel).not.toHaveBeenCalledWith('S2');
@@ -694,7 +704,7 @@ describe('PayHere webhook (e2e)', () => {
       }).expect(200);
 
       expect(await row('subscription', { payhere_sub_id: 'S1' })).toMatchObject(
-        { is_active: true },
+        { is_active: true, ended_at: null, replaced_by_payhere_sub_id: null },
       );
       expect(ctx.payHereCancel).not.toHaveBeenCalled();
     });
@@ -713,7 +723,12 @@ describe('PayHere webhook (e2e)', () => {
 
       // our side is switched either way; a human stops PayHere billing S1
       expect(await row('subscription', { payhere_sub_id: 'S1' })).toMatchObject(
-        { is_active: false },
+        {
+          is_active: false,
+          ended_reason: 'SWITCHED',
+          replaced_by_payhere_sub_id: 'S2',
+          payhere_cancelled_at: null,
+        },
       );
       expect(await row('subscription', { payhere_sub_id: 'S2' })).toMatchObject(
         { is_active: true },
@@ -727,6 +742,13 @@ describe('PayHere webhook (e2e)', () => {
     it('a switch from a plan the member already cancelled just activates', async () => {
       const order = await switchOrder();
       await http().post('/subscription/cancel').set(auth()).expect(201);
+      const s1 = await row('subscription', { payhere_sub_id: 'S1' });
+      expect(s1).toMatchObject({
+        ended_reason: 'CANCELLED_BY_MEMBER',
+        replaced_by_payhere_sub_id: null,
+      });
+      expect(s1.ended_at).toBeInstanceOf(Date);
+      expect(s1.payhere_cancelled_at).toBeInstanceOf(Date);
       ctx.payHereCancel.mockClear();
       await notify({
         ...order,
@@ -736,6 +758,13 @@ describe('PayHere webhook (e2e)', () => {
 
       expect(await row('subscription', { payhere_sub_id: 'S2' })).toMatchObject(
         { is_active: true },
+      );
+      // S1 ended by the member's cancel, not by this switch
+      expect(await row('subscription', { payhere_sub_id: 'S1' })).toMatchObject(
+        {
+          ended_reason: 'CANCELLED_BY_MEMBER',
+          replaced_by_payhere_sub_id: null,
+        },
       );
       expect(ctx.payHereCancel).not.toHaveBeenCalled();
     });
@@ -762,10 +791,110 @@ describe('PayHere webhook (e2e)', () => {
       expect(await row('subscription', { payhere_sub_id: 'S3' })).toMatchObject(
         { is_active: true },
       );
-      expect(await row('subscription', { payhere_sub_id: 'S2' })).toMatchObject(
-        { is_active: false },
-      );
+      const s2 = await row('subscription', { payhere_sub_id: 'S2' });
+      expect(s2).toMatchObject({
+        is_active: false,
+        ended_reason: 'DUPLICATE',
+        replaced_by_payhere_sub_id: null,
+      });
+      expect(s2.payhere_cancelled_at).toBeInstanceOf(Date);
       expect(ctx.payHereCancel).toHaveBeenCalledWith('S2');
+    });
+
+    describe('when PayHere keeps billing the replaced plan', () => {
+      const adminKey = { 'x-admin-key': 'test-admin-key' };
+      beforeEach(async () => {
+        ctx.payHereCancel.mockResolvedValueOnce({
+          status: -1,
+          msg: 'Unable to cancel',
+        });
+        const order = await switchOrder();
+        await notify({
+          ...order,
+          payment_id: 'P2',
+          subscription_id: 'S2',
+        }).expect(200);
+        ctx.payHereCancel.mockClear();
+      });
+
+      it("PayHere's own stopped notice records that it no longer bills it", async () => {
+        await notify({
+          order_id: (await row('subscription', { payhere_sub_id: 'S1' }))
+            .payhere_order_id as string,
+          payment_id: 'P9',
+          subscription_id: 'S1',
+          message_type: 'RECURRING_STOPPED',
+          item_rec_status: '-1',
+          status_code: '-2',
+        }).expect(200);
+
+        const s1 = await row('subscription', { payhere_sub_id: 'S1' });
+        expect(s1.payhere_cancelled_at).toBeInstanceOf(Date);
+        // still recorded as replaced, not as stopped by PayHere
+        expect(s1).toMatchObject({
+          ended_reason: 'SWITCHED',
+          replaced_by_payhere_sub_id: 'S2',
+        });
+      });
+
+      it('the admin endpoint cancels it again at PayHere and records it', async () => {
+        await http()
+          .post('/transaction/payhere-cancel/S1')
+          .set(adminKey)
+          .expect(201)
+          .expect({ payhere_sub_id: 'S1', ended_reason: 'SWITCHED' });
+
+        expect(ctx.payHereCancel).toHaveBeenCalledWith('S1');
+        expect(
+          (await row('subscription', { payhere_sub_id: 'S1' }))
+            .payhere_cancelled_at,
+        ).toBeInstanceOf(Date);
+        // done: it isn't waiting any more
+        await http()
+          .post('/transaction/payhere-cancel/S1')
+          .set(adminKey)
+          .expect(404);
+      });
+
+      it('records nothing when PayHere refuses again, unless a human says it is cancelled', async () => {
+        ctx.payHereCancel.mockResolvedValueOnce({
+          status: -1,
+          msg: 'Already cancelled',
+        });
+        await http()
+          .post('/transaction/payhere-cancel/S1')
+          .set(adminKey)
+          .expect(502);
+        expect(
+          (await row('subscription', { payhere_sub_id: 'S1' }))
+            .payhere_cancelled_at,
+        ).toBeNull();
+
+        ctx.payHereCancel.mockClear();
+        await http()
+          .post('/transaction/payhere-cancel/S1?already_cancelled=true')
+          .set(adminKey)
+          .expect(201);
+        expect(ctx.payHereCancel).not.toHaveBeenCalled();
+        expect(
+          (await row('subscription', { payhere_sub_id: 'S1' }))
+            .payhere_cancelled_at,
+        ).toBeInstanceOf(Date);
+      });
+
+      it('only takes switched or duplicate plans still waiting, with the admin key', async () => {
+        await http().post('/transaction/payhere-cancel/S1').expect(403);
+        // the active plan, and one that doesn't exist
+        await http()
+          .post('/transaction/payhere-cancel/S2')
+          .set(adminKey)
+          .expect(404);
+        await http()
+          .post('/transaction/payhere-cancel/S404')
+          .set(adminKey)
+          .expect(404);
+        expect(ctx.payHereCancel).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -921,9 +1050,13 @@ describe('PayHere webhook (e2e)', () => {
           item_rec_status,
           status_code,
         }).expect(200);
-        expect(
-          await row('subscription', { payhere_sub_id: 'S1' }),
-        ).toMatchObject({ is_active: false });
+        const s1 = await row('subscription', { payhere_sub_id: 'S1' });
+        expect(s1).toMatchObject({
+          is_active: false,
+          ended_reason: 'STOPPED_BY_PAYHERE',
+        });
+        expect(s1.ended_at).toBeInstanceOf(Date);
+        expect(s1.payhere_cancelled_at).toBeInstanceOf(Date);
       },
     );
   });

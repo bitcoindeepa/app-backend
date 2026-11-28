@@ -162,9 +162,13 @@ export class SubscriptionService {
       }
 
       // If PayHere API call succeeded, update database
+      // PayHere has just confirmed the cancel, so both times are now
       await trx('subscription')
         .update({
           is_active: false,
+          ended_at: trx.fn.now(),
+          ended_reason: 'CANCELLED_BY_MEMBER',
+          payhere_cancelled_at: trx.fn.now(),
         })
         .where('payhere_sub_id', payhere_sub_id);
 
