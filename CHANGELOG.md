@@ -13,6 +13,10 @@ To release: add the version's section below, bump `version` in `package.json`, a
 - **Read-only DB MCP for admins** (`POST /mcp`, off unless `MCP_DB_ENABLED=true`), ported from CeyPay: add it in Claude as a custom connector and sign in with your admin dashboard account. The admin sign-in is now also an OAuth 2.1 server (`/api/admin-auth/oauth2/*`). Claude connects with just the URL: it identifies itself with its published Client ID Metadata Document on claude.ai, so there is no client ID to create or paste (`MCP_OAUTH_CLIENT_METADATA_ORIGINS`); other clients are created with `bun run mcp:client:create`, and there is no dynamic registration. Queries are parsed and checked, then run read-only as a dedicated Postgres login that can't read credentials; every call is in the audit trail. See `docs/mcp.md`
 - **Audit trail** (`audit_log`, `GET /admin/audit-log`), like CeyPay's: every admin dashboard request (reads and writes, refused ones too, secrets redacted), every sign-in (failed ones too), sign-out and OAuth consent, and every DB MCP call, with the admin, IP and user agent
 
+### Fixed
+
+- **`updated_at` now moves when a row changes** on `transaction`, `user`, `subscription`, `buy_order`, `package` and `user_bank_account`: a `set_updated_at()` trigger sets it (only when the row actually changed). Before, `transaction`, `user` and `buy_order` never updated it, so `/transaction/latest` returned the creation time. `sell_order` is left out on purpose: its sell timers count from `updated_at` (#148, closes #110)
+
 ## [2.1.0] - 2026-11-26
 
 ### New
