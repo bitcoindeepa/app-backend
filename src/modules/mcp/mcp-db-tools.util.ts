@@ -14,6 +14,7 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { BRAND_ICON_SIZE } from '../brand/brand-icon';
 import {
   assertSqlAllowed,
   isSensitiveColumn,
@@ -331,6 +332,8 @@ export interface McpServerOptions {
   access: McpDbAccess;
   /** Called after every tool call, successful or not. Must not throw. */
   onToolCall?: (record: McpToolCallRecord) => void;
+  /** https URL of the app icon, shown by MCP clients (serverInfo.icons). */
+  iconUrl?: string;
 }
 
 /** Builds an MCP Server wired to the five read-only tools, ready to `connect()` to any transport. */
@@ -340,9 +343,20 @@ export function createDbMcpServer({
   envLabel,
   access,
   onToolCall,
+  iconUrl,
 }: McpServerOptions): Server {
   const server = new Server(
-    { name: 'bitcoindeepa-db-mcp', version: '1.0.0' },
+    {
+      name: 'bitcoindeepa-db-mcp',
+      title: 'Bitcoin Deepa',
+      version: '1.0.0',
+      websiteUrl: 'https://bitcoindeepa.com',
+      ...(iconUrl && {
+        icons: [
+          { src: iconUrl, mimeType: 'image/png', sizes: [BRAND_ICON_SIZE] },
+        ],
+      }),
+    },
     {
       capabilities: { tools: {} },
       instructions:

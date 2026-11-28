@@ -113,6 +113,14 @@ To stop Claude connecting: set `MCP_OAUTH_CLIENT_METADATA_ORIGINS` to empty
 (or turn the MCP off). A pre-registered client: remove its ID from
 `MCP_OAUTH_ALLOWED_CLIENT_IDS`.
 
+## Icon
+
+The server names the app icon in `serverInfo.icons`
+(`https://<api host>/icon.png`, also served as `/favicon.ico`), for MCP clients
+that show it. claude.ai doesn't use that for custom connectors: it shows
+Google's favicon for the apex domain, i.e. the bitcoindeepa.com website's
+favicon (check with `https://www.google.com/s2/favicons?domain=bitcoindeepa.com&sz=64`).
+
 ## Try it locally
 
 With `MCP_DB_ENABLED=true`, `MCP_RESOURCE_URL=http://localhost:3000/mcp`,

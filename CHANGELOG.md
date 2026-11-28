@@ -8,6 +8,7 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ### New
 
+- **App icon on the API**: `GET /icon.png` and `/favicon.ico` serve the Bitcoin Deepa app icon, and the DB MCP names it in `serverInfo.icons` (with `title` and `websiteUrl`), for MCP clients that show a server's icon
 - **Migrations run on every start, in every environment** (they did only in production): staging and dev databases pick up new migrations on deploy. `RUN_MIGRATIONS_ON_STARTUP=false` turns it off
 - **Read-only DB MCP for admins** (`POST /mcp`, off unless `MCP_DB_ENABLED=true`), ported from CeyPay: add it in Claude as a custom connector and sign in with your admin dashboard account. The admin sign-in is now also an OAuth 2.1 server (`/api/admin-auth/oauth2/*`). Claude connects with just the URL: it identifies itself with its published Client ID Metadata Document on claude.ai, so there is no client ID to create or paste (`MCP_OAUTH_CLIENT_METADATA_ORIGINS`); other clients are created with `bun run mcp:client:create`, and there is no dynamic registration. Queries are parsed and checked, then run read-only as a dedicated Postgres login that can't read credentials; every call is in the audit trail. See `docs/mcp.md`
 - **Audit trail** (`audit_log`, `GET /admin/audit-log`), like CeyPay's: every admin dashboard request (reads and writes, refused ones too, secrets redacted), every sign-in (failed ones too), sign-out and OAuth consent, and every DB MCP call, with the admin, IP and user agent

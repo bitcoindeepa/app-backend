@@ -9,6 +9,7 @@ import { UserModule } from './modules/user/user.module';
 import { TransactionModule } from './modules/transaction/transaction.module';
 import { RedisModule } from './modules/redis/redis.module';
 import { HealthModule } from './modules/health/health.module';
+import { BrandModule } from './modules/brand/brand.module';
 import { SettlementModule } from './modules/settlement/settlement.module';
 import { DiditModule } from './modules/didit/didit.module';
 import { AdminModule } from './modules/admin/admin.module';
@@ -34,6 +35,7 @@ import { validateEnv } from './config/env.validation';
     UserModule,
     TransactionModule,
     HealthModule,
+    BrandModule,
     SettlementModule,
     DiditModule,
     BankAccountModule,
