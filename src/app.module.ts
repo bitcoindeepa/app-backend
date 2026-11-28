@@ -9,6 +9,7 @@ import { UserModule } from './modules/user/user.module';
 import { TransactionModule } from './modules/transaction/transaction.module';
 import { RedisModule } from './modules/redis/redis.module';
 import { HealthModule } from './modules/health/health.module';
+import { BrandModule } from './modules/brand/brand.module';
 import { SettlementModule } from './modules/settlement/settlement.module';
 import { DiditModule } from './modules/didit/didit.module';
 import { AdminModule } from './modules/admin/admin.module';
@@ -16,6 +17,10 @@ import { BankAccountModule } from './modules/bank-account/bank-account.module';
 import { SellModule } from './modules/sell/sell.module';
 import { BuyModule } from './modules/buy/buy.module';
 import { P2pModule } from './modules/p2p/p2p.module';
+import { PasskeyModule } from './modules/passkey/passkey.module';
+import { AuditModule } from './modules/audit/audit.module';
+import { McpModule } from './modules/mcp/mcp.module';
+import { isMcpEnabled } from './modules/mcp/mcp-config.util';
 import { validateEnv } from './config/env.validation';
 
 @Module({
@@ -30,13 +35,18 @@ import { validateEnv } from './config/env.validation';
     UserModule,
     TransactionModule,
     HealthModule,
+    BrandModule,
     SettlementModule,
     DiditModule,
     BankAccountModule,
     SellModule,
     BuyModule,
     P2pModule,
+    PasskeyModule,
+    AuditModule,
     AdminModule,
+    // Read-only DB MCP for admins (Claude), off unless MCP_DB_ENABLED=true
+    ...(isMcpEnabled() ? [McpModule] : []),
   ],
 })
 export class AppModule {}

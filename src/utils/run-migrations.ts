@@ -35,14 +35,13 @@ class CompiledMigrationSource implements Knex.MigrationSource<string> {
 }
 
 /**
- * Whether to migrate on startup. RUN_MIGRATIONS_ON_STARTUP=true|false wins; unset, it runs only
- * in production, so local `start:dev` never touches a (possibly shared) DB without asking.
+ * Whether to migrate on startup: always, in every environment, unless
+ * RUN_MIGRATIONS_ON_STARTUP=false (e.g. a local `start:dev` pointed at a shared database).
  */
-function shouldRunMigrations(nodeEnv: string): boolean {
-  const flag = process.env.RUN_MIGRATIONS_ON_STARTUP;
-  if (flag === 'true') return true;
-  if (flag === 'false') return false;
-  return nodeEnv === 'production';
+export function shouldRunMigrations(
+  flag: string | undefined = process.env.RUN_MIGRATIONS_ON_STARTUP,
+): boolean {
+  return flag?.trim().toLowerCase() !== 'false';
 }
 
 /**
@@ -61,9 +60,9 @@ function shouldRunMigrations(nodeEnv: string): boolean {
  */
 export async function runMigrationsOnStartup(): Promise<void> {
   const nodeEnv = process.env.NODE_ENV || 'development';
-  if (!shouldRunMigrations(nodeEnv)) {
+  if (!shouldRunMigrations()) {
     console.log(
-      `[migrations] Skipped on startup (NODE_ENV=${nodeEnv}); set RUN_MIGRATIONS_ON_STARTUP=true or run \`npm run migrate\``,
+      `[migrations] Skipped on startup (RUN_MIGRATIONS_ON_STARTUP=false, NODE_ENV=${nodeEnv}); run \`npm run migrate\``,
     );
     return;
   }

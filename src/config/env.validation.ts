@@ -47,6 +47,8 @@ const presentOrProduction =
 const isProduction = (env: EnvironmentVariables) =>
   env.NODE_ENV === 'production';
 
+const mcpEnabled = (env: EnvironmentVariables) => env.MCP_DB_ENABLED === 'true';
+
 /** Selling also needs CeyPay's webhook key and R2: required in production once it is switched on */
 const sellRequired = (env: EnvironmentVariables) =>
   isProduction(env) && env.SELL_ENABLED === 'true';
@@ -117,6 +119,14 @@ class EnvironmentVariables {
   @ValidateIf(isProduction)
   @IsUrl({ require_tld: false, require_protocol: true })
   APP_URL?: string;
+
+  // Domain passkeys are bound to (WebAuthn RP ID). Defaults to APP_URL's
+  // host; set it to the parent domain (bitcoindeepa.com) so every subdomain
+  // shares them. Changing it later orphans every registered passkey.
+  // Empty (as in .env.template) = unset: skip the pattern
+  @ValidateIf((env: EnvironmentVariables) => !!env.WEBAUTHN_RP_ID)
+  @Matches(/^(?=.{1,253}$)[a-z0-9-]+(\.[a-z0-9-]+)*$/i)
+  WEBAUTHN_RP_ID?: string;
 
   // User-app session cookie across sites, for dev/staging only (a vercel.app
   // app with a railway.app API): 'none' = SameSite=None; Secure. Production
@@ -225,6 +235,22 @@ class EnvironmentVariables {
   @IsString()
   @IsNotEmpty()
   DIDIT_WEBHOOK_SECRET?: string;
+
+  // Didit console page (https://<host>/console/<org>/<app>/...): links Lark
+  // KYC-in-review messages to the session
+  @IsOptional()
+  @IsString()
+  DIDIT_CONSOLE_PATH?: string;
+
+  // Lark KYC group (custom bot webhook): a message per session that needs a
+  // manual decision. Unset = no message
+  @IsOptional()
+  @IsString()
+  LARK_KYC_WEBHOOK_URL?: string;
+
+  @IsOptional()
+  @IsString()
+  LARK_KYC_WEBHOOK_SECRET?: string;
 
   // Bitcoin / fees
   @IsOptional()
@@ -451,6 +477,48 @@ class EnvironmentVariables {
   @IsOptional()
   @IsUrl({ require_tld: false })
   ADMIN_DASHBOARD_URL?: string;
+
+  // Read-only DB MCP for admins (src/modules/mcp): 'true' mounts POST /mcp and
+  // makes the admin sign-in an OAuth server for it
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  MCP_DB_ENABLED?: string;
+
+  // Exact public URL of the endpoint, e.g. https://api.bitcoindeepa.com/mcp
+  @ValidateIf(mcpEnabled)
+  @IsUrl({ require_tld: false, require_protocol: true })
+  @Matches(/\/mcp\/?$/, { message: 'MCP_RESOURCE_URL must end with /mcp' })
+  MCP_RESOURCE_URL?: string;
+
+  // Secret the MCP Postgres login's password is derived from
+  @ValidateIf(mcpEnabled)
+  @IsString()
+  @MinLength(32)
+  MCP_PG_PW?: string;
+
+  // Optional pre-registered OAuth client IDs whose tokens /mcp accepts
+  // (bun run mcp:client:create). Claude itself needs none: it uses CIMD
+  @IsOptional()
+  @IsString()
+  MCP_OAUTH_ALLOWED_CLIENT_IDS?: string;
+
+  // Origins allowed to host Client ID Metadata Document clients, comma-separated
+  // (default https://claude.ai,https://claude.com; empty = none)
+  @IsOptional()
+  @IsString()
+  MCP_OAUTH_CLIENT_METADATA_ORIGINS?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(5000)
+  MCP_DB_MAX_ROWS?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1000)
+  @Max(120000)
+  MCP_DB_STATEMENT_TIMEOUT_MS?: number;
 }
 
 export function validateEnv(
