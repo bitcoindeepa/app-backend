@@ -22,18 +22,7 @@ import {
   ADMIN_ROLE,
   adminAppOrigins,
 } from './admin-auth.constants';
-
-// better-auth is ESM-only. tsc compiles this project to CommonJS and would
-// turn a normal import into require(), which Jest can't load - so load it the
-// same way auth.service.ts loads jose. Not eval of user input.
-// The random comment gives each module instance its own source: V8 caches
-// compiled functions by source text, and in Jest a cached copy would keep
-// importing through the first test file's (already torn down) environment.
-// eslint-disable-next-line @typescript-eslint/no-implied-eval
-const importEsm = new Function(
-  'specifier',
-  `return import(specifier) // ${Math.random()}`,
-) as <T>(specifier: string) => Promise<T>;
+import { importEsm } from '../../../common/import-esm';
 
 export interface AdminAuthOptions {
   pool: Pool;

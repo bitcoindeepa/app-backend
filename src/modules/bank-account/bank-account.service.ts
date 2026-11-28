@@ -301,7 +301,7 @@ export class BankAccountService {
             'id',
             rejectedSame.map((a) => a.id),
           )
-          .update({ is_active: false, updated_at: trx.fn.now() });
+          .update({ is_active: false });
       }
 
       const [inserted] = await trx<BankAccountRow>('user_bank_account')
@@ -360,7 +360,6 @@ export class BankAccountService {
         .update({
           is_active: false,
           approving_at: null,
-          updated_at: trx.fn.now(),
         });
       if (removed === 0) throw beingApproved();
     });
@@ -505,7 +504,6 @@ export class BankAccountService {
           reviewed_at: trx.fn.now(),
           rejection_reason: null,
           approving_at: null,
-          updated_at: trx.fn.now(),
         })
         .returning('*');
       return { row: updated } as const;
@@ -555,7 +553,6 @@ export class BankAccountService {
           reviewed_by: reviewer,
           reviewed_at: trx.fn.now(),
           approving_at: null,
-          updated_at: trx.fn.now(),
         })
         .returning('*');
       if (!updated) throw beingApproved();

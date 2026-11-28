@@ -161,7 +161,7 @@ export class SubscriptionService {
 
     try {
       await knex('subscription')
-        .update({ is_active: false, updated_at: knex.fn.now() })
+        .update({ is_active: false })
         .where('payhere_sub_id', payhere_sub_id);
     } catch (error) {
       // PayHere stopped billing, but the app still shows the plan as active

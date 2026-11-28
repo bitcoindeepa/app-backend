@@ -1,13 +1,11 @@
 import { UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { AuthService } from './auth.service';
+import { importEsm } from '../../common/import-esm';
 
-// jose is ESM-only; load it the same way auth.service does. Needs
+// jose is ESM-only; loaded like auth.service does. Needs
 // --experimental-vm-modules (set in the package.json test scripts).
-// eslint-disable-next-line @typescript-eslint/no-implied-eval
-const importJose = new Function('return import("jose")') as () => Promise<
-  typeof import('jose')
->;
+const importJose = () => importEsm<typeof import('jose')>('jose');
 
 const ISSUER = 'https://oauth.telegram.org';
 const CLIENT_ID = '1234567890';
