@@ -1,4 +1,5 @@
 import {
+  iconUrlFor,
   auditArgs,
   mcpAuditEntry,
   mcpPoolConnection,
@@ -111,5 +112,23 @@ describe('mcpPoolConnection', () => {
       database: 'd',
       ssl: false,
     });
+  });
+});
+
+describe('iconUrlFor', () => {
+  it.each([
+    [
+      'https://api.bitcoindeepa.com/mcp',
+      'https://api.bitcoindeepa.com/icon.png',
+    ],
+    [
+      'https://dev-api.bitcoindeepa.com/mcp',
+      'https://dev-api.bitcoindeepa.com/icon.png',
+    ],
+    ['http://localhost:3000/mcp', undefined],
+    ['not a url', undefined],
+    [undefined, undefined],
+  ])('%s -> %s', (resource, icon) => {
+    expect(iconUrlFor(resource)).toBe(icon);
   });
 });

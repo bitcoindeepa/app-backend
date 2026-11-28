@@ -20,6 +20,7 @@ import {
 } from './mcp-grant.util';
 import type { McpDbAccess } from './mcp-sql-guard.util';
 import { createDbMcpServer, McpToolCallRecord } from './mcp-db-tools.util';
+import { BRAND_ICON_PATH } from '../brand/brand-icon';
 import type { McpPrincipal } from './mcp-auth.guard';
 
 /** Longest SQL text kept per audited call. */
@@ -59,6 +60,8 @@ export class McpDbService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly passwordSecret: string | null;
   private readonly maxRows: number;
   private readonly envLabel: string;
+  /** The app icon on this API's host (MCP_RESOURCE_URL's origin). */
+  private readonly iconUrl: string | undefined;
   private schemaCache: { at: number; value: Map<string, string[]> } | null =
     null;
   /** Set once the grants are in place; queries before that would only fail. */
@@ -73,6 +76,9 @@ export class McpDbService implements OnApplicationBootstrap, OnModuleDestroy {
       this.configService.get<string>('MCP_DB_MAX_ROWS') || 500,
     );
     this.envLabel = this.configService.get<string>('NODE_ENV') || 'production';
+    this.iconUrl = iconUrlFor(
+      this.configService.get<string>('MCP_RESOURCE_URL'),
+    );
     // There is no fallback to the app's own DB user: the SQL guard is defence
     // in depth, the login's grants are the control.
     this.passwordSecret = this.configService.get<string>('MCP_PG_PW') || null;
@@ -214,6 +220,7 @@ export class McpDbService implements OnApplicationBootstrap, OnModuleDestroy {
       envLabel: this.envLabel,
       access: await this.resolveAccess(),
       onToolCall: (record) => this.recordToolCall(principal, client, record),
+      iconUrl: this.iconUrl,
     });
   }
 
@@ -362,4 +369,18 @@ export function serialiseParams(params: unknown[] | null): string | null {
   return json.length > MAX_LOGGED_PARAMS_CHARS
     ? `${json.slice(0, MAX_LOGGED_PARAMS_CHARS)}...[truncated]`
     : json;
+}
+
+/** `https://api.example.com/mcp` -> `https://api.example.com/icon.png`; none for a bad or non-https URL. */
+export function iconUrlFor(
+  resourceUrl: string | undefined,
+): string | undefined {
+  if (!resourceUrl) return undefined;
+  try {
+    const url = new URL(resourceUrl);
+    if (url.protocol !== 'https:') return undefined;
+    return new URL(BRAND_ICON_PATH, url.origin).toString();
+  } catch {
+    return undefined;
+  }
 }
