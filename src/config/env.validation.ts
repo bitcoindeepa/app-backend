@@ -496,10 +496,17 @@ class EnvironmentVariables {
   @MinLength(32)
   MCP_PG_PW?: string;
 
-  // OAuth client IDs whose tokens /mcp accepts (bun run mcp:client:create)
+  // Optional pre-registered OAuth client IDs whose tokens /mcp accepts
+  // (bun run mcp:client:create). Claude itself needs none: it uses CIMD
   @IsOptional()
   @IsString()
   MCP_OAUTH_ALLOWED_CLIENT_IDS?: string;
+
+  // Origins allowed to host Client ID Metadata Document clients, comma-separated
+  // (default https://claude.ai,https://claude.com; empty = none)
+  @IsOptional()
+  @IsString()
+  MCP_OAUTH_CLIENT_METADATA_ORIGINS?: string;
 
   @IsOptional()
   @IsInt()

@@ -132,7 +132,8 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
 15. **MCP Module** (`src/modules/mcp/`, ported from CeyPay-BE) - read-only DB MCP for admins, added in Claude as a custom connector (`docs/mcp.md`). Off unless `MCP_DB_ENABLED=true`
    - `POST /mcp` (Streamable HTTP, stateless; GET/DELETE 405). Tools: `list_tables`, `describe_table`, `get_schema`, `query`, `explain` (`mcp-db-tools.util.ts`)
    - **Sign-in = admin login.** The admin Better Auth is also an OAuth 2.1 server (`@better-auth/mcp` + the jwt plugin, `mcpOAuthPlugins` in `admin-auth.config.ts`; tables `admin_jwks`, `admin_oauth_*`). A 401 from `/mcp` points at `/.well-known/oauth-protected-resource/mcp`; the issuer is `BASE_URL/api/admin-auth` and its discovery documents are relayed at `/.well-known/oauth-authorization-server/api/admin-auth` (`McpOAuthMetadataController`). Claude sends the admin to the dashboard's `/login`, then `/oauth/consent` (once per client)
-   - No dynamic registration and no client changes through the API (`clientPrivileges`). Clients are public (PKCE) and created with `bun run mcp:client:create --email <admin>` (signs in as that admin); `McpAuthGuard` only accepts JWT access tokens with `aud` = `MCP_RESOURCE_URL` and `azp` in `MCP_OAUTH_ALLOWED_CLIENT_IDS`, then re-reads the admin every request (gone, not `admin`, or banned → 403)
+   - **Claude needs no client setup:** it signs in with its Client ID Metadata Document (CIMD, `@better-auth/cimd`, profile `mcp-2026-07-28`): the client_id is an https URL on claude.ai (`/oauth/mcp-oauth-client-metadata` for the apps, `/oauth/claude-code-client-metadata` for Claude Code, loopback on any port) and the code only goes to that document's redirect URIs. Only documents on `MCP_OAUTH_CLIENT_METADATA_ORIGINS` are fetched (default `https://claude.ai,https://claude.com`; empty = none). The AS metadata must keep `client_id_metadata_document_supported: true` and `none` in `token_endpoint_auth_methods_supported`, or Claude asks for a client ID
+   - No dynamic registration and no client changes through the API (`clientPrivileges`). Other clients are public (PKCE) and created with `bun run mcp:client:create --email <admin>` (signs in as that admin); `McpAuthGuard` only accepts JWT access tokens with `aud` = `MCP_RESOURCE_URL` and `azp` either a CIMD URL on an allowed origin or in `MCP_OAUTH_ALLOWED_CLIENT_IDS` (`isAllowedMcpClient`), then re-reads the admin every request (gone, not `admin`, or banned → 403)
    - **Two locks on what is read:** the SQL is parsed (libpg-query) and checked (`mcp-sql-guard.util.ts`: one SELECT, no writes/locks/INTO, public tables only, no credential columns or blocked tables, no dangerous functions), then runs in a READ ONLY rolled-back transaction as the Postgres login `bitcoindeepa_mcp` (`mcp-grant.util.ts`), which has SELECT on every table except `EXTRA_SENSITIVE_TABLES` and never on credential columns (`isSensitiveColumn`: `*_hash`, `*_secret`, `*_token`, `token`, `password`, `private_key`, `*challenge`, `code_verifier`, ...). Its password is HMAC(`MCP_PG_PW`); `McpDbService` creates the role and re-syncs the grants on every boot (the app's DB user needs `CREATEROLE`)
    - **New tables:** readable through MCP from the next boot. Name credential columns so `isSensitiveColumn` hides them, or add the table to `EXTRA_SENSITIVE_TABLES`
    - Every tool call (refused ones too) goes to the audit trail (`audit_log`, source `MCP`, entity `mcp_request`: admin, client, tool, SQL, params, row count or error; never results)
@@ -208,7 +209,7 @@ bun run migrate:rollback  # Rollback all migrations
 bun run backfill:payhere-orders  # bind old subscriptions to their PayHere order_id
 bun run backfill:kyc-names       # store the verified ID name for already-approved members
 
-# DB MCP: register an OAuth client (default: Claude); prints the client ID
+# DB MCP: register an OAuth client for a client other than Claude; prints the client ID
 bun run mcp:client:create --email <admin email>
 ```
 
@@ -236,7 +237,8 @@ BETTER_AUTH_URL=  # Optional, defaults to BASE_URL
 ADMIN_APP_URL=https://admin.example.com  # Admin dashboard origin(s), comma-separated (required in production)
 ADMIN_COOKIE_SAME_SITE=  # Optional, dev/staging only: 'none' for a dashboard on another site (default lax)
 MCP_DB_ENABLED=  # 'true' mounts the read-only DB MCP (POST /mcp); then MCP_RESOURCE_URL (…/mcp) and MCP_PG_PW (>= 32 chars) are required
-MCP_OAUTH_ALLOWED_CLIENT_IDS=  # OAuth clients allowed to connect (bun run mcp:client:create)
+MCP_OAUTH_CLIENT_METADATA_ORIGINS=  # Optional: who may host a CIMD client document (default https://claude.ai,https://claude.com; empty = none)
+MCP_OAUTH_ALLOWED_CLIENT_IDS=  # Optional: pre-registered OAuth clients other than Claude (bun run mcp:client:create)
 ENABLE_AUTH=true  # Set to 'false' for development (bypasses auth)
 
 # PayHere Integration

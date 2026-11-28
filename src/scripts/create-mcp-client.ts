@@ -1,16 +1,16 @@
 /**
  * Register an OAuth client that may connect to the DB MCP endpoint (/mcp).
+ * Claude (claude.ai, desktop, mobile, Claude Code) needs none: it signs in
+ * with its published Client ID Metadata Document. This is for other clients.
  *
- *   bun run mcp:client:create --email <admin email>          # Claude (claude.ai, desktop, mobile)
- *   bun run mcp:client:create --email <admin email> --name "Claude Code" \
- *     --redirect-uri http://localhost:33418/callback
+ *   bun run mcp:client:create --email <admin email> --name "MCP Inspector" \
+ *     --redirect-uri http://localhost:6274/oauth/callback
  *   node dist/src/scripts/create-mcp-client.js ...   (production build)
  *
  * Signs in as that admin (password asked for, or ADMIN_PASSWORD) and creates
  * a public client (PKCE, no secret); the admin approves it once on the
  * dashboard's consent page when connecting (--skip-consent to not ask).
- * Prints the client ID: add it to MCP_OAUTH_ALLOWED_CLIENT_IDS, and paste it
- * into the Claude connector's advanced settings (OAuth Client ID). Needs the
+ * Prints the client ID: add it to MCP_OAUTH_ALLOWED_CLIENT_IDS. Needs the
  * same env as the app (DATABASE_URL, BETTER_AUTH_SECRET, BASE_URL,
  * ADMIN_APP_URL, MCP_DB_ENABLED, MCP_RESOURCE_URL). The running app never
  * lets anyone create or change a client through the API.

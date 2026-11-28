@@ -48,11 +48,13 @@ beforeAll(async () => {
   otherKeySign = other.signer;
 });
 
+const CLAUDE_CIMD = 'https://claude.ai/oauth/mcp-client-metadata';
 const check = () => ({
   jwks,
   issuer: ISSUER,
   audience: RESOURCE,
   allowedClientIds: new Set([CLIENT]),
+  clientMetadataOrigins: new Set(['https://claude.ai']),
 });
 
 describe('verifyMcpAccessToken', () => {
@@ -61,6 +63,24 @@ describe('verifyMcpAccessToken', () => {
     await expect(verifyMcpAccessToken(token, check())).resolves.toEqual({
       claims: expect.objectContaining({ sub: 'admin1', azp: CLIENT }),
     });
+  });
+
+  it("accepts Claude's metadata-document client with no registration", async () => {
+    const token = await sign({ sub: 'admin1', azp: CLAUDE_CIMD });
+    await expect(verifyMcpAccessToken(token, check())).resolves.toHaveProperty(
+      'claims',
+    );
+  });
+
+  it.each([
+    ['a document on another origin', 'https://evil.example/claude.json'],
+    ['a look-alike origin', 'https://claude.ai.evil.example/c.json'],
+    ['a non-https document URL', 'http://claude.ai/c.json'],
+  ])('refuses a metadata-document client on %s', async (_label, azp) => {
+    const token = await sign({ sub: 'admin1', azp });
+    await expect(verifyMcpAccessToken(token, check())).resolves.toHaveProperty(
+      'error',
+    );
   });
 
   it.each([
