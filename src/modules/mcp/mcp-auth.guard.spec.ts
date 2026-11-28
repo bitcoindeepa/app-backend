@@ -7,11 +7,9 @@ import type { JSONWebKeySet } from 'jose';
 import type { AdminAuth } from '../admin/auth/admin-auth.config';
 import type { KnexService } from '../knex/knex.service';
 import { McpAuthGuard, verifyMcpAccessToken } from './mcp-auth.guard';
+import { importEsm } from '../../common/import-esm';
 
-// eslint-disable-next-line @typescript-eslint/no-implied-eval
-const importJose = new Function('return import("jose")') as () => Promise<
-  typeof import('jose')
->;
+const importJose = () => importEsm<typeof import('jose')>('jose');
 
 const ISSUER = 'https://api.example.com/api/admin-auth';
 const RESOURCE = 'https://api.example.com/mcp';
