@@ -6,6 +6,8 @@ import type {
 } from 'better-auth/plugins';
 import type { BetterAuthPlugin } from 'better-auth';
 import type { mcp as McpPlugin } from '@better-auth/mcp';
+import type { cimd as CimdPlugin } from '@better-auth/cimd';
+import type { fetchClientMetadataResource as FetchClientMetadataResource } from '@better-auth/cimd/node';
 import type {
   APIError as BetterAuthAPIError,
   createAuthMiddleware as CreateAuthMiddleware,
@@ -61,6 +63,11 @@ export interface AdminMcpOAuthOptions {
   loginPage: string;
   consentPage: string;
   /**
+   * Origins allowed to host a Client ID Metadata Document client (Claude's).
+   * Empty = no CIMD: only pre-registered clients can connect.
+   */
+  clientMetadataOrigins?: readonly string[];
+  /**
    * Lets a signed-in admin create OAuth clients. Only `bun run
    * mcp:client:create` sets it; the running app never does, so nobody can
    * create or change a client through the API.
@@ -99,7 +106,11 @@ export function adminSnakeCaseSchema(
  * access tokens (keys in admin_jwks, public set at /jwks); its own session
  * JWT route and header are turned off, so the only JWTs it issues are these.
  *
- * - No dynamic client registration: clients are created with
+ * - Claude identifies itself with a Client ID Metadata Document (CIMD): its
+ *   client_id is an https URL on claude.ai whose JSON lists its redirect URIs,
+ *   so it connects with no registration and no client id to paste. Only
+ *   documents on `clientMetadataOrigins` are fetched.
+ * - No dynamic client registration; other clients are pre-registered with
  *   `bun run mcp:client:create`, and nobody can create or change one through
  *   the API (clientPrivileges), not even a signed-in admin.
  * - authorization_code + refresh_token only (no client_credentials: every
@@ -144,10 +155,36 @@ async function mcpOAuthPlugins(
   // The schema option needs the plugin's own model list, so build it once to read it.
   const jwtSchema = adminSnakeCaseSchema(jwt().schema);
   const mcpSchema = adminSnakeCaseSchema(mcp(mcpOptions).schema);
-  return [
+  const plugins: BetterAuthPlugin[] = [
     jwt({ disableSettingJwtHeader: true, schema: jwtSchema }),
     mcp({ ...mcpOptions, schema: mcpSchema }),
   ];
+
+  const metadataOrigins = new Set(options.clientMetadataOrigins ?? []);
+  if (metadataOrigins.size > 0) {
+    const { cimd } = await importEsm<{ cimd: typeof CimdPlugin }>(
+      '@better-auth/cimd',
+    );
+    const { fetchClientMetadataResource } = await importEsm<{
+      fetchClientMetadataResource: typeof FetchClientMetadataResource;
+    }>('@better-auth/cimd/node');
+    plugins.push(
+      cimd({
+        // Resolves DNS once, refuses private addresses and redirects
+        fetchClientMetadataResource,
+        metadataProfile: 'mcp-2026-07-28',
+        // Only fetch documents from Claude's own origins
+        isMetadataDocumentUrlAllowed: (clientIdUrl) => {
+          try {
+            return metadataOrigins.has(new URL(clientIdUrl).origin);
+          } catch {
+            return false;
+          }
+        },
+      }),
+    );
+  }
+  return plugins;
 }
 
 /**

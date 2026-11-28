@@ -14,7 +14,11 @@ import { KnexService } from '../knex/knex.service';
 import { errorMessage } from '../../common/error-message';
 import type { AdminAuth } from '../admin/auth/admin-auth.config';
 import { ADMIN_AUTH, ADMIN_ROLE } from '../admin/auth/admin-auth.constants';
-import { McpOAuthConfig, readMcpOAuthConfig } from './mcp-config.util';
+import {
+  isAllowedMcpClient,
+  McpOAuthConfig,
+  readMcpOAuthConfig,
+} from './mcp-config.util';
 
 // jose is ESM-only: loaded like in auth.service.ts
 // eslint-disable-next-line @typescript-eslint/no-implied-eval
@@ -51,6 +55,8 @@ export interface McpTokenCheck {
   issuer: string;
   audience: string;
   allowedClientIds: ReadonlySet<string>;
+  /** Origins of accepted Client ID Metadata Document clients (Claude's). */
+  clientMetadataOrigins: ReadonlySet<string>;
 }
 
 /**
@@ -85,7 +91,7 @@ export async function verifyMcpAccessToken(
     };
   }
   const azp = claims.azp;
-  if (typeof azp !== 'string' || !check.allowedClientIds.has(azp)) {
+  if (typeof azp !== 'string' || !isAllowedMcpClient(check, azp)) {
     return { error: `client ${String(azp)} is not an allowed MCP client` };
   }
   // A DPoP-bound token needs a proof we don't check: refuse it
@@ -104,7 +110,8 @@ export async function verifyMcpAccessToken(
  *   no / invalid / expired token, or one for another resource → 401 +
  *     WWW-Authenticate pointing at the protected-resource metadata, which is
  *     what starts the client's OAuth flow
- *   token issued to an OAuth client not in MCP_OAUTH_ALLOWED_CLIENT_IDS → 401
+ *   token issued to an OAuth client that is neither Claude (a CIMD client_id on
+ *     claude.ai / claude.com) nor in MCP_OAUTH_ALLOWED_CLIENT_IDS → 401
  *   valid token, but the admin is gone, banned or no longer an admin → 403
  *
  * The admin is looked up on every request, so removing or banning someone
@@ -125,9 +132,12 @@ export class McpAuthGuard implements CanActivate {
       this.logger.error(
         'MCP_DB_ENABLED is true but MCP_RESOURCE_URL (https, path /mcp) or ADMIN_APP_URL is not set - the MCP endpoint is disabled.',
       );
-    } else if (this.config.allowedClientIds.size === 0) {
+    } else if (
+      this.config.allowedClientIds.size === 0 &&
+      this.config.clientMetadataOrigins.size === 0
+    ) {
       this.logger.warn(
-        'MCP_OAUTH_ALLOWED_CLIENT_IDS is empty - no MCP client can connect yet (bun run mcp:client:create).',
+        'No MCP client can connect: MCP_OAUTH_CLIENT_METADATA_ORIGINS is empty and MCP_OAUTH_ALLOWED_CLIENT_IDS is not set.',
       );
     }
   }
@@ -184,6 +194,7 @@ export class McpAuthGuard implements CanActivate {
         issuer: keys.issuer,
         audience: config.resourceUrl,
         allowedClientIds: config.allowedClientIds,
+        clientMetadataOrigins: config.clientMetadataOrigins,
       });
     };
     const first = await check(false);

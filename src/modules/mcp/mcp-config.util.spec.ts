@@ -1,4 +1,8 @@
-import { readMcpOAuthConfig } from './mcp-config.util';
+import {
+  clientMetadataOrigin,
+  isAllowedMcpClient,
+  readMcpOAuthConfig,
+} from './mcp-config.util';
 
 const env = (overrides: Record<string, string | undefined> = {}) => ({
   MCP_DB_ENABLED: 'true',
@@ -16,6 +20,10 @@ describe('readMcpOAuthConfig', () => {
       resourceMetadataUrl:
         'https://api.bitcoindeepa.com/.well-known/oauth-protected-resource/mcp',
       allowedClientIds: new Set(['abc', 'def']),
+      clientMetadataOrigins: new Set([
+        'https://claude.ai',
+        'https://claude.com',
+      ]),
       loginPage: 'https://admin.bitcoindeepa.com/login',
       consentPage: 'https://admin.bitcoindeepa.com/oauth/consent',
     });
@@ -43,5 +51,47 @@ describe('readMcpOAuthConfig', () => {
     ['no dashboard', { ADMIN_APP_URL: '' }],
   ])('is null with %s', (_label, overrides) => {
     expect(readMcpOAuthConfig(env(overrides))).toBeNull();
+  });
+
+  it('takes the metadata-document origins from the env, or none', () => {
+    expect(
+      readMcpOAuthConfig(
+        env({
+          MCP_OAUTH_CLIENT_METADATA_ORIGINS:
+            'https://Claude.ai/, https://x.example',
+        }),
+      )?.clientMetadataOrigins,
+    ).toEqual(new Set(['https://claude.ai', 'https://x.example']));
+    expect(
+      readMcpOAuthConfig(env({ MCP_OAUTH_CLIENT_METADATA_ORIGINS: '' }))
+        ?.clientMetadataOrigins.size,
+    ).toBe(0);
+  });
+});
+
+describe('isAllowedMcpClient', () => {
+  const config = {
+    allowedClientIds: new Set(['pre-registered']),
+    clientMetadataOrigins: new Set(['https://claude.ai']),
+  };
+
+  it.each([
+    ['pre-registered', true],
+    ['https://claude.ai/oauth/mcp-client-metadata', true],
+    ['https://claude.ai/oauth/claude-code-client-metadata', true],
+    ['https://claude.com/oauth/mcp-client-metadata', false],
+    ['https://claude.ai.evil.example/x', false],
+    ['https://user:pw@claude.ai/x', false],
+    ['http://claude.ai/x', false],
+    ['some-other-id', false],
+  ])('%s -> %s', (clientId, allowed) => {
+    expect(isAllowedMcpClient(config, clientId)).toBe(allowed);
+  });
+
+  it('reads the origin of a metadata-document client id only', () => {
+    expect(clientMetadataOrigin('https://claude.ai/a/b')).toBe(
+      'https://claude.ai',
+    );
+    expect(clientMetadataOrigin('opaque-id')).toBeNull();
   });
 });

@@ -52,6 +52,7 @@ export function adminAuthOptions(
           resource: mcp.resourceUrl,
           loginPage: mcp.loginPage,
           consentPage: mcp.consentPage,
+          clientMetadataOrigins: [...mcp.clientMetadataOrigins],
         }
       : undefined,
   };

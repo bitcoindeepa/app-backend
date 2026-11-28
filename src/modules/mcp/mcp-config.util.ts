@@ -8,8 +8,13 @@
  *
  *   MCP_DB_ENABLED                 'true' mounts /mcp and the OAuth endpoints
  *   MCP_RESOURCE_URL               exact public URL of the endpoint, e.g. https://api.bitcoindeepa.com/mcp
- *   MCP_OAUTH_ALLOWED_CLIENT_IDS   comma-separated OAuth client IDs whose tokens are accepted
- *                                  (created with `bun run mcp:client:create`)
+ *   MCP_OAUTH_ALLOWED_CLIENT_IDS   optional, comma-separated pre-registered OAuth client IDs whose
+ *                                  tokens are accepted (`bun run mcp:client:create`)
+ *   MCP_OAUTH_CLIENT_METADATA_ORIGINS
+ *                                  origins allowed to host a Client ID Metadata Document (CIMD)
+ *                                  client: an https client_id URL on one of them is accepted with
+ *                                  no registration (default: Claude's, https://claude.ai and
+ *                                  https://claude.com). Empty string = no CIMD clients
  *
  * The sign-in and consent pages are the admin dashboard's (first ADMIN_APP_URL).
  */
@@ -21,6 +26,12 @@ export const MCP_ENDPOINT_PATH = '/mcp';
 /** Where claude.ai (web, desktop, mobile) receives the authorization code. */
 export const CLAUDE_HOSTED_CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 
+/** Who hosts Claude's own Client ID Metadata Documents (claude.ai apps and Claude Code). */
+export const CLAUDE_CLIENT_METADATA_ORIGINS = [
+  'https://claude.ai',
+  'https://claude.com',
+];
+
 /** Admin dashboard routes the authorization server sends the browser to. */
 export const ADMIN_LOGIN_PATH = '/login';
 export const ADMIN_CONSENT_PATH = '/oauth/consent';
@@ -30,8 +41,13 @@ export interface McpOAuthConfig {
   resourceUrl: string;
   /** RFC 9728 metadata URL: `<origin>/.well-known/oauth-protected-resource<path>`. */
   resourceMetadataUrl: string;
-  /** OAuth clients whose tokens /mcp accepts (`azp` claim). */
+  /** Pre-registered OAuth clients whose tokens /mcp accepts (`azp` claim). */
   allowedClientIds: ReadonlySet<string>;
+  /**
+   * Origins whose Client ID Metadata Documents are accepted: a client_id that
+   * is an https URL on one of them needs no registration.
+   */
+  clientMetadataOrigins: ReadonlySet<string>;
   /** Absolute URLs on the admin dashboard. */
   loginPage: string;
   consentPage: string;
@@ -78,12 +94,58 @@ export function readMcpOAuthConfig(
       resourceUrl: `${resource.origin}${path}`,
       resourceMetadataUrl: `${resource.origin}/.well-known/oauth-protected-resource${path}`,
       allowedClientIds: new Set(csv(env.MCP_OAUTH_ALLOWED_CLIENT_IDS)),
+      clientMetadataOrigins: new Set(
+        (env.MCP_OAUTH_CLIENT_METADATA_ORIGINS === undefined
+          ? CLAUDE_CLIENT_METADATA_ORIGINS
+          : csv(env.MCP_OAUTH_CLIENT_METADATA_ORIGINS)
+        ).map(urlOrigin),
+      ),
       loginPage: `${dashboard}${ADMIN_LOGIN_PATH}`,
       consentPage: `${dashboard}${ADMIN_CONSENT_PATH}`,
     };
   } catch {
     return null;
   }
+}
+
+/** `https://Claude.ai/` -> `https://claude.ai`; unusable values are dropped by never matching. */
+function urlOrigin(value: string): string {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * The https origin of a Client ID Metadata Document client_id, or null when
+ * the client_id is not one (a pre-registered client's opaque id).
+ */
+export function clientMetadataOrigin(clientId: string): string | null {
+  if (!clientId.startsWith('https://')) return null;
+  try {
+    const url = new URL(clientId);
+    return url.username || url.password || url.hash ? null : url.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * May tokens issued to this OAuth client be used at /mcp? Yes for a
+ * pre-registered client in MCP_OAUTH_ALLOWED_CLIENT_IDS, or a CIMD client
+ * whose metadata document is hosted on an allowed origin (Claude's). Only
+ * Anthropic can publish a document on claude.ai, and Better Auth only
+ * redirects to the redirect_uris in that document, so nobody can mint a
+ * look-alike client whose approval sends the code elsewhere.
+ */
+export function isAllowedMcpClient(
+  config: Pick<McpOAuthConfig, 'allowedClientIds' | 'clientMetadataOrigins'>,
+  clientId: string,
+): boolean {
+  if (config.allowedClientIds.has(clientId)) return true;
+  const origin = clientMetadataOrigin(clientId);
+  return origin !== null && config.clientMetadataOrigins.has(origin);
 }
 
 function adminAppOriginsFrom(env: Env): string[] {
