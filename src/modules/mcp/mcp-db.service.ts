@@ -10,6 +10,8 @@ import { Pool, type PoolConfig } from 'pg';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { KnexService } from '../knex/knex.service';
 import { errorMessage } from '../../common/error-message';
+import { AuditEntity, type AuditEntry } from '../audit/audit.constants';
+import { AuditService } from '../audit/audit.service';
 import {
   buildMcpGrantStatements,
   classifyColumns,
@@ -46,8 +48,8 @@ export interface McpClientInfo {
  * The login's password is derived from MCP_PG_PW; this service creates the
  * role and re-syncs its grants on every boot (behind an advisory lock, since
  * replicas boot together), which picks up tables and columns added by a
- * migration. Every tool call is written to mcp_audit_log under the admin who
- * made it.
+ * migration. Every tool call is written to the audit trail (audit_log, source
+ * MCP) under the admin who made it.
  */
 @Injectable()
 export class McpDbService implements OnApplicationBootstrap, OnModuleDestroy {
@@ -65,6 +67,7 @@ export class McpDbService implements OnApplicationBootstrap, OnModuleDestroy {
   constructor(
     private readonly configService: ConfigService,
     private readonly knexService: KnexService,
+    private readonly auditService: AuditService,
   ) {
     this.maxRows = Number(
       this.configService.get<string>('MCP_DB_MAX_ROWS') || 500,
@@ -248,12 +251,7 @@ export class McpDbService implements OnApplicationBootstrap, OnModuleDestroy {
     client: McpClientInfo,
     record: McpToolCallRecord,
   ): void {
-    void this.knexService
-      .knex('mcp_audit_log')
-      .insert(mcpAuditRow(principal, client, record))
-      .catch((error: unknown) => {
-        this.logger.error(`Failed to audit MCP call: ${errorMessage(error)}`);
-      });
+    this.auditService.log(mcpAuditEntry(principal, client, record));
   }
 }
 
@@ -289,26 +287,36 @@ export function mcpPoolConnection(
   };
 }
 
-/** The mcp_audit_log row for one call. */
-export function mcpAuditRow(
+/**
+ * The audit entry for one call: action READ, entity mcp_request, source MCP.
+ * Refused or failed calls are entries too (succeeded false, with the error).
+ */
+export function mcpAuditEntry(
   principal: McpPrincipal,
   client: McpClientInfo,
   record: McpToolCallRecord,
-): Record<string, unknown> {
+): AuditEntry {
   const args = auditArgs(record.args);
+  const params = serialiseParams(record.params);
   return {
-    admin_user_id: principal.adminUserId,
-    admin_email: principal.email,
-    client_id: principal.clientId,
-    tool: record.tool.slice(0, 50),
-    sql: record.sql ? record.sql.slice(0, MAX_LOGGED_SQL_CHARS) : null,
-    params: serialiseParams(record.params),
-    arguments: args ? JSON.stringify(args) : null,
-    row_count: record.rowCount,
-    error: record.error ? record.error.slice(0, 2000) : null,
-    duration_ms: record.durationMs,
-    ip_address: client.ipAddress ?? null,
-    user_agent: client.userAgent ?? null,
+    action: 'READ',
+    entityType: AuditEntity.MCP_REQUEST,
+    source: 'MCP',
+    adminUserId: principal.adminUserId,
+    actorEmail: principal.email,
+    succeeded: !record.error,
+    snapshot: {
+      tool: record.tool.slice(0, 50),
+      client_id: principal.clientId,
+      ...(record.sql ? { sql: record.sql.slice(0, MAX_LOGGED_SQL_CHARS) } : {}),
+      ...(params ? { params } : {}),
+      ...(args ? { arguments: args } : {}),
+      ...(record.rowCount !== null ? { row_count: record.rowCount } : {}),
+      ...(record.error ? { error: record.error.slice(0, 2000) } : {}),
+      duration_ms: record.durationMs,
+    },
+    ipAddress: client.ipAddress ?? null,
+    userAgent: client.userAgent ?? null,
   };
 }
 

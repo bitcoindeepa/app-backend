@@ -1,6 +1,6 @@
 import {
   auditArgs,
-  mcpAuditRow,
+  mcpAuditEntry,
   mcpPoolConnection,
   serialiseParams,
 } from './mcp-db.service';
@@ -13,35 +13,59 @@ describe('MCP audit row', () => {
     clientId: 'c1',
   };
 
+  const call = {
+    tool: 'query',
+    sql: 'select 1',
+    params: [1, 'x'],
+    args: { table: 'user', junk: 'dropped' },
+    rowCount: 1,
+    durationMs: 5,
+    error: null,
+  };
+
   it('keeps who, what and the outcome, never results', () => {
     expect(
-      mcpAuditRow(
+      mcpAuditEntry(
         principal,
         { ipAddress: '1.2.3.4', userAgent: 'Claude' },
-        {
-          tool: 'query',
-          sql: 'select 1',
-          params: [1, 'x'],
-          args: { table: 'user', junk: 'dropped' },
-          rowCount: 1,
-          durationMs: 5,
-          error: null,
-        },
+        call,
       ),
     ).toEqual({
-      admin_user_id: 'a1',
-      admin_email: 'a@x.io',
-      client_id: 'c1',
-      tool: 'query',
-      sql: 'select 1',
-      params: '[1,"x"]',
-      arguments: '{"table":"user"}',
-      row_count: 1,
-      error: null,
-      duration_ms: 5,
-      ip_address: '1.2.3.4',
-      user_agent: 'Claude',
+      action: 'READ',
+      entityType: 'mcp_request',
+      source: 'MCP',
+      adminUserId: 'a1',
+      actorEmail: 'a@x.io',
+      succeeded: true,
+      snapshot: {
+        tool: 'query',
+        client_id: 'c1',
+        sql: 'select 1',
+        params: '[1,"x"]',
+        arguments: { table: 'user' },
+        row_count: 1,
+        duration_ms: 5,
+      },
+      ipAddress: '1.2.3.4',
+      userAgent: 'Claude',
     });
+  });
+
+  it('records a refused call as not succeeded, with the error', () => {
+    const entry = mcpAuditEntry(
+      principal,
+      {},
+      {
+        ...call,
+        rowCount: null,
+        error: 'Column "token" holds credentials',
+      },
+    );
+    expect(entry.succeeded).toBe(false);
+    expect(entry.snapshot).toMatchObject({
+      error: 'Column "token" holds credentials',
+    });
+    expect(entry.snapshot).not.toHaveProperty('row_count');
   });
 
   it('caps tool arguments and bind values', () => {

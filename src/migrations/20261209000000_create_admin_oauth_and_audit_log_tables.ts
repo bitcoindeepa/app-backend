@@ -5,7 +5,8 @@ import type { Knex } from 'knex';
 //    with the admin_ prefix like the other admin auth tables. Column names come
 //    from adminSnakeCaseSchema() in admin-auth.config.ts; this is the DDL
 //    Better Auth generates for that mapping (better-auth 1.7.28).
-// 2. mcp_audit_log: every MCP tool call, under the admin who made it.
+// 2. audit_log: who did what as an admin (src/modules/audit) - dashboard
+//    requests, sign-ins and sign-outs, OAuth consents and DB MCP calls.
 //
 // New tables only, so the previous release keeps working against this schema.
 
@@ -170,40 +171,57 @@ export async function up(knex: Knex): Promise<void> {
     create index "admin_oauth_consent_user_id_idx" on "admin_oauth_consent" ("user_id");
   `);
 
-  await knex.schema.createTable('mcp_audit_log', (table) => {
+  await knex.schema.createTable('audit_log', (table) => {
     table.uuid('id').primary().defaultTo(knex.raw('uuid_generate_v4()'));
-    // Kept after the admin is removed: admin_email says who it was
+    // READ / CREATE / UPDATE / DELETE, or SIGN_IN / SIGN_OUT / CONSENT
+    table
+      .enu('action', [
+        'READ',
+        'CREATE',
+        'UPDATE',
+        'DELETE',
+        'SIGN_IN',
+        'SIGN_OUT',
+        'CONSENT',
+      ])
+      .notNullable();
+    // What it was about: admin_request, mcp_request, admin_session,
+    // oauth_consent, or the row's table (user_bank_account, admin_user, ...)
+    table.text('entity_type').notNullable();
+    table.text('entity_id');
+    // ADMIN = the dashboard (and its sign-in), MCP = the DB MCP connector
+    table.enu('source', ['ADMIN', 'MCP']).notNullable();
+    // Kept after the admin is removed: actor_email says who it was (for a
+    // failed sign-in, the email that was tried)
     table
       .text('admin_user_id')
       .references('id')
       .inTable('admin_user')
-      .onDelete('SET NULL')
-      .index();
-    table.text('admin_email').notNullable();
-    table.text('client_id');
-    table.text('tool').notNullable();
-    table.text('sql');
-    table.text('params');
-    table.jsonb('arguments');
-    table.integer('row_count');
-    table.text('error');
-    table.integer('duration_ms').notNullable();
+      .onDelete('SET NULL');
+    table.text('actor_email');
+    table.boolean('succeeded').notNullable();
+    // Details: method, path, query, redacted body and status; or the MCP
+    // tool, SQL, params and row count / error. Never results.
+    table.jsonb('snapshot').notNullable().defaultTo('{}');
     table.text('ip_address');
     table.text('user_agent');
     table
       .timestamp('created_at', { useTz: true })
       .notNullable()
-      .defaultTo(knex.fn.now())
-      .index();
+      .defaultTo(knex.fn.now());
+
+    table.index(['created_at'], 'audit_log_created_at_idx');
+    table.index(['admin_user_id', 'created_at'], 'audit_log_admin_idx');
+    table.index(['source', 'created_at'], 'audit_log_source_idx');
   });
 
   // The analytics role gets SELECT on new tables by default privileges. These
-  // hold signing keys, client secrets, tokens and staff queries: take it back.
+  // hold signing keys, client secrets, tokens and staff activity: take it back.
   await knex.raw(`
     DO $$
     BEGIN
       IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'analytics_readonly') THEN
-        REVOKE ALL ON ${[...OAUTH_TABLES, 'mcp_audit_log'].join(', ')}
+        REVOKE ALL ON ${[...OAUTH_TABLES, 'audit_log'].join(', ')}
           FROM analytics_readonly;
       END IF;
     END
@@ -212,7 +230,7 @@ export async function up(knex: Knex): Promise<void> {
 }
 
 export async function down(knex: Knex): Promise<void> {
-  await knex.schema.dropTableIfExists('mcp_audit_log');
+  await knex.schema.dropTableIfExists('audit_log');
   // Reverse order: referencing tables go first
   for (const table of [...OAUTH_TABLES].reverse()) {
     await knex.schema.dropTableIfExists(table);

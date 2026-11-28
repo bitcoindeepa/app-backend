@@ -33,9 +33,12 @@ since BitcoinDeepa has one admin role, every admin reads the same tables.
      on the other columns. It is a member of no role, so it can't `SET ROLE`
      anywhere. If a statement got past the guard it still couldn't write or read
      a credential.
-5. **Audit.** Every tool call (refused ones too) is written to `mcp_audit_log`
-   with the admin, OAuth client, tool, SQL, bind parameters, row count or error,
-   IP and user agent. Query results are never stored.
+5. **Audit.** Every tool call (refused ones too) is written to the audit trail
+   (`audit_log`, source `MCP`, entity `mcp_request`) with the admin, OAuth
+   client, tool, SQL, bind parameters, row count or error, IP and user agent.
+   The sign-in that connected it and the admin's consent are entries there too.
+   Query results are never stored. Read it in the dashboard's Audit Log
+   (Source: MCP).
 
 ## Never readable
 

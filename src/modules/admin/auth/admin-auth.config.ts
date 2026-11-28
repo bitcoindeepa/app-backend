@@ -6,7 +6,14 @@ import type {
 } from 'better-auth/plugins';
 import type { BetterAuthPlugin } from 'better-auth';
 import type { mcp as McpPlugin } from '@better-auth/mcp';
-import type { APIError as BetterAuthAPIError } from 'better-auth/api';
+import type {
+  APIError as BetterAuthAPIError,
+  createAuthMiddleware as CreateAuthMiddleware,
+  getIP as GetIP,
+  getSessionFromCtx as GetSessionFromCtx,
+} from 'better-auth/api';
+import type { AuditEntry } from '../../audit/audit.constants';
+import { AUDITED_AUTH_PATHS, authAuditEntry } from './admin-auth-audit';
 import type { toNodeHandler as ToNodeHandler } from 'better-auth/node';
 import {
   ADMIN_AUTH_BASE_PATH,
@@ -40,6 +47,11 @@ export interface AdminAuthOptions {
    * sign in, and get a JWT access token bound to `resource`.
    */
   mcp?: AdminMcpOAuthOptions;
+  /**
+   * Receives an audit entry for every sign-in (also refused ones), sign-out
+   * and OAuth consent answer (AuditService.log in the app; unset in scripts).
+   */
+  onAudit?: (entry: AuditEntry) => void;
 }
 
 export interface AdminMcpOAuthOptions {
@@ -164,6 +176,7 @@ export async function createAdminAuth({
   production,
   sameSite,
   mcp,
+  onAudit,
 }: AdminAuthOptions) {
   const { betterAuth } = await importEsm<{ betterAuth: typeof BetterAuth }>(
     'better-auth',
@@ -171,11 +184,27 @@ export async function createAdminAuth({
   const { admin } = await importEsm<{ admin: typeof AdminPlugin }>(
     'better-auth/plugins',
   );
-  const { APIError } = await importEsm<{ APIError: typeof BetterAuthAPIError }>(
-    'better-auth/api',
-  );
+  const { APIError, createAuthMiddleware, getIP, getSessionFromCtx } =
+    await importEsm<{
+      APIError: typeof BetterAuthAPIError;
+      createAuthMiddleware: typeof CreateAuthMiddleware;
+      getIP: typeof GetIP;
+      getSessionFromCtx: typeof GetSessionFromCtx;
+    }>('better-auth/api');
 
   const timestamps = { createdAt: 'created_at', updatedAt: 'updated_at' };
+  /** Client IP (as Better Auth works it out for sessions) and user agent. */
+  const requestInfo = (ctx: {
+    request?: Request;
+    headers?: Headers;
+    context: { options: Parameters<typeof getIP>[1] };
+  }) => {
+    const headers = ctx.request?.headers ?? ctx.headers;
+    return {
+      ipAddress: headers ? getIP(headers, ctx.context.options) : null,
+      userAgent: headers?.get('user-agent') ?? null,
+    };
+  };
   const oauthPlugins = mcp ? await mcpOAuthPlugins(mcp) : [];
 
   return betterAuth({
@@ -240,6 +269,48 @@ export async function createAdminAuth({
       }),
       ...oauthPlugins,
     ],
+    // Audit trail: sign-ins (also refused ones), sign-outs and OAuth consents
+    hooks: onAudit
+      ? {
+          // A sign-out ends the session, so who it was is read before
+          before: createAuthMiddleware(async (ctx) => {
+            if (ctx.path !== '/sign-out') return;
+            const session = await getSessionFromCtx(ctx).catch(() => null);
+            const entry = authAuditEntry({
+              path: ctx.path,
+              user: session?.user,
+              ...requestInfo(ctx),
+            });
+            if (entry) onAudit(entry);
+          }),
+          after: createAuthMiddleware((ctx) => {
+            if (
+              ctx.path === '/sign-out' ||
+              !(AUDITED_AUTH_PATHS as readonly string[]).includes(ctx.path)
+            ) {
+              return Promise.resolve();
+            }
+            const returned: unknown = ctx.context.returned;
+            const failed = returned instanceof APIError;
+            const user =
+              ctx.context.newSession?.user ?? ctx.context.session?.user;
+            const entry = authAuditEntry({
+              path: ctx.path,
+              user: failed && ctx.path === '/sign-in/email' ? null : user,
+              body: ctx.body as Record<string, unknown> | undefined,
+              error: failed
+                ? {
+                    status: returned.status,
+                    message: (returned.body as { message?: unknown })?.message,
+                  }
+                : null,
+              ...requestInfo(ctx),
+            });
+            if (entry) onAudit(entry);
+            return Promise.resolve();
+          }),
+        }
+      : undefined,
     databaseHooks: {
       session: {
         create: {

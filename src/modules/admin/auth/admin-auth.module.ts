@@ -13,6 +13,7 @@ import { ADMIN_AUTH, ADMIN_AUTH_HANDLER } from './admin-auth.constants';
 import { AdminController } from './admin.controller';
 import { AdminSessionGuard } from './admin-session.guard';
 import { readMcpOAuthConfig } from '../../mcp/mcp-config.util';
+import { AuditService } from '../../audit/audit.service';
 
 const ADMIN_AUTH_POOL = Symbol('ADMIN_AUTH_POOL');
 
@@ -63,9 +64,16 @@ export function adminAuthOptions(
     { provide: ADMIN_AUTH_POOL, useFactory: createAdminAuthPool },
     {
       provide: ADMIN_AUTH,
-      inject: [ConfigService, ADMIN_AUTH_POOL],
-      useFactory: (configService: ConfigService, pool: Pool) =>
-        createAdminAuth(adminAuthOptions(pool, configService)),
+      inject: [ConfigService, ADMIN_AUTH_POOL, AuditService],
+      useFactory: (
+        configService: ConfigService,
+        pool: Pool,
+        audit: AuditService,
+      ) =>
+        createAdminAuth({
+          ...adminAuthOptions(pool, configService),
+          onAudit: (entry) => audit.log(entry),
+        }),
     },
     {
       provide: ADMIN_AUTH_HANDLER,

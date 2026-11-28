@@ -17,6 +17,7 @@ import { SellModule } from './modules/sell/sell.module';
 import { BuyModule } from './modules/buy/buy.module';
 import { P2pModule } from './modules/p2p/p2p.module';
 import { PasskeyModule } from './modules/passkey/passkey.module';
+import { AuditModule } from './modules/audit/audit.module';
 import { McpModule } from './modules/mcp/mcp.module';
 import { isMcpEnabled } from './modules/mcp/mcp-config.util';
 import { validateEnv } from './config/env.validation';
@@ -40,6 +41,7 @@ import { validateEnv } from './config/env.validation';
     BuyModule,
     P2pModule,
     PasskeyModule,
+    AuditModule,
     AdminModule,
     // Read-only DB MCP for admins (Claude), off unless MCP_DB_ENABLED=true
     ...(isMcpEnabled() ? [McpModule] : []),

@@ -86,6 +86,14 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - better-auth is ESM-only: it's loaded with a real dynamic `import()` (same trick as jose), so never import it statically outside `import type`
    - CORS: origins in `ADMIN_APP_URL` get an exact-match credentialed response; other origins keep `CORS_ORIGIN`, without credentials. Cookies are `SameSite=Lax` (`Secure` in production), so **sign-in only works when the dashboard and the API share a registrable domain** (`admin.<domain>` / `api.<domain>`). A dashboard on another site (a `vercel.app` preview against a `railway.app` API; `*.up.railway.app` and `*.vercel.app` are public suffixes, so even two Railway subdomains are different sites) signs in and then gets 401s. For dev/staging only, `ADMIN_COOKIE_SAME_SITE=none` makes it `SameSite=None; Secure` (HTTPS required; refused in production; Safari still blocks it). Admin requests other than GET/HEAD/OPTIONS must carry an `Origin` from `ADMIN_APP_URL` (CSRF)
    - **bank-reviews/**: admin review of users' payout bank accounts (uses `BankAccountService`)
+   - **audit-log/**: `GET /admin/audit-log` reads the audit trail (see Audit Module)
+
+16. **Audit Module** (`src/modules/audit/`, global) - the audit trail, `audit_log`: who did what as an admin, like CeyPay's (request level; no before/after row snapshots yet)
+   - **Dashboard requests:** `AdminAuditInterceptor` (global) writes an entry for every request that got past `AdminSessionGuard` (`request.admin`), reads and writes, succeeded or refused: method, path, route, params, query, body (writes only), status, duration, error message (HttpException text only). Defaults: GET `READ` / POST `CREATE` / PUT, PATCH `UPDATE` / DELETE `DELETE`, entity `admin_request`. Name what an endpoint acts on with `@Audited({ action?, entity, idFrom? })` (`idFrom`: route param, default `id`, or `'response'` for a created row's `id`); leave a polled harmless endpoint out with `@SkipAudit()` (only `pending-count`). Requests a guard refuses (401, `SellEnabledGuard`'s 503) never reach an interceptor, so aren't entries
+   - **Sign-in:** Better Auth `hooks` in `admin-auth.config.ts` (`authAuditEntry`, `admin-auth-audit.ts`): every `/sign-in/email` (refused ones too, with the email tried as `actor_email`, and the OAuth client when signing in to connect one), `/sign-out` and `/oauth2/consent` (an admin allowing or denying an MCP client: `CONSENT`, entity `oauth_consent`, id = client id)
+   - **DB MCP:** every tool call, source `MCP`, entity `mcp_request` (see MCP Module)
+   - Secrets never stored: fields named like `password`, `token`, `secret`, `cookie`, `authorization`, `oauth_query`, ... are `[REDACTED]` at any depth (`redactSecrets`); long values are cut. Never results or response bodies
+   - New admin endpoint: nothing to do (it is audited); add `@Audited` when it acts on one row. Writes are fire-and-forget (`AuditService.log`): a failed insert is logged, never fails the request
 
 11. **Bank Account Module** (`src/modules/bank-account/`) - users' payout bank accounts and their admin verification
    - User uploads a statement to R2 via a temporary presigned PUT (`POST /bank-accounts/statement-upload`), then submits the account (`POST /bank-accounts`). The backend `HEAD`s the object (exists, under the user's prefix, PDF/JPEG/PNG, <= 8 MB)
@@ -126,7 +134,7 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - No dynamic registration and no client changes through the API (`clientPrivileges`). Clients are public (PKCE) and created with `bun run mcp:client:create --email <admin>` (signs in as that admin); `McpAuthGuard` only accepts JWT access tokens with `aud` = `MCP_RESOURCE_URL` and `azp` in `MCP_OAUTH_ALLOWED_CLIENT_IDS`, then re-reads the admin every request (gone, not `admin`, or banned → 403)
    - **Two locks on what is read:** the SQL is parsed (libpg-query) and checked (`mcp-sql-guard.util.ts`: one SELECT, no writes/locks/INTO, public tables only, no credential columns or blocked tables, no dangerous functions), then runs in a READ ONLY rolled-back transaction as the Postgres login `bitcoindeepa_mcp` (`mcp-grant.util.ts`), which has SELECT on every table except `EXTRA_SENSITIVE_TABLES` and never on credential columns (`isSensitiveColumn`: `*_hash`, `*_secret`, `*_token`, `token`, `password`, `private_key`, `*challenge`, `code_verifier`, ...). Its password is HMAC(`MCP_PG_PW`); `McpDbService` creates the role and re-syncs the grants on every boot (the app's DB user needs `CREATEROLE`)
    - **New tables:** readable through MCP from the next boot. Name credential columns so `isSensitiveColumn` hides them, or add the table to `EXTRA_SENSITIVE_TABLES`
-   - Every tool call (refused ones too) goes to `mcp_audit_log` (admin, client, tool, SQL, params, row count or error; never results)
+   - Every tool call (refused ones too) goes to the audit trail (`audit_log`, source `MCP`, entity `mcp_request`: admin, client, tool, SQL, params, row count or error; never results)
 
 ### Database Schema
 
@@ -144,7 +152,7 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
 - `exchange_rate_log`: BTC/LKR rate history (BTC/USD, USDT/LKR, BTC/LKR, `is_active` = the current row, at most one)
 - `sell_order`: Sell orders (sats, gross LKR, fee LKR, bank charge LKR, BTC/LKR rate, promised LKR, CeyPay quote/payment ids, bank ref, status, retries)
 - `admin_jwks`, `admin_oauth_*`: OAuth server for the DB MCP (signing keys, clients, tokens, consents; Better Auth's schema in snake_case)
-- `mcp_audit_log`: every DB MCP tool call
+- `audit_log`: the audit trail (action READ/CREATE/UPDATE/DELETE/SIGN_IN/SIGN_OUT/CONSENT, entity type + id, source ADMIN/MCP, admin, `actor_email`, `succeeded`, `snapshot` jsonb, IP, user agent)
 
 **Relationships:**
 - Users → Subscriptions (1:many)
@@ -337,6 +345,7 @@ PORT=3000
 - `GET /admin/members?page=&pageSize=&kyc=&subscription=active|none&q=` - Paginated members, newest first, with active plan, settled SUCCESS-payment totals (LKR, sats) and unsettled LKR. `q` matches Telegram id, name, email or phone
 - `GET /admin/admins` - All dashboard admins (`id`, `name`, `email`, `banned`, `createdAt`), oldest first
 - `POST /admin/admins { email, name, password }` - Add an admin (password >= 12 chars; 409 if the email exists)
+- `GET /admin/audit-log?page=&pageSize=&source=ADMIN|MCP&action=&succeeded=true|false&from=&to=&q=` - The audit trail, newest first, with the admin. `q` matches admin email or name, entity id, IP, request path or MCP SQL; `from`/`to` are Sri Lanka days
 
 ### DB MCP (`MCP_DB_ENABLED=true`)
 - `POST /mcp` - read-only DB MCP (Bearer OAuth access token from the admin sign-in; 401 with `WWW-Authenticate: Bearer resource_metadata=...`)
@@ -562,7 +571,8 @@ src/
 │   ├── sell/             # Sell sats for LKR (quotes, CeyPay payouts, refunds)
 │   ├── ceypay/           # CeyPay aggregator off-ramp client
 │   ├── storage/          # Cloudflare R2 (presigned URLs)
-│   ├── admin/            # Admin dashboard API: auth/, analytics/, transactions/, members/, bank-reviews/, admins/
+│   ├── admin/            # Admin dashboard API: auth/, analytics/, transactions/, members/, bank-reviews/, admins/, audit-log/
+│   ├── audit/            # Audit trail (audit_log): admin requests, sign-ins, MCP calls
 │   ├── mcp/              # Read-only DB MCP for admins (OAuth via admin login)
 │   └── knex/             # Database connection
 ├── migrations/           # Database schema migrations
