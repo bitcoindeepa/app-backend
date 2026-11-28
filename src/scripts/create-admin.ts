@@ -7,37 +7,17 @@
  * The password is asked for interactively (hidden), or read from
  * ADMIN_PASSWORD for non-interactive use.
  */
-import { createInterface } from 'readline';
-import { Writable } from 'stream';
 import { createAdminAuth } from '../modules/admin/auth/admin-auth.config';
 import { createAdminAuthPool } from '../modules/admin/auth/admin-auth.module';
 import { ADMIN_ROLE } from '../modules/admin/auth/admin-auth.constants';
 import { errorMessage } from '../common/error-message';
+import { askHidden } from './ask-hidden';
 
 const MIN_PASSWORD_LENGTH = 12;
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
   return index === -1 ? undefined : process.argv[index + 1];
-}
-
-function askHidden(question: string): Promise<string> {
-  let muted = false;
-  const output = new Writable({
-    write(chunk: Buffer, _encoding, done) {
-      if (!muted) process.stdout.write(chunk);
-      done();
-    },
-  });
-  const rl = createInterface({ input: process.stdin, output, terminal: true });
-  return new Promise((resolve) => {
-    rl.question(question, (answer) => {
-      rl.close();
-      process.stdout.write('\n');
-      resolve(answer);
-    });
-    muted = true;
-  });
 }
 
 async function main(): Promise<void> {

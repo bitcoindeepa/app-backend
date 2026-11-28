@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Logger, Post, UseGuards } from '@nestjs/common';
 import type { AdminSession } from '../auth/admin-auth.config';
+import { Audited } from '../../audit/audited.decorator';
 import { AdminSessionGuard } from '../auth/admin-session.guard';
 import { CurrentAdmin } from '../auth/current-admin.decorator';
 import { AdminAdminsService } from './admin-admins.service';
@@ -18,6 +19,7 @@ export class AdminAdminsController {
   }
 
   @Post()
+  @Audited({ action: 'CREATE', entity: 'admin_user', idFrom: 'response' })
   async create(
     @Body() body: CreateAdminDto,
     @CurrentAdmin() { user }: AdminSession,
