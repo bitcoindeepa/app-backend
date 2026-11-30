@@ -126,6 +126,9 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | --- | --- |
 | `DATABASE_URL` | Postgres connection string; used before the `PG_*` values |
 | `PG_HOST`, `PG_PORT`, `PG_DB`, `PG_USER`, `PG_PW` | Postgres connection as separate values |
+| `DB_POOL_MAX` | Database connections per process (15); Better Auth adds 5 and startup migrations 1 |
+| `DB_STATEMENT_TIMEOUT_MS`, `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | Limits on the app's queries (60000) and on idle open transactions (300000); 0 = none. Migrations get neither |
+| `DB_SSL` | `disable`, `require` (no certificate check) or `verify`; unset, `DATABASE_URL`'s own `sslmode` decides |
 | `RUN_MIGRATIONS_ON_STARTUP` | Migrations run every time the app starts, in every environment; `false` turns that off (e.g. a local app pointed at a shared database) |
 | `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration |
 | `REDIS_URL` | Redis connection string; without Redis, caching and rate limits are off |
