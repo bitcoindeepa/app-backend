@@ -468,8 +468,8 @@ try {
 - DB pool settings live only in `knexfile.ts`.
 
 ### Configuration
-- `ConfigModule.forRoot({ isGlobal: true, validate })` loads `.env` and validates it at startup (`src/config/env.validation.ts`). Add new env vars there; the app refuses to boot on missing/invalid values.
-- Production additionally requires `TELEGRAM_BOT_TOKEN`, `PAYHERE_MERCHANT_ID`, `PAYHERE_MERCHANT_SECRET`, `DIDIT_WEBHOOK_SECRET`, the CeyPay API (`CEYPAY_API_URL`, `CEYPAY_API_KEY_ID`, `CEYPAY_API_SECRET`, it prices every buy), and with `SELL_ENABLED=true` the CeyPay webhook key + R2.
+- `ConfigModule.forRoot({ isGlobal: true, validate })` loads `.env` and validates it at startup (`src/config/env.validation.ts`). Add new env vars there; the app refuses to boot on missing/invalid values. Every variable the code reads belongs there (optional ones too, so a malformed value fails at boot); guard optional ones with `ValidateIf(whenSet(...))`, since `.env.template` ships empty values and `@IsOptional` doesn't skip `''`.
+- Production additionally requires `TELEGRAM_BOT_TOKEN`, `PAYHERE_MERCHANT_ID`, `PAYHERE_MERCHANT_SECRET`, `PAYHERE_RETURN_URL`/`PAYHERE_CANCEL_URL` (`PAYHERE_NOTIFY_URL` defaults to `BASE_URL/transaction/payhere-webhook`), `ADMIN_API_KEY` (>= 16 chars), `LOG_GROUP_ID`, `DATABASE_URL` or `PG_HOST`, `REDIS_URL` or `REDIS_HOST`, `DIDIT_API_KEY`/`DIDIT_WORKFLOW_ID`, `DIDIT_WEBHOOK_SECRET`, the CeyPay API (`CEYPAY_API_URL`, `CEYPAY_API_KEY_ID`, `CEYPAY_API_SECRET`, it prices every buy), and with `SELL_ENABLED=true` the CeyPay webhook key + R2.
 - `app.enableShutdownHooks()` is on, so `onModuleDestroy` (DB pool, Redis) runs on SIGTERM.
 
 ### Database Migrations
