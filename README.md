@@ -359,7 +359,7 @@ All run inside the app with `@nestjs/schedule`. Some claim a Redis key so they r
 
 - **Every 10 seconds:** send sats for unsettled payments; follow sell payment requests
 - **Every 30 seconds:** retry sell payouts
-- **Every minute:** log the BTC/LKR rate; price payments saved without one; fill missing payment owners; poll sends
+- **Every minute:** log the BTC/LKR rate; price payments saved without one; fill missing payment owners; poll sends and sale refunds
   waiting for approval; expire sell quotes; move stuck sell orders to review
 - **Every 5 minutes:** ask CeyPay about payouts still pending after 10 minutes
 - **Every 10 minutes:** alert once on a payout pending over 2 hours

@@ -1133,6 +1133,133 @@ describe('Sell flow (e2e)', () => {
       );
     });
 
+    describe('a refund waiting for approval in the bot (#114)', () => {
+      /** A sale whose payout failed and whose refund the bot holds for approval */
+      const refundAwaitingApproval = async () => {
+        ctx.bitcoinDeepa.transferFunds.mockResolvedValueOnce({
+          success: false,
+          awaiting_approval_id: 'send-appr-1',
+          message: 'Awaiting approval',
+        });
+        const q = await quote();
+        await asUser(ctx, USER)
+          .post(`/sell/orders/${q.id}/confirm`)
+          .expect(200);
+        const row = await order(q.id);
+        await webhook({
+          event: 'payment.failed',
+          paymentId: row.ceypay_payment_id,
+          externalRef: q.id,
+          failureReason: 'Invalid account',
+        }).expect(200);
+        return q.id;
+      };
+
+      it('stays REFUNDING with the send to follow, and is not parked as stuck', async () => {
+        const id = await refundAwaitingApproval();
+        expect(await order(id)).toMatchObject({
+          status: 'REFUNDING',
+          refund_send_id: 'send-appr-1',
+          refunded: false,
+        });
+        expect(logAlert).toHaveBeenCalledWith(
+          'Sell',
+          expect.stringContaining('waiting for approval in the bot'),
+          expect.objectContaining({ level: 'waiting' }),
+        );
+
+        // still pending an hour later: left alone
+        await ctx
+          .knex('sell_order')
+          .where({ id })
+          .update({ updated_at: ctx.knex.raw("now() - interval '1 hour'") });
+        ctx.bitcoinDeepa.getSendStatus.mockResolvedValueOnce({
+          status: 'pending',
+        });
+        await settlement.syncRefundApprovals();
+        await settlement.recoverStuckOrders();
+        expect((await order(id)).status).toBe('REFUNDING');
+        expect(ctx.bitcoinDeepa.getSendStatus).toHaveBeenCalledWith(
+          'send-appr-1',
+        );
+      });
+
+      it('completes the refund once the approved send executes', async () => {
+        const id = await refundAwaitingApproval();
+        ctx.bitcoinDeepa.getSendStatus.mockResolvedValueOnce({
+          status: 'executed',
+          payment_hash: 'hash-1',
+        });
+        await settlement.syncRefundApprovals();
+        expect(await order(id)).toMatchObject({
+          status: 'REFUNDED',
+          refunded: true,
+          failure_reason: 'Invalid account',
+        });
+        expect(ctx.notifyUser).toHaveBeenCalledWith(
+          USER,
+          expect.stringContaining('were returned to your wallet'),
+        );
+
+        // a second run changes nothing and doesn't notify again
+        ctx.notifyUser.mockClear();
+        await settlement.syncRefundApprovals();
+        expect(ctx.notifyUser).not.toHaveBeenCalled();
+        expect(ctx.bitcoinDeepa.transferFunds).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        [{ status: 'rejected' }, 'rejected'],
+        [{ status: 'expired' }, 'expired'],
+        ['NOT_FOUND', 'unknown to the bot'],
+      ])('hands it to a human when the send is %p', async (answer, outcome) => {
+        const id = await refundAwaitingApproval();
+        ctx.bitcoinDeepa.getSendStatus.mockResolvedValueOnce(answer);
+        await settlement.syncRefundApprovals();
+        expect(await order(id)).toMatchObject({
+          status: 'NEEDS_REVIEW',
+          refunded: false,
+        });
+        expect((await order(id)).failure_reason).toContain(
+          `send-appr-1 ${outcome}`,
+        );
+        expect(logAlert).toHaveBeenCalledWith(
+          'Sell',
+          expect.stringContaining(`memo sell-refund:${id}`),
+          expect.objectContaining({ level: 'stopped' }),
+        );
+        expect(ctx.notifyUser).not.toHaveBeenCalledWith(
+          USER,
+          expect.stringContaining('returned to your wallet'),
+        );
+      });
+
+      it('reports a refund still not approved after 25h, once a day', async () => {
+        const id = await refundAwaitingApproval();
+        await ctx
+          .knex('sell_order')
+          .where({ id })
+          .update({ updated_at: ctx.knex.raw("now() - interval '26 hours'") });
+        logAlert.mockClear();
+        ctx.bitcoinDeepa.getSendStatus.mockResolvedValue({
+          status: 'pending',
+        });
+        try {
+          await settlement.syncRefundApprovals();
+          await settlement.syncRefundApprovals();
+        } finally {
+          ctx.bitcoinDeepa.getSendStatus.mockResolvedValue(null);
+        }
+        expect((await order(id)).status).toBe('REFUNDING');
+        expect(logAlert).toHaveBeenCalledTimes(1);
+        expect(logAlert).toHaveBeenCalledWith(
+          'Sell',
+          expect.stringContaining('has waited over 25h'),
+          expect.objectContaining({ title: 'refund approval not final' }),
+        );
+      });
+    });
+
     it('rejects unsigned, tampered or stale webhooks', async () => {
       const q = await quote();
       await asUser(ctx, USER).post(`/sell/orders/${q.id}/confirm`).expect(200);
