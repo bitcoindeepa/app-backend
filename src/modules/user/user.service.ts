@@ -11,6 +11,7 @@ import { TelegramLoggerService } from '../telegram-logger/telegram-logger.servic
 import { LarkService } from '../lark/lark.service';
 import { kycIssuesFrom } from '../didit/kyc-issues.util';
 import { verifiedNameFrom } from '../didit/verified-name.util';
+import { toDateOnly } from '../didit/document-expiry.util';
 import { diditSessionConsoleUrl } from '../didit/console-url.util';
 import { errorMessage } from '../../common/error-message';
 import {
@@ -53,6 +54,10 @@ export interface User {
   kyc_rejection_reason?: string;
   /** Name Didit verified from the ID (first/last_name are the Telegram name) */
   kyc_full_name?: string | null;
+  /** When the verified ID document expires (DATE; set on approval, cleared otherwise) */
+  kyc_document_expires_on?: Date | string | null;
+  /** The expiry date the "document expires soon" reminder was sent for */
+  kyc_expiry_reminder_sent_for?: Date | string | null;
   /** Seed of the user's DiceBear avatar (the app draws it); null = drawn from the id */
   avatar_seed?: string | null;
   /** The member's Bitcoin Deepa @username (not Telegram's); claimed once, permanent */
@@ -94,11 +99,15 @@ export interface KycStatusUpdate {
   kyc_verified_at?: Date | null;
   kyc_rejection_reason?: string | null;
   kyc_full_name?: string | null;
+  /** YYYY-MM-DD */
+  kyc_document_expires_on?: string | null;
 }
 
 export interface KycStatusInfo {
   status: KycStatusType;
   verified_at?: Date;
+  /** When the verified ID document expires (YYYY-MM-DD), null when unknown */
+  document_expires_on: string | null;
   rejection_reason?: string;
   session_id?: string;
 }
@@ -273,6 +282,8 @@ export class UserService {
       failure_reason?: string | null;
       /** Name read from the ID; kept on approval, cleared otherwise */
       verifiedName?: string | null;
+      /** ID document expiry (YYYY-MM-DD); kept on approval, cleared otherwise */
+      documentExpiresOn?: string | null;
       /** For the admin alerts (declined, in review) */
       session_id?: string;
       decision?: Record<string, unknown>;
@@ -310,10 +321,18 @@ export class UserService {
       kyc_verified_at: approved ? new Date() : null,
       kyc_rejection_reason: rejectionReason,
       kyc_full_name: approved ? (didit.verifiedName ?? null) : null,
+      kyc_document_expires_on: approved
+        ? (didit.documentExpiresOn ?? null)
+        : null,
     });
     if (approved && !didit.verifiedName) {
       this.logger.warn(
         `KYC approved for user ${userId} without a verified name; it is fetched from Didit when needed`,
+      );
+    }
+    if (approved && !didit.documentExpiresOn) {
+      this.logger.warn(
+        `KYC approved for user ${userId} without a document expiry date; no reminder will be sent before it expires`,
       );
     }
 
@@ -431,6 +450,7 @@ export class UserService {
     return {
       status: user.kyc_status || KycStatus.NOT_STARTED,
       verified_at: user.kyc_verified_at,
+      document_expires_on: toDateOnly(user.kyc_document_expires_on),
       rejection_reason: user.kyc_rejection_reason,
       session_id: user.kyc_session_id,
     };

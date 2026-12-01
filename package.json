@@ -21,6 +21,7 @@
     "seed": "npx knex seed:run",
     "backfill:payhere-orders": "ts-node src/scripts/backfill-payhere-order-id.ts",
     "backfill:kyc-names": "ts-node src/scripts/backfill-kyc-names.ts",
+    "backfill:kyc-document-expiry": "ts-node src/scripts/backfill-kyc-document-expiry.ts",
     "db:reset": "npm run migrate:rollback && npm run migrate && npm run seed",
     "admin:create": "ts-node src/scripts/create-admin.ts",
     "mcp:client:create": "ts-node src/scripts/create-mcp-client.ts",
