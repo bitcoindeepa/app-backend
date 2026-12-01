@@ -9,9 +9,15 @@ import {
 } from '../telegram-logger/telegram-logger.service';
 import { errorMessage } from '../../common/error-message';
 import { escapeHtml } from '../../common/escape-html';
-import { SellStatus } from '../sell/sell.constants';
-import { MAX_SETTLEMENT_ATTEMPTS } from '../transaction/transaction.service';
 import { describeFailure } from './settlement-failure';
+import {
+  adminDashboardUrl,
+  heldBuysQuery,
+  plansStillBillingQuery,
+  type QueueWindow,
+  salesInReviewQuery,
+  stoppedSettlementsQuery,
+} from './review-queues';
 
 /** How often the reminder goes out while anything is waiting */
 export const REMINDER_INTERVAL_HOURS = 3;
@@ -24,6 +30,12 @@ const MIN_AGE_MINUTES = 30;
  * status is changed: the member's sats are with us.
  */
 const BUY_MAX_AGE_DAYS = 7;
+const WINDOW: QueueWindow = {
+  minAgeMinutes: MIN_AGE_MINUTES,
+  maxAgeDays: BUY_MAX_AGE_DAYS,
+};
+/** Where the dashboard lists them, with buttons for the fixes */
+export const REVIEW_PAGE_PATH = '/settlement-reviews';
 /** Rows listed per group (Telegram messages are capped at 4096 characters) */
 const LISTED_PER_GROUP = 8;
 /**
@@ -57,7 +69,11 @@ const cell = (tag: 'th' | 'td', value: string) =>
   `<${tag}>${escapeHtml(value)}</${tag}>`;
 
 /** The reminder as a rich message: per group a heading, the hint and a table */
-function richReminder(total: number, groups: Group[]): string {
+function richReminder(
+  total: number,
+  groups: Group[],
+  dashboard: string | null,
+): string {
   return [
     `<p><b>${total} item(s)</b> still waiting for a human.</p>`,
     ...groups.map((group) => {
@@ -74,6 +90,11 @@ function richReminder(total: number, groups: Group[]): string {
         ...(more > 0 ? [`<p>and ${more} more</p>`] : []),
       ].join('');
     }),
+    ...(dashboard
+      ? [
+          `<p><a href="${escapeHtml(dashboard)}">Review them in the dashboard</a></p>`,
+        ]
+      : []),
     `<footer>Repeated every ${REMINDER_INTERVAL_HOURS}h while anything waits</footer>`,
   ].join('');
 }
@@ -124,6 +145,7 @@ export class ReviewReminderService {
       if (!first) return;
 
       const total = groups.reduce((sum, group) => sum + group.total, 0);
+      const dashboard = adminDashboardUrl(REVIEW_PAGE_PATH);
       const text = [
         `${total} item(s) still waiting for a human (repeated every ${REMINDER_INTERVAL_HOURS}h):`,
         ...groups.map((group) => {
@@ -134,10 +156,11 @@ export class ReviewReminderService {
             ...(more > 0 ? [`- and ${more} more`] : []),
           ].join('\n');
         }),
+        ...(dashboard ? [`\nReview them in the dashboard: ${dashboard}`] : []),
       ].join('\n');
       await this.telegramLogger.logAlert('Waiting for review', text, {
         level: 'reminder',
-        richHtml: richReminder(total, groups),
+        richHtml: richReminder(total, groups, dashboard),
       });
     } catch (error) {
       this.logger.error(`Review reminder failed: ${errorMessage(error)}`);
@@ -145,13 +168,7 @@ export class ReviewReminderService {
   }
 
   private async salesInReview(): Promise<Group> {
-    const query = () =>
-      this.knexService
-        .knex('sell_order')
-        .where('status', SellStatus.NEEDS_REVIEW)
-        .whereRaw(
-          `updated_at <= now() - interval '${MIN_AGE_MINUTES} minutes'`,
-        );
+    const query = () => salesInReviewQuery(this.knexService.knex, WINDOW);
     const rows = await query()
       .select<
         {
@@ -185,13 +202,7 @@ export class ReviewReminderService {
   }
 
   private async heldBuys(): Promise<Group> {
-    const query = () =>
-      this.knexService
-        .knex('transaction')
-        .where({ status: 'SUCCESS', settled: false })
-        .whereNotNull('hold_reason')
-        .whereRaw(`created_at <= now() - interval '${MIN_AGE_MINUTES} minutes'`)
-        .whereRaw(`created_at >= now() - interval '${BUY_MAX_AGE_DAYS} days'`);
+    const query = () => heldBuysQuery(this.knexService.knex, WINDOW);
     const rows = await query()
       .select<
         {
@@ -228,13 +239,7 @@ export class ReviewReminderService {
    * member keeps being charged meanwhile.
    */
   private async plansStillBilling(): Promise<Group> {
-    const query = () =>
-      this.knexService
-        .knex('subscription')
-        .where('is_active', false)
-        .whereIn('ended_reason', ['SWITCHED', 'DUPLICATE'])
-        .whereNull('payhere_cancelled_at')
-        .whereRaw(`ended_at <= now() - interval '${MIN_AGE_MINUTES} minutes'`);
+    const query = () => plansStillBillingQuery(this.knexService.knex, WINDOW);
     const rows = await query()
       .select<
         {
@@ -272,21 +277,7 @@ export class ReviewReminderService {
   }
 
   private async stoppedSettlements(): Promise<Group> {
-    const query = () =>
-      this.knexService
-        .knex('transaction')
-        .where({ status: 'SUCCESS', settled: false })
-        .whereNull('hold_reason')
-        // Awaiting approval in the bot: followed by pollAwaitingApprovals
-        .whereNull('bot_send_id')
-        .whereNotNull('satoshis_purchased')
-        .where('retry_count', '>=', MAX_SETTLEMENT_ATTEMPTS)
-        .whereRaw(
-          `last_retry_at <= now() - interval '${MIN_AGE_MINUTES} minutes'`,
-        )
-        .whereRaw(
-          `last_retry_at >= now() - interval '${BUY_MAX_AGE_DAYS} days'`,
-        );
+    const query = () => stoppedSettlementsQuery(this.knexService.knex, WINDOW);
     const rows = await query()
       .select<
         {

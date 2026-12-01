@@ -38,6 +38,7 @@ import { PayHereNotificationDto } from './dto/payhere-notification.dto';
 import { errorMessage } from '../../common/error-message';
 import { computeBuyFees } from '../../common/buy-fees';
 import { transferMemo } from '../settlement/transfer-memo';
+import { stoppedSettlementsQuery } from '../settlement/review-queues';
 import { saleCollectMemo, SellStatus } from '../sell/sell.constants';
 import {
   BUY_ORDER_EXPIRY_GRACE_MINUTES,
@@ -285,6 +286,35 @@ export class TransactionService {
     return { payhere_pay_id };
   }
 
+  /**
+   * The dashboard's Retry: like resetRetryCount, but only for a payment whose
+   * settlement stopped (the review page's "Paid but not settled" list), so a
+   * click can't restart a payment that is held, waiting for approval in the
+   * bot, or still retrying. Settlement checks the bot history first when the
+   * last attempt's outcome is unknown, and the memo makes the bot refuse a
+   * second send, so a retry can't pay twice. 404 unless it is stopped.
+   */
+  async retryStoppedSettlement(
+    payhere_pay_id: string,
+    by: string,
+  ): Promise<{ payhere_pay_id: string }> {
+    const updated = await stoppedSettlementsQuery(this.knexService.knex)
+      .where('transaction.payhere_pay_id', payhere_pay_id)
+      .update({ retry_count: 0, last_retry_at: null });
+    if (!updated) {
+      throw new NotFoundException(
+        `Payment ${payhere_pay_id} is not a settlement that stopped (settled, held, waiting for approval or still retrying)`,
+      );
+    }
+    this.logger.warn(`Settlement retries reset for ${payhere_pay_id} by ${by}`);
+    await this.telegramLoggerService.logAlert(
+      'Settlement',
+      `Retry requested for ${payhere_pay_id} by ${by}. Settlement tries it again within a minute.`,
+      { level: 'waiting', title: 'retry requested' },
+    );
+    return { payhere_pay_id };
+  }
+
   /** Per-instance fallback for the callback throttle when Redis is down */
   private lastDepositResetAt = 0;
 
@@ -365,6 +395,7 @@ export class TransactionService {
    */
   async releaseHold(
     payhere_pay_id: string,
+    by?: string,
   ): Promise<{ payhere_pay_id: string; hold_reason: string }> {
     const row = await this.knexService.knex.transaction(async (trx) => {
       const held = await trx<Transaction>('transaction')
@@ -385,11 +416,11 @@ export class TransactionService {
       );
     }
     this.logger.warn(
-      `Hold released for ${payhere_pay_id} (was: ${row.hold_reason}) - it will be settled`,
+      `Hold released for ${payhere_pay_id} (was: ${row.hold_reason})${by ? ` by ${by}` : ''} - it will be settled`,
     );
     await this.telegramLoggerService.logAlert(
       'Settlement',
-      `Hold released for one-time buy ${payhere_pay_id} (was: ${row.hold_reason}). It will be settled.`,
+      `Hold released for one-time buy ${payhere_pay_id} (was: ${row.hold_reason})${by ? ` by ${by}` : ''}. It will be settled.`,
     );
     return { payhere_pay_id, hold_reason: row.hold_reason };
   }
@@ -405,6 +436,7 @@ export class TransactionService {
   async confirmPayHereCancel(
     payhere_sub_id: string,
     alreadyCancelled: boolean,
+    by?: string,
   ): Promise<{ payhere_sub_id: string; ended_reason: string }> {
     const plan = await this.knexService
       .knex<Subscription>('subscription')
@@ -437,9 +469,10 @@ export class TransactionService {
     }
 
     await this.recordPayHereCancelled(payhere_sub_id);
-    const how = alreadyCancelled
-      ? 'marked as cancelled in PayHere by hand'
-      : 'cancelled at PayHere';
+    const how =
+      (alreadyCancelled
+        ? 'marked as cancelled in PayHere by hand'
+        : 'cancelled at PayHere') + (by ? ` by ${by}` : '');
     this.logger.warn(
       `Subscription ${payhere_sub_id} (${plan.ended_reason}, user ${plan.user_id}) ${how}`,
     );
