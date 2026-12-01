@@ -6,6 +6,14 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ## [Unreleased]
 
+### New
+
+- **Review page in the admin dashboard** (`/admin/settlement-reviews`): everything the 3-hourly "Waiting for review" reminder lists - payments whose settlement stopped, held one-time buys, sales in `NEEDS_REVIEW` and replaced plans PayHere may still bill - with the member and the reason, plus buttons for the fixes that needed `curl` and the admin key: **Retry** a stopped settlement, **Release** a held buy, **Cancel at PayHere** or record a manual cancel. Actions are audited and named in the alert (`by admin:<email>`). Retry only restarts a payment whose settlement stopped (not one held, retrying or waiting for approval in the bot). The page lists items at once and keeps old ones (the reminder waits 30 min and drops buys after 7 days), and the reminder now links to it. `pending-count` drives a sidebar badge. The `x-admin-key` endpoints stay
+
+### Fixed
+
+- **`GET /health` no longer reports a healthy instance as down**: it dropped the 150 MB heap/RSS and disk checks (the process sits near that at idle) and is now a readiness check of the database and Redis only, each with a 3 s timeout. **Neither health route returns internals any more**: a dependency that is down shows `"message": "unavailable"` instead of its error text (which could name internal hosts), and `GET /health/simple` (liveness, still what Railway checks) returns just `{ "status": "ok" }`, without `environment` and `uptime` (closes #116)
+
 ## [2.2.0] - 2026-11-29
 
 ### New
