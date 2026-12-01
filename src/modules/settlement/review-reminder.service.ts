@@ -10,8 +10,8 @@ import {
 import { errorMessage } from '../../common/error-message';
 import { escapeHtml } from '../../common/escape-html';
 import { describeFailure } from './settlement-failure';
+import { adminDashboardUrl } from '../../common/admin-dashboard-url';
 import {
-  adminDashboardUrl,
   heldBuysQuery,
   plansStillBillingQuery,
   type QueueWindow,

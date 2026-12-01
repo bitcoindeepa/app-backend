@@ -196,6 +196,47 @@ describe('Admin settlement reviews (e2e)', () => {
     await post('/payments/HELD/release-hold').expect(404);
   });
 
+  it('marks a held buy refunded in PayHere: off the list, never settled', async () => {
+    await post('/payments/HELD/mark-refunded').expect(200, {
+      payhere_pay_id: 'HELD',
+      hold_reason: 'paid twice',
+    });
+    const held = await ctx
+      .knex('transaction')
+      .where('payhere_pay_id', 'HELD')
+      .first<{
+        hold_reason: string | null;
+        refunded_at: Date | null;
+        refunded_by: string | null;
+      }>();
+    // hold_reason stays, so settlement still skips it
+    expect(held).toMatchObject({ hold_reason: 'paid twice' });
+    expect(held?.refunded_at).toBeInstanceOf(Date);
+    expect(held?.refunded_by).toMatch(/^admin:/);
+    expect((await reviews()).heldBuys.total).toBe(0);
+    expect((await get('/pending-count').expect(200)).body).toEqual({
+      pending: 2,
+    });
+    expect(logAlert).toHaveBeenCalledWith(
+      'Settlement',
+      expect.stringContaining('HELD'),
+      expect.anything(),
+    );
+    const audit = await ctx
+      .knex('audit_log')
+      .where({ entity_type: 'transaction', entity_id: 'HELD' })
+      .first<{ action: string; succeeded: boolean }>();
+    expect(audit).toMatchObject({ action: 'UPDATE', succeeded: true });
+
+    // Once refunded it can't be marked again or released
+    await post('/payments/HELD/mark-refunded').expect(404);
+    await post('/payments/HELD/release-hold').expect(404);
+    // Only held buys
+    for (const id of ['STOPPED', 'SETTLED', 'NOPE']) {
+      await post(`/payments/${id}/mark-refunded`).expect(404);
+    }
+  });
+
   it('cancels a replaced plan at PayHere, or records a manual cancel', async () => {
     await post('/plans/OLD/cancel').expect(200);
     expect(ctx.payHereCancel).toHaveBeenCalledWith('OLD');

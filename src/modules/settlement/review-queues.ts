@@ -1,7 +1,6 @@
 import type { Knex } from 'knex';
 import { SellStatus } from '../sell/sell.constants';
-import { MAX_SETTLEMENT_ATTEMPTS } from '../transaction/transaction.service';
-import { adminAppOrigins } from '../admin/auth/admin-auth.constants';
+import { MAX_SETTLEMENT_ATTEMPTS } from './settlement.constants';
 
 /**
  * What waits for a human, as one query per queue. Shared by the 3-hourly
@@ -9,8 +8,9 @@ import { adminAppOrigins } from '../admin/auth/admin-auth.constants';
  * disagree about what is waiting.
  *
  * The window is the reminder's: it leaves out items alerted moments ago
- * (`minAgeMinutes`) and buys older than `maxAgeDays` (nothing marks a held
- * buy refunded in PayHere as dealt with). The dashboard lists everything.
+ * (`minAgeMinutes`) and stopped or held buys older than `maxAgeDays`. The
+ * dashboard lists everything; a held buy refunded in PayHere leaves both once
+ * an admin marks it refunded (`refunded_at`).
  */
 export interface QueueWindow {
   minAgeMinutes?: number;
@@ -47,7 +47,7 @@ export function salesInReviewQuery(
   );
 }
 
-/** One-time buys held for a manual check before settlement */
+/** One-time buys held for a manual check, not yet released or refunded */
 export function heldBuysQuery(
   knex: Knex,
   window: QueueWindow = {},
@@ -55,7 +55,8 @@ export function heldBuysQuery(
   return within(
     knex('transaction')
       .where({ 'transaction.status': 'SUCCESS', 'transaction.settled': false })
-      .whereNotNull('transaction.hold_reason'),
+      .whereNotNull('transaction.hold_reason')
+      .whereNull('transaction.refunded_at'),
     [
       notNewerThan('transaction.created_at', window),
       notOlderThan('transaction.created_at', window),
@@ -101,15 +102,4 @@ export function plansStillBillingQuery(
       .whereNull('subscription.payhere_cancelled_at'),
     [notNewerThan('subscription.ended_at', window)],
   );
-}
-
-/**
- * The admin dashboard's URL for `path` (alert links), or null when neither
- * ADMIN_DASHBOARD_URL nor ADMIN_APP_URL is set.
- */
-export function adminDashboardUrl(path: string): string | null {
-  const base = (
-    process.env.ADMIN_DASHBOARD_URL || adminAppOrigins()[0]
-  )?.replace(/\/+$/, '');
-  return base ? `${base}${path}` : null;
 }

@@ -64,6 +64,17 @@ export class AdminSettlementReviewsController {
     return this.transactions.releaseHold(paymentId, actor(admin));
   }
 
+  /** Close a held buy that was refunded in PayHere (it is never settled) */
+  @Post('payments/:paymentId/mark-refunded')
+  @Audited({ action: 'UPDATE', entity: 'transaction', idFrom: 'paymentId' })
+  @HttpCode(HttpStatus.OK)
+  markRefunded(
+    @Param('paymentId') paymentId: string,
+    @CurrentAdmin() admin: AdminSession,
+  ) {
+    return this.transactions.markHeldBuyRefunded(paymentId, actor(admin));
+  }
+
   /** Stop PayHere billing a switched or duplicate plan */
   @Post('plans/:subscriptionId/cancel')
   @Audited({
