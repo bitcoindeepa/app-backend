@@ -409,11 +409,12 @@ async protectedEndpoint(@CurrentUser() user: JwtPayload) {
 
 // Require KYC verification for sensitive operations
 @UseGuards(ConditionalAuthGuard, KycVerifiedGuard)
-@RequireKyc()
 @Post('kyc-required-endpoint')
 async kycRequiredEndpoint(@CurrentUser() user: JwtPayload) {
-  // This endpoint requires the user to have completed KYC verification
-  // Will return 403 if KYC is not verified with appropriate error message
+  // KycVerifiedGuard always checks where it is applied (handler or class):
+  // 403 with a status-specific message unless KYC is APPROVED. There is no
+  // opt-in decorator (#128). Add new KYC-only routes to
+  // test/kyc-required-routes.e2e-spec.ts
 }
 ```
 
