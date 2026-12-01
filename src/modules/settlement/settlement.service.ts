@@ -23,10 +23,10 @@ import {
   retryDelayMinutes,
 } from './settlement-failure';
 import {
-  MAX_SETTLEMENT_ATTEMPTS,
   sameAmount,
   type PurchaseKind,
 } from '../transaction/transaction.service';
+import { MAX_SETTLEMENT_ATTEMPTS } from './settlement.constants';
 
 // The bot expires an approval after 24h; past this, a send still not final is stuck
 const APPROVAL_OVERDUE_MS = 25 * 60 * 60_000;
