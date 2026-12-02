@@ -1138,9 +1138,26 @@ export class SellService {
         ? result.awaiting_approval_id
         : undefined;
     if (approvalId) {
-      await this.setStatus(this.knex, order.id, [SellStatus.REFUNDING], {
-        refund_send_id: approvalId,
-      });
+      const stored = await this.setStatus(
+        this.knex,
+        order.id,
+        [SellStatus.REFUNDING],
+        { refund_send_id: approvalId },
+      );
+      if (!stored) {
+        // The order left REFUNDING meanwhile: nothing will follow this send
+        this.logger.error(
+          `Sell ${order.id}: refund ${approvalId} awaits bot approval, but the order is no longer REFUNDING`,
+        );
+        await this.telegramLogger.logAlert(
+          'Sell',
+          `Sell order ${order.id}: the refund of ${order.sats} sats to #UID${order.user_id} is waiting for approval in the bot ` +
+            `(transaction ${approvalId}), but the order is no longer REFUNDING, so nothing follows it. ` +
+            `Check the order and the bot ledger for memo sell-refund:${order.id} before approving.`,
+          { level: 'stopped', title: 'refund approval not followed' },
+        );
+        return true;
+      }
       await this.telegramLogger.logAlert(
         'Sell',
         `Sell order ${order.id}: payout failed (${reason}); the refund of ${order.sats} sats to #UID${order.user_id} ` +

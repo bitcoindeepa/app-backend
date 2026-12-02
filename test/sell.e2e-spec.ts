@@ -1155,6 +1155,45 @@ describe('Sell flow (e2e)', () => {
         return q.id;
       };
 
+      it('alerts that nothing follows the send when the order left REFUNDING meanwhile', async () => {
+        ctx.bitcoinDeepa.transferFunds.mockImplementationOnce(async () => {
+          await ctx
+            .knex('sell_order')
+            .where({ status: 'REFUNDING' })
+            .update({ status: 'NEEDS_REVIEW' });
+          return {
+            success: false,
+            awaiting_approval_id: 'send-appr-2',
+            message: 'Awaiting approval',
+          };
+        });
+        const q = await quote();
+        await asUser(ctx, USER)
+          .post(`/sell/orders/${q.id}/confirm`)
+          .expect(200);
+        const row = await order(q.id);
+        await webhook({
+          event: 'payment.failed',
+          paymentId: row.ceypay_payment_id,
+          externalRef: q.id,
+          failureReason: 'Invalid account',
+        }).expect(200);
+        expect(await order(q.id)).toMatchObject({
+          status: 'NEEDS_REVIEW',
+          refund_send_id: null,
+        });
+        expect(logAlert).toHaveBeenCalledWith(
+          'Sell',
+          expect.stringContaining('nothing follows it'),
+          expect.objectContaining({ level: 'stopped' }),
+        );
+        expect(logAlert).not.toHaveBeenCalledWith(
+          'Sell',
+          expect.anything(),
+          expect.objectContaining({ level: 'waiting' }),
+        );
+      });
+
       it('stays REFUNDING with the send to follow, and is not parked as stuck', async () => {
         const id = await refundAwaitingApproval();
         expect(await order(id)).toMatchObject({
