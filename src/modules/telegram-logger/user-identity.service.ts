@@ -76,8 +76,10 @@ export class UserIdentityService {
 
   constructor(private readonly knexService: KnexService) {}
 
+  /** `askTelegram: false`: only what our DB has (no getChat, nothing stored) */
   async resolve(
     ids: ReadonlyArray<string | null | undefined>,
+    { askTelegram = true }: { askTelegram?: boolean } = {},
   ): Promise<Map<string, UserIdentity>> {
     const wanted = [
       ...new Set(ids.filter((id): id is string => !!id && id !== '?')),
@@ -107,6 +109,7 @@ export class UserIdentityService {
       );
     }
 
+    if (!askTelegram) return result;
     const missing = [...result.values()].filter(
       (u) => u.telegram === undefined,
     );

@@ -201,7 +201,13 @@ export class TelegramLoggerService {
   async describeUsers(
     ids: ReadonlyArray<string | null | undefined>,
   ): Promise<Map<string, UserIdentity>> {
-    if (this.identities) return this.identities.resolve(ids);
+    // Without the ops log nothing is sent: read our DB, but don't ask
+    // Telegram (getChat) or store what it says for a log nobody gets
+    if (this.identities) {
+      return this.identities.resolve(ids, {
+        askTelegram: this.isConfigured(),
+      });
+    }
     return new Map(
       ids
         .filter((id): id is string => !!id)
@@ -323,6 +329,11 @@ export class TelegramLoggerService {
     const heading = escapeHtml(
       details.title ? `${source}: ${details.title}` : source,
     );
+    if (!this.isConfigured()) {
+      this.logger.error(`ALERT (${source}): ${text}`);
+      return;
+    }
+    // Only now: looking members up costs a DB read and maybe getChat calls
     const fields = await this.resolveUserFields(details.fields ?? []);
     const table = fields.length
       ? `<table compact>${fields
@@ -348,10 +359,6 @@ export class TelegramLoggerService {
         '\n',
       ),
     };
-    if (!this.isConfigured()) {
-      this.logger.error(`ALERT (${source}): ${text}`);
-      return;
-    }
     // Earlier alerts are still waiting: go behind them, so alerts arrive in
     // order and new ones don't use up the slots the queue is waiting for
     const outcome =

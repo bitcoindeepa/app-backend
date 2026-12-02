@@ -92,6 +92,22 @@ describe('UserIdentityService', () => {
     await identities.resolve(['1', '2']);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it('with askTelegram: false, only reads our DB', async () => {
+    const { service, updates } = fakeKnex([
+      { id: '1', username: 'yaka', tg_username: null },
+    ]);
+    const found = await new UserIdentityService(service).resolve(['1'], {
+      askTelegram: false,
+    });
+    expect(found.get('1')).toEqual({
+      id: '1',
+      telegram: undefined,
+      app: 'yaka',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(updates).toEqual([]);
+  });
 });
 
 describe('user formatting', () => {
@@ -106,6 +122,22 @@ describe('user formatting', () => {
     expect(userLabel({ id: '5', telegram: null, app: null })).toBe(
       'Telegram: no username · App user: not set · #UID5',
     );
+  });
+
+  it('without the ops log, logAlert looks nobody up and calls nothing', async () => {
+    process.env.LOG_GROUP_ID = '';
+    const fetchMock = jest.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const { service } = fakeKnex([]);
+    const identities = new UserIdentityService(service);
+    const resolve = jest.spyOn(identities, 'resolve');
+    const logger = new TelegramLoggerService(identities);
+    await logger.logAlert('Settlement', 'x', { fields: [userField('1')] });
+    expect(resolve).not.toHaveBeenCalled();
+    // routine logs and labels built for alert text: our DB only
+    await logger.userLabelFor('1');
+    expect(resolve).toHaveBeenCalledWith(['1'], { askTelegram: false });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('logAlert turns a user field into the member label', async () => {

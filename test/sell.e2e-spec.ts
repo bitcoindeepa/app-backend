@@ -18,7 +18,10 @@ import {
 import { SellSettlementService } from '../src/modules/sell/sell-settlement.service';
 import { SellService } from '../src/modules/sell/sell.service';
 import { CeyPayError } from '../src/modules/ceypay/ceypay.service';
-import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../src/modules/telegram-logger/telegram-logger.service';
 import { RedisService } from '../src/modules/redis/redis.service';
 import { CacheKeys } from '../src/modules/redis/utils/cache-keys.util';
 
@@ -323,6 +326,7 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining(`memo sell:${a.id}`),
+        { fields: [userField(USER)] },
       );
 
       // a fresh one is left alone
@@ -349,6 +353,7 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining('collect request col-stuck'),
+        { fields: [userField(USER)] },
       );
     });
 
@@ -652,6 +657,7 @@ describe('Sell flow (e2e)', () => {
         expect(logAlert).toHaveBeenCalledWith(
           'Sell',
           expect.stringContaining('col-test-1'),
+          { fields: [userField(USER)] },
         );
       });
 
@@ -859,6 +865,7 @@ describe('Sell flow (e2e)', () => {
             expect.stringContaining(
               `were NOT refunded: check CeyPay for externalRef ${q.id}`,
             ),
+            { fields: [userField(USER)] },
           );
         },
       );
@@ -952,11 +959,13 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining(`check CeyPay for externalRef ${stuck.id}`),
+        { fields: [userField(USER)] },
       );
-      expect(logAlert).not.toHaveBeenCalledWith(
-        'Sell',
-        expect.stringContaining(running.id),
-      );
+      expect(
+        (logAlert.mock.calls as [string, string][]).filter(([, text]) =>
+          text.includes(running.id),
+        ),
+      ).toEqual([]);
       expect((await order(running.id)).status).toBe('SATS_COLLECTED');
       expect((await order(waiting.id)).status).toBe('SATS_COLLECTED');
     });
@@ -1130,6 +1139,7 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining(`sell-refund:${q.id}`),
+        { fields: [userField(USER)] },
       );
     });
 
