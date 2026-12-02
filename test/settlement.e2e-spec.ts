@@ -728,11 +728,62 @@ describe('Settlement (e2e)', () => {
     expect(await tx()).toMatchObject({ retry_count: 5 });
 
     await reset('P1').expect(201);
-    expect(await tx()).toMatchObject({ retry_count: 0, last_retry_at: null });
+    // No outcome recorded for the used attempts: restarts at 1, so the next
+    // attempt still looks in the bot history before sending
+    expect(await tx()).toMatchObject({ retry_count: 1, last_retry_at: null });
     await settlement.retryUnsettledTransactions();
+    expect(ctx.bitcoinDeepa.findSettlementTransfer).toHaveBeenCalled();
     expect(await tx()).toMatchObject({ settled: true });
 
     await reset('P1').expect(404); // settled payments can't be reset
+  });
+
+  describe("the dashboard's Retry on a stop whose outcome was never recorded", () => {
+    // e.g. a crash during the 5th send, or attempts by the previous release
+    // (which may have used another memo): the bot history must be checked
+    // before anything is sent again
+    beforeEach(async () => {
+      await ctx
+        .knex('transaction')
+        .where({ payhere_pay_id: 'P1' })
+        .update({
+          retry_count: 5,
+          last_retry_at: new Date(Date.now() - 60 * 60_000),
+          settlement_failure: null,
+        });
+      await ctx.app
+        .get(TransactionService)
+        .retryStoppedSettlement('P1', 'admin:test');
+      expect(await tx()).toMatchObject({ retry_count: 1, last_retry_at: null });
+    });
+
+    it('looks in the bot history before sending', async () => {
+      await settlement.retryUnsettledTransactions();
+      const looked =
+        ctx.bitcoinDeepa.findSettlementTransfer.mock.invocationCallOrder[0];
+      const sent = ctx.bitcoinDeepa.transferFunds.mock.invocationCallOrder[0];
+      expect(looked).toBeDefined();
+      expect(sent).toBeGreaterThan(looked);
+      expect(await tx()).toMatchObject({ settled: true });
+    });
+
+    it("doesn't send blind when the history can't be read", async () => {
+      ctx.bitcoinDeepa.findSettlementTransfer.mockResolvedValueOnce(null);
+      await settlement.retryUnsettledTransactions();
+      expect(ctx.bitcoinDeepa.transferFunds).not.toHaveBeenCalled();
+      expect(await tx()).toMatchObject({ settled: false, retry_count: 1 });
+    });
+
+    it('a recorded refusal restarts at 0 as before', async () => {
+      await ctx.knex('transaction').where({ payhere_pay_id: 'P1' }).update({
+        retry_count: 5,
+        settlement_failure: 'REJECTED',
+      });
+      await ctx.app
+        .get(TransactionService)
+        .retryStoppedSettlement('P1', 'admin:test');
+      expect(await tx()).toMatchObject({ retry_count: 0 });
+    });
   });
 
   it("doesn't pay when PayHere's amount differs from the recorded one", async () => {

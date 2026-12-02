@@ -38,6 +38,8 @@ export interface BuyOrderView {
   settled: boolean;
   /** Paid, but held for a manual check before the sats are sent */
   held: boolean;
+  /** A held buy we refunded in PayHere instead: its sats are never sent */
+  refunded: boolean;
   /** Until then the checkout can be paid */
   expires_at: Date;
 }
@@ -222,6 +224,7 @@ export class BuyService {
       satoshis_purchased: string | null;
       settled: boolean;
       hold_reason: string | null;
+      refunded_at: Date | null;
       created_at: Date;
     }>('transaction')
       .select(
@@ -230,6 +233,7 @@ export class BuyService {
         'satoshis_purchased',
         'settled',
         'hold_reason',
+        'refunded_at',
       )
       .where('payhere_order_id', orderId)
       .orderBy('created_at', 'desc')
@@ -245,7 +249,8 @@ export class BuyService {
       satoshis: toApiNumberOrNull(tx?.satoshis_purchased),
       settled: tx?.settled ?? false,
       // The reason is for the team, not the member
-      held: !!tx?.hold_reason && !tx.settled,
+      held: !!tx?.hold_reason && !tx.settled && !tx.refunded_at,
+      refunded: !!tx?.refunded_at,
       expires_at: order.expires_at,
     };
   }

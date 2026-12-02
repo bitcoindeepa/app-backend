@@ -490,14 +490,20 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
       await http().get('/transaction/latest').set(auth()).expect(404);
     });
 
-    it('health reports database and redis up', async () => {
-      // Overall status also depends on heap/RSS limits (150 MB), which the
-      // test runner itself exceeds - only assert the dependencies here.
-      const res = await http().get('/health');
-      expect(res.body.details).toMatchObject({
-        database: { status: 'up' },
-        redis: { status: 'up' },
+    it('health reports database and redis up, and nothing else', async () => {
+      // Readiness is only the dependencies (no memory/disk limits, #116)
+      const res = await http().get('/health').expect(200);
+      expect(res.body).toEqual({
+        status: 'ok',
+        info: { database: { status: 'up' }, redis: { status: 'up' } },
+        error: {},
+        details: { database: { status: 'up' }, redis: { status: 'up' } },
       });
+    });
+
+    it('liveness says only that the process is up', async () => {
+      const res = await http().get('/health/simple').expect(200);
+      expect(res.body).toEqual({ status: 'ok' });
     });
   });
 });

@@ -21,5 +21,6 @@ import { PayHereModule } from '../payhere/payhere.module';
   ],
   controllers: [TransactionController],
   providers: [TransactionService],
+  exports: [TransactionService],
 })
 export class TransactionModule {}
