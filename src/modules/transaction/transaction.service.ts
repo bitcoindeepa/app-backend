@@ -250,8 +250,10 @@ class OneTimeOrderAsSubscriptionException extends BadRequestException {
  * (a recurring charge that failed, e.g. for low funds). It is never a
  * payment: every such notification carries the same id.
  */
-export function isNoPaymentId(payment_id: string): boolean {
-  return payment_id.trim() === '0';
+export function isNoPaymentId(payment_id: string | undefined): boolean {
+  // payment_id is optional in the DTO: a notification without one is refused
+  // by handlePayHereNotification (400), so this must not throw on it
+  return payment_id?.trim() === '0';
 }
 
 @Injectable()

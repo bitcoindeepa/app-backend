@@ -123,7 +123,8 @@ export class TransactionController {
             status,
           )
         : await this.telegramLoggerService.logNewTransaction(
-            body.payment_id,
+            // Optional in the DTO: one without it is refused (400) below
+            body.payment_id ?? '-',
             body.payhere_amount,
             owner ?? 'unknown',
             status,

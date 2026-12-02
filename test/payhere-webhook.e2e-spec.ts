@@ -67,6 +67,23 @@ describe('PayHere webhook (e2e)', () => {
       });
     });
 
+    it('refuses a notification without payment_id with 400 and stores nothing', async () => {
+      const { order_id } = await newOrder();
+      const { payment_id: _omit, ...withoutPaymentId } = payhereNotification({
+        order_id,
+        payment_id: 'P1',
+        subscription_id: 'S1',
+      });
+      await http()
+        .post('/transaction/payhere-webhook')
+        .type('form')
+        .send(withoutPaymentId)
+        .expect(400);
+      expect(await ctx.knex('transaction').count('* as c').first()).toEqual({
+        c: '0',
+      });
+    });
+
     it('rejects an order_id that no checkout link was created for', async () => {
       await notify({
         order_id: 'unknown',
