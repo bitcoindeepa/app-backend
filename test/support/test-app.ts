@@ -277,6 +277,8 @@ export async function resetData(ctx: TestContext): Promise<void> {
   await knex.raw(
     'TRUNCATE user_session, telegram_login_attempt, exchange_rate_log, sell_order, user_bank_account, "transaction", subscription, buy_order, "user", package, admin_user, admin_verification RESTART IDENTITY CASCADE',
   );
+  // Seeded system roles stay; roles a test created go
+  await knex('admin_role').where({ is_system: false }).delete();
   await knex('package').insert([
     {
       id: PACKAGE_WEEKLY,

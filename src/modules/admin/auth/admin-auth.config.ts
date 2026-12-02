@@ -19,6 +19,7 @@ import { AUDITED_AUTH_PATHS, authAuditEntry } from './admin-auth-audit';
 import type { toNodeHandler as ToNodeHandler } from 'better-auth/node';
 import {
   ADMIN_AUTH_BASE_PATH,
+  ADMIN_PLUGIN_PATHS,
   ADMIN_ROLE,
   adminAppOrigins,
 } from './admin-auth.constants';
@@ -240,8 +241,11 @@ export async function createAdminAuth({
     baseURL,
     basePath: ADMIN_AUTH_BASE_PATH,
     trustedOrigins: adminAppOrigins(),
-    // The jwt plugin's session-JWT route (MCP access tokens come from /oauth2/token)
-    disabledPaths: mcp ? ['/token'] : [],
+    disabledPaths: [
+      ...ADMIN_PLUGIN_PATHS,
+      // The jwt plugin's session-JWT route (MCP access tokens come from /oauth2/token)
+      ...(mcp ? ['/token'] : []),
+    ],
     emailAndPassword: {
       enabled: true,
       // Admins are created with `bun run admin:create`, never self-registered

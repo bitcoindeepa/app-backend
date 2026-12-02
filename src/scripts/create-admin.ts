@@ -1,11 +1,12 @@
 /**
  * Create an admin who can sign in to the admin dashboard.
  *
- *   bun run admin:create --email admin@example.com --name "Jane Doe"
+ *   bun run admin:create --email admin@example.com --name "Jane Doe" [--role "Support"]
  *   node dist/src/scripts/create-admin.js --email ... --name ...   (production build)
  *
  * The password is asked for interactively (hidden), or read from
- * ADMIN_PASSWORD for non-interactive use.
+ * ADMIN_PASSWORD for non-interactive use. --role is an RBAC role name
+ * (default Super Admin, so the first admin can manage everyone else).
  */
 import { createAdminAuth } from '../modules/admin/auth/admin-auth.config';
 import { createAdminAuthPool } from '../modules/admin/auth/admin-auth.module';
@@ -25,7 +26,7 @@ async function main(): Promise<void> {
   const name = arg('name')?.trim();
   if (!email || !name) {
     throw new Error(
-      'Usage: bun run admin:create --email <email> --name "<full name>"',
+      'Usage: bun run admin:create --email <email> --name "<full name>" [--role "<role name>"]',
     );
   }
 
@@ -42,8 +43,15 @@ async function main(): Promise<void> {
     );
   }
 
+  const roleName = arg('role')?.trim() || 'Super Admin';
   const pool = createAdminAuthPool();
   try {
+    const { rows: roles } = await pool.query<{ id: string; name: string }>(
+      'SELECT id, name FROM admin_role WHERE lower(name) = lower($1)',
+      [roleName],
+    );
+    const role = roles[0];
+    if (!role) throw new Error(`No role named "${roleName}"`);
     const auth = await createAdminAuth({
       pool,
       secret: process.env.BETTER_AUTH_SECRET,
@@ -59,7 +67,11 @@ async function main(): Promise<void> {
     const { user } = await auth.api.createUser({
       body: { email, password, name, role: ADMIN_ROLE },
     });
-    console.log(`Admin created: ${user.email} (${user.id})`);
+    await pool.query('UPDATE admin_user SET role_id = $1 WHERE id = $2', [
+      role.id,
+      user.id,
+    ]);
+    console.log(`Admin created: ${user.email} (${user.id}), role ${role.name}`);
   } finally {
     await pool.end();
   }
