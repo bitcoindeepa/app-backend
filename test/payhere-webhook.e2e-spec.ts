@@ -1061,6 +1061,97 @@ describe('PayHere webhook (e2e)', () => {
     );
   });
 
+  describe('payment_id 0 (no charge made)', () => {
+    let alert: jest.SpyInstance;
+    let first: string;
+    let second: string;
+    beforeEach(async () => {
+      alert = jest.spyOn(ctx.app.get(TelegramLoggerService), 'logAlert');
+      // Two checkouts before either is paid (no active plan yet)
+      ({ order_id: first } = await newOrder());
+      ({ order_id: second } = await newOrder(PACKAGE_MONTHLY));
+      await notify({
+        order_id: first,
+        payment_id: 'P1',
+        subscription_id: 'S1',
+      }).expect(200);
+      ctx.payHereFindPayment.mockClear();
+      alert.mockClear();
+    });
+    afterEach(() => alert.mockRestore());
+    const failedCharge = (order_id: string, subscription_id: string) =>
+      notify({
+        order_id,
+        payment_id: '0',
+        subscription_id,
+        status_code: '-2',
+      });
+
+    it('a failed charge on each of two plans is accepted, recorded on neither, and changes neither', async () => {
+      // S2's first charge fails (how the stray production row was made)
+      await failedCharge(second, 'S2').expect(200);
+      // S1's renewal fails: used to be refused as "payment_id belongs to a
+      // different subscription"
+      await failedCharge(first, 'S1').expect(200);
+
+      expect(await row('transaction', { payhere_pay_id: '0' })).toBeUndefined();
+      expect(await row('subscription', { payhere_sub_id: 'S1' })).toMatchObject(
+        { is_active: true, ended_at: null },
+      );
+      expect(await row('subscription', { payhere_sub_id: 'S2' })).toMatchObject(
+        { is_active: false },
+      );
+      expect(ctx.payHereFindPayment).not.toHaveBeenCalled();
+      expect(alert).not.toHaveBeenCalled();
+    });
+
+    it('is not blocked by a payment_id 0 row an earlier release recorded', async () => {
+      await failedCharge(second, 'S2').expect(200);
+      await ctx.knex('transaction').insert({
+        payhere_pay_id: '0',
+        kind: 'RECURRING',
+        payhere_sub_id: 'S2',
+        user_id: USER,
+        status: 'FAILED',
+        retry_count: 0,
+      });
+      await failedCharge(first, 'S1').expect(200);
+      expect(alert).not.toHaveBeenCalled();
+      expect(await row('transaction', { payhere_pay_id: '0' })).toMatchObject({
+        payhere_sub_id: 'S2',
+        status: 'FAILED',
+      });
+    });
+
+    it('PayHere stopping the plan with payment_id 0 still ends it', async () => {
+      await notify({
+        order_id: first,
+        payment_id: '0',
+        subscription_id: 'S1',
+        status_code: '-2',
+        message_type: 'RECURRING_STOPPED',
+        item_rec_status: '-1',
+      }).expect(200);
+      const s1 = await row('subscription', { payhere_sub_id: 'S1' });
+      expect(s1).toMatchObject({
+        is_active: false,
+        ended_reason: 'STOPPED_BY_PAYHERE',
+      });
+      expect(s1.payhere_cancelled_at).toBeInstanceOf(Date);
+      expect(await row('transaction', { payhere_pay_id: '0' })).toBeUndefined();
+    });
+
+    it('refuses a SUCCESS with payment_id 0 and records nothing', async () => {
+      await notify({
+        order_id: first,
+        payment_id: '0',
+        subscription_id: 'S1',
+      }).expect(400);
+      expect(await row('transaction', { payhere_pay_id: '0' })).toBeUndefined();
+      expect(ctx.payHereFindPayment).not.toHaveBeenCalled();
+    });
+  });
+
   describe('price API outage', () => {
     it('stores SUCCESS without sats, then the backfill cron prices it', async () => {
       const { order_id } = await newOrder();

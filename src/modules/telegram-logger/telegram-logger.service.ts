@@ -208,6 +208,26 @@ export class TelegramLoggerService {
     return await this.sendMessage(message);
   }
 
+  /**
+   * A PayHere notification with no payment behind it (payment_id 0): a
+   * charge that didn't go through, e.g. a renewal declined for low funds.
+   */
+  async logChargeWithoutPayment(
+    source: { subscriptionId?: string; orderId: string },
+    amount: string,
+    telegramId: string,
+    status: string,
+  ): Promise<TgMessage | null> {
+    const message =
+      `💳 <b>${source.subscriptionId ? 'DCA charge' : 'One-time checkout'} ${escapeHtml(status)}</b> (no payment)\n` +
+      (source.subscriptionId
+        ? `Subscription: #SUB${escapeHtml(source.subscriptionId)}\n`
+        : `Order: <code>${escapeHtml(source.orderId)}</code>\n`) +
+      `Amount: ${lkr(amount)}\n` +
+      `User ID: <b>#UID${telegramId}</b>`;
+    return await this.sendMessage(message);
+  }
+
   async logSettlement(
     payhereId: string,
     satoshis: number,
