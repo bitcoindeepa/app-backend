@@ -177,6 +177,17 @@ export class AdminRolesService {
         'Admins still have this role. Give them another role first.',
       );
     }
+    const invited = await this.db
+      .knex('admin_invite')
+      .where({ role_id: id })
+      .whereNull('accepted_at')
+      .whereNull('revoked_at')
+      .first<{ id: string } | undefined>('id');
+    if (invited) {
+      throw new ConflictException(
+        'Open invites give this role. Revoke them first.',
+      );
+    }
     await this.db.knex('admin_role').where({ id }).delete();
     return { id };
   }

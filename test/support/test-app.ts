@@ -23,6 +23,7 @@ import { CoinMarketCapService } from '../../src/modules/coinmarketcap/coinmarket
 import { P2pBotClient } from '../../src/modules/p2p/p2p-bot.client';
 import { TelegramLoggerService } from '../../src/modules/telegram-logger/telegram-logger.service';
 import { hashToken } from '../../src/modules/auth/session.service';
+import { EmailService } from '../../src/modules/email/email.service';
 
 /**
  * Fixed market data so satoshi amounts are deterministic: Ceylon Cash BTC/USD
@@ -80,6 +81,8 @@ export interface TestContext {
     presignDownload: jest.Mock;
     head: jest.Mock;
   };
+  /** Resend (never called): resolves true = "sent"; see lastEmailLink */
+  email: { isConfigured: jest.Mock; send: jest.Mock };
   /** The bot's /api/v1/p2p (signed requests are unit-tested) */
   p2pBot: { isConfigured: jest.Mock; request: jest.Mock };
   /** Telegram DMs to users (never sent for real) */
@@ -151,6 +154,10 @@ export async function createTestApp(): Promise<TestContext> {
     isConfigured: jest.fn().mockReturnValue(true),
     request: jest.fn(),
   };
+  const email = {
+    isConfigured: jest.fn().mockReturnValue(true),
+    send: jest.fn().mockResolvedValue(true),
+  };
 
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
     // 24h change only (display); prices never come from CoinMarketCap
@@ -173,6 +180,8 @@ export async function createTestApp(): Promise<TestContext> {
     .useValue(storage)
     .overrideProvider(P2pBotClient)
     .useValue(p2pBot)
+    .overrideProvider(EmailService)
+    .useValue(email)
     .compile();
 
   const app = moduleRef.createNestApplication({ rawBody: true });
@@ -256,6 +265,7 @@ export async function createTestApp(): Promise<TestContext> {
     ceyPay,
     storage,
     p2pBot,
+    email,
     notifyUser,
     payHereCancel,
     payHerePayments,
@@ -275,7 +285,7 @@ export async function createTestApp(): Promise<TestContext> {
 export async function resetData(ctx: TestContext): Promise<void> {
   const { knex, app } = ctx;
   await knex.raw(
-    'TRUNCATE user_session, telegram_login_attempt, exchange_rate_log, sell_order, user_bank_account, "transaction", subscription, buy_order, "user", package, admin_user, admin_verification RESTART IDENTITY CASCADE',
+    'TRUNCATE user_session, telegram_login_attempt, exchange_rate_log, sell_order, user_bank_account, "transaction", subscription, buy_order, "user", package, admin_user, admin_verification, admin_invite RESTART IDENTITY CASCADE',
   );
   // Seeded system roles stay; roles a test created go
   await knex('admin_role').where({ is_system: false }).delete();
@@ -331,6 +341,7 @@ export async function resetData(ctx: TestContext): Promise<void> {
   );
   await app.get(RedisService).delByPattern('dca:*');
   jest.clearAllMocks();
+  ctx.email.send.mockResolvedValue(true);
   resetSellMocks(ctx);
 }
 
@@ -491,4 +502,15 @@ export function diditWebhook(body: Record<string, unknown>) {
         .digest('hex'),
     },
   };
+}
+
+/** The link in the last email sent to `to` (invites, password resets). */
+export function lastEmailLink(ctx: TestContext, to: string): string {
+  const sent = ctx.email.send.mock.calls
+    .map(([message]: [{ to: string; text: string }]) => message)
+    .filter((message) => message.to === to);
+  const text = sent.at(-1)?.text ?? '';
+  const link = /https?:\/\/\S+/.exec(text)?.[0];
+  if (!link) throw new Error(`No email with a link sent to ${to}`);
+  return link;
 }

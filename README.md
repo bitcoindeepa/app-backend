@@ -156,6 +156,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `ADMIN_DASHBOARD_URL` | Dashboard link in Telegram alerts; defaults to the first `ADMIN_APP_URL` |
 | `ADMIN_API_KEY` | `x-admin-key` for the internal transaction endpoints |
 | `ADMIN_PASSWORD` | Password for `admin:create` without the prompt |
+| `RESEND_API_KEY`, `EMAIL_FROM` | Resend, for admin invite and password reset emails (optional, see Admin) |
 | `LOG_GROUP_ID`, `LOG_TOPIC_ID` | Telegram group and topic for ops logs and alerts |
 
 **Payments and buys:**
@@ -337,12 +338,15 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 **Admin** (admin session cookie; each route needs its RBAC feature, read for GET and write otherwise)
 
-- `/api/admin-auth/*`: Better Auth sign-in, sign-out and session (its own `/admin/*` user routes are off)
+- `/api/admin-auth/*`: Better Auth sign-in, sign-out, session and password reset (`/request-password-reset`,
+  `/reset-password`; its own `/admin/*` user routes are off)
 - `GET /admin/me`: the admin, their role and permissions (any admin)
 - `GET /admin/analytics/summary`, `GET /admin/analytics/daily?days=7|30|90` (`dashboard`)
 - `GET /admin/transactions` (`transaction`), `GET /admin/members` (`member`): paged, filtered, searchable
 - `GET /admin/audit-log` (`log`)
-- `GET|POST /admin/iam/users`, `PATCH /admin/iam/users/:id/role`, `PATCH /admin/iam/users/:id/active` (`iam`)
+- `GET /admin/iam/users`, `PATCH /admin/iam/users/:id/role`, `PATCH /admin/iam/users/:id/active` (`iam`)
+- `GET|POST /admin/iam/invites`, `POST /admin/iam/invites/:id/resend`, `DELETE /admin/iam/invites/:id` (`iam`)
+- `POST /admin/invites/lookup`, `POST /admin/invites/accept`: the invitee's side (no session; the link's token)
 - `GET|POST /admin/iam/roles`, `GET /admin/iam/roles/features`, `GET|PATCH|DELETE /admin/iam/roles/:id` (`iam`)
 - `GET /admin/bank-reviews`, `GET /admin/bank-reviews/pending-count`, `GET /admin/bank-reviews/:id/statement`,
   `POST /admin/bank-reviews/:id/approve`, `POST /admin/bank-reviews/:id/reject` (`bank_review`)
@@ -352,6 +356,12 @@ Roles live in `admin_role` / `admin_role_permission`: read or write per feature 
 Support (read-only) and Bank Reviewer. An admin without a role can sign in but sees nothing. There is always at least
 one active Super Admin. New admin endpoints must declare `@AdminFeature` / `@AdminPermission` / `@AdminPublic`, or
 `AdminSessionGuard` refuses them. Claude (MCP) needs the `mcp` feature.
+
+New admins join by email invite: the link (7 days, works once, only its hash is stored) opens the dashboard's
+`/accept-invite`, where they set a password and get the invite's role. Forgotten passwords: the dashboard's
+`/forgot-password` emails a 1-hour link to `/reset-password`; a reset signs the admin out everywhere. Emails go
+through Resend (`RESEND_API_KEY`, `EMAIL_FROM`). Without them nothing is sent: the invite API returns the link to
+pass on, and in development the reset link is printed in the server log.
 
 **Health** (`/health`)
 
@@ -394,7 +404,7 @@ PostgreSQL, with Knex migrations in `src/migrations` and seeds in `src/seeds`.
   fails stops the start. Run long or non-transactional migrations by hand; if one is killed mid-run, the app won't
   start until `npx knex migrate:unlock`.
 - `bun run admin:create --email <email> --name "<name>" [--role "<role>"]` creates a dashboard admin (Super Admin by
-  default, so the first one can manage the rest).
+  default, so the first one can manage the rest). Everyone else is invited from the dashboard.
 - `bun run backfill:payhere-orders` and `bun run backfill:kyc-names` are one-off backfills: dry run by default,
   `--execute` writes.
 

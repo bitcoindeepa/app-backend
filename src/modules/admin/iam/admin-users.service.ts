@@ -2,15 +2,12 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
-  Inject,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
-import type { AdminAuth } from '../auth/admin-auth.config';
-import { ADMIN_AUTH, ADMIN_ROLE } from '../auth/admin-auth.constants';
-import type { CreateAdminDto } from './dto/create-admin.dto';
+import { ADMIN_ROLE } from '../auth/admin-auth.constants';
 import { SUPER_ADMIN_ROLE_ID } from './iam.constants';
 
 export interface AdminUserView {
@@ -50,10 +47,7 @@ const DEACTIVATED_REASON = 'Deactivated by an admin';
 
 @Injectable()
 export class AdminUsersService {
-  constructor(
-    private readonly db: KnexService,
-    @Inject(ADMIN_AUTH) private readonly auth: AdminAuth,
-  ) {}
+  constructor(private readonly db: KnexService) {}
 
   private query(knex: Knex | Knex.Transaction) {
     return knex('admin_user as u')
@@ -79,30 +73,15 @@ export class AdminUsersService {
     return toView(row);
   }
 
-  async create({ email, name, password, roleId }: CreateAdminDto) {
-    await this.assertRoleExists(roleId);
-    const existing = await this.db
-      .knex('admin_user')
-      .whereRaw('lower(email) = ?', [email])
-      .first<{ id: string } | undefined>('id');
-    if (existing) {
-      throw new ConflictException('An admin with this email already exists');
-    }
-    // Server-side call (no headers): bypasses disableSignUp, like admin:create.
-    // The caller is already checked by AdminSessionGuard (iam write).
-    const { user } = await this.auth.api.createUser({
-      body: { email, password, name, role: ADMIN_ROLE },
-    });
-    await this.db
-      .knex('admin_user')
-      .where({ id: user.id })
-      .update({ role_id: roleId });
-    return this.get(user.id);
-  }
-
   async setRole(actorId: string, id: string, roleId: string | null) {
     this.notSelf(actorId, id, 'change your own role');
-    if (roleId) await this.assertRoleExists(roleId);
+    if (roleId) {
+      const role = await this.db
+        .knex('admin_role')
+        .where({ id: roleId })
+        .first<{ id: string } | undefined>('id');
+      if (!role) throw new BadRequestException('Unknown role');
+    }
     await this.db.knex.transaction(async (trx) => {
       const target = await this.lockTarget(trx, id);
       if (
@@ -145,14 +124,6 @@ export class AdminUsersService {
 
   private notSelf(actorId: string, id: string, what: string) {
     if (actorId === id) throw new ForbiddenException(`You can't ${what}`);
-  }
-
-  private async assertRoleExists(roleId: string) {
-    const role = await this.db
-      .knex('admin_role')
-      .where({ id: roleId })
-      .first<{ id: string } | undefined>('id');
-    if (!role) throw new BadRequestException('Unknown role');
   }
 
   private async lockTarget(trx: Knex.Transaction, id: string) {

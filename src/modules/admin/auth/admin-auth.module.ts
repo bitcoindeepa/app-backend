@@ -9,11 +9,17 @@ import {
   createAdminAuth,
   createAdminAuthHandler,
 } from './admin-auth.config';
-import { ADMIN_AUTH, ADMIN_AUTH_HANDLER } from './admin-auth.constants';
+import {
+  ADMIN_AUTH,
+  ADMIN_AUTH_HANDLER,
+  adminDashboardUrl,
+} from './admin-auth.constants';
 import { AdminController } from './admin.controller';
 import { AdminSessionGuard } from './admin-session.guard';
 import { readMcpOAuthConfig } from '../../mcp/mcp-config.util';
 import { AuditService } from '../../audit/audit.service';
+import { EmailService } from '../../email/email.service';
+import { adminPasswordResetEmail } from '../../email/admin-emails';
 
 const ADMIN_AUTH_POOL = Symbol('ADMIN_AUTH_POOL');
 
@@ -65,15 +71,32 @@ export function adminAuthOptions(
     { provide: ADMIN_AUTH_POOL, useFactory: createAdminAuthPool },
     {
       provide: ADMIN_AUTH,
-      inject: [ConfigService, ADMIN_AUTH_POOL, AuditService],
+      inject: [ConfigService, ADMIN_AUTH_POOL, AuditService, EmailService],
       useFactory: (
         configService: ConfigService,
         pool: Pool,
         audit: AuditService,
+        email: EmailService,
       ) =>
         createAdminAuth({
           ...adminAuthOptions(pool, configService),
           onAudit: (entry) => audit.log(entry),
+          sendPasswordReset: async ({ user, token }) => {
+            const url = adminDashboardUrl(
+              `/reset-password?token=${encodeURIComponent(token)}`,
+            );
+            if (!url) {
+              throw new Error('ADMIN_APP_URL is not set: no reset link');
+            }
+            await email.send({
+              ...adminPasswordResetEmail({
+                to: user.email,
+                name: user.name,
+                url,
+              }),
+              idempotencyKey: `admin-reset/${token}`,
+            });
+          },
         }),
     },
     {

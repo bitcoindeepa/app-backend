@@ -47,12 +47,6 @@ describe('Admin IAM and RBAC (e2e)', () => {
         .set('Cookie', c),
   });
   const me = () => as(cookies);
-  const newAdmin = {
-    email: ' New.Admin@Example.com ',
-    name: ' New Admin ',
-    password: 'another-long-password',
-    roleId: SYSTEM_ROLE_IDS.support,
-  };
   const adminId = async (email: string) =>
     (await ctx.knex('admin_user').where({ email }).first<{ id: string }>('id'))
       .id;
@@ -68,47 +62,26 @@ describe('Admin IAM and RBAC (e2e)', () => {
   });
 
   describe('admins', () => {
-    it('creates an admin with a role who can then sign in', async () => {
-      const res = await me().post('/admin/iam/users', newAdmin).expect(201);
-      expect(res.body).toMatchObject({
-        email: 'new.admin@example.com',
-        name: 'New Admin',
-        active: true,
+    it('lists admins with their role; adding one is by invite only', async () => {
+      await signInAdmin(ctx, {
+        email: 'support@example.com',
         roleId: SYSTEM_ROLE_IDS.support,
-        roleName: 'Support',
       });
-
       const list = await me().get('/admin/iam/users').expect(200);
       expect(
-        (list.body as AdminView[]).map((a) => [a.email, a.roleName]),
+        (list.body as AdminView[]).map((a) => [a.email, a.roleName, a.active]),
       ).toEqual([
-        ['admin@example.com', 'Super Admin'],
-        ['new.admin@example.com', 'Support'],
+        ['admin@example.com', 'Super Admin', true],
+        ['support@example.com', 'Support', true],
       ]);
-
-      await request(server())
-        .post(`${ADMIN_AUTH_BASE_PATH}/sign-in/email`)
-        .set('Origin', ADMIN_ORIGIN)
-        .send({ email: 'new.admin@example.com', password: newAdmin.password })
-        .expect(200);
-    });
-
-    it('refuses a duplicate email, bad input and an unknown role', async () => {
-      await me()
-        .post('/admin/iam/users', { ...newAdmin, email: 'ADMIN@example.com' })
-        .expect(409);
-      await me()
-        .post('/admin/iam/users', { ...newAdmin, password: 'short' })
-        .expect(400);
-      await me()
-        .post('/admin/iam/users', { ...newAdmin, email: 'not-an-email' })
-        .expect(400);
       await me()
         .post('/admin/iam/users', {
-          ...newAdmin,
-          roleId: '11111111-1111-4111-8111-111111111111',
+          email: 'x@example.com',
+          name: 'X',
+          password: 'another-long-password',
+          roleId: SYSTEM_ROLE_IDS.support,
         })
-        .expect(400);
+        .expect(404);
     });
 
     it("doesn't let an admin change their own role or deactivate themselves", async () => {
