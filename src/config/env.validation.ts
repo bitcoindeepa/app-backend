@@ -54,7 +54,8 @@ class IsConnectionUrl implements ValidatorConstraintInterface {
     }
   }
   defaultMessage(args: ValidationArguments): string {
-    return `${args.property} must be a ${(args.constraints as string[]).join(' or ')}// URL`;
+    const schemes = (args.constraints as string[]).map((s) => `${s}//`);
+    return `${args.property} must be a ${schemes.join(' or ')} URL`;
   }
 }
 

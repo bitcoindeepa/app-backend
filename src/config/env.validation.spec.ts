@@ -374,6 +374,9 @@ describe('validateEnv', () => {
         );
       }
       expect(() =>
+        validateEnv({ ...dev, DATABASE_URL: 'mysql://db/x' }),
+      ).toThrow('DATABASE_URL must be a postgres:// or postgresql:// URL');
+      expect(() =>
         validateEnv({
           ...dev,
           DATABASE_URL: 'postgres://localhost/x',
