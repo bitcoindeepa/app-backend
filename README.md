@@ -349,7 +349,11 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 **Health** (`/health`)
 
-- `GET /health`: memory, disk, database and Redis; `GET /health/simple`: a plain OK
+- `GET /health`: readiness. Database and Redis each answer within 3 s, else 503; for uptime monitoring
+- `GET /health/simple`: liveness, `{ "status": "ok" }` while the process serves HTTP (Railway and the Docker
+  `HEALTHCHECK` use it, so a short DB or Redis outage doesn't fail a deploy)
+- Both are public and return no internals: a dependency that is down shows only `"message": "unavailable"` (the
+  real error is logged)
 
 </details>
 
