@@ -111,7 +111,7 @@ export class AdminMembersService {
           `left join lateral (
             select coalesce(sum(t.gross_amount) filter (where t.settled), 0) as total_paid,
                    coalesce(sum(t.satoshis_purchased) filter (where t.settled), 0) as satoshis,
-                   coalesce(sum(t.gross_amount) filter (where not t.settled), 0) as unsettled
+                   coalesce(sum(t.gross_amount) filter (where not t.settled and t.refunded_at is null), 0) as unsettled
             from "transaction" t
             where t.user_id = u.id and t.status = 'SUCCESS'
           ) paid on true`,
