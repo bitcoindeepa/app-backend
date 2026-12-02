@@ -95,6 +95,7 @@ export class BuyService {
     userId: string,
     amountLkr: number,
   ): Promise<{ link: string; order_id: string }> {
+    this.payHereService.checkoutUrls(); // 503 before storing an order nobody can pay
     const min = buyLimits.minLkr();
     const max = buyLimits.maxLkr();
     if (amountLkr < min || amountLkr > max) {
