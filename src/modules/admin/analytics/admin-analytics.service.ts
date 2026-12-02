@@ -71,9 +71,9 @@ export class AdminAnalyticsService {
           coalesce(sum(bitcoindeepa_fee_amount) filter (where settled), 0) as bitcoindeepa_fees,
           coalesce(sum(satoshis_purchased) filter (where settled), 0) as satoshis,
           coalesce(sum(gross_amount) filter (where settled and created_at >= now() - interval '30 days'), 0) as gross_30d,
-          count(*) filter (where not settled) as unsettled,
-          coalesce(sum(gross_amount) filter (where not settled), 0) as unsettled_gross,
-          coalesce(sum(satoshis_purchased) filter (where not settled), 0) as unsettled_satoshis
+          count(*) filter (where not settled and refunded_at is null) as unsettled,
+          coalesce(sum(gross_amount) filter (where not settled and refunded_at is null), 0) as unsettled_gross,
+          coalesce(sum(satoshis_purchased) filter (where not settled and refunded_at is null), 0) as unsettled_satoshis
         from "transaction"
         where status = 'SUCCESS'
       ) p
@@ -129,7 +129,7 @@ export class AdminAnalyticsService {
         select (created_at at time zone :tz)::date as date,
                coalesce(sum(gross_amount) filter (where settled), 0) as gross,
                count(*) filter (where settled) as payments,
-               coalesce(sum(gross_amount) filter (where not settled), 0) as unsettled_gross
+               coalesce(sum(gross_amount) filter (where not settled and refunded_at is null), 0) as unsettled_gross
         from "transaction"
         where status = 'SUCCESS'
           and created_at >= now() - make_interval(days => :days::int + 1)
