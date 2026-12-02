@@ -98,6 +98,7 @@ describe('knexfile (#89)', () => {
       expect(dbPool({ DB_POOL_MAX: '5' })).toMatchObject({ min: 2, max: 5 });
       expect(dbPool({ DB_POOL_MAX: '1' })).toMatchObject({ min: 1, max: 1 });
       expect(dbPool({ DB_POOL_MAX: 'lots' }).max).toBe(DEFAULT_POOL_MAX);
+      expect(dbPool({ DB_POOL_MAX: '0' }).max).toBe(DEFAULT_POOL_MAX);
     });
   });
 

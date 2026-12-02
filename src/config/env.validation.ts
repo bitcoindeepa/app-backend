@@ -100,7 +100,7 @@ class EnvironmentVariables {
   // migrations 1. Keep replicas × (max + 6) under Postgres' max_connections.
   @IsOptional()
   @IsInt()
-  @Min(0)
+  @Min(1)
   @Max(100)
   DB_POOL_MAX?: number;
 

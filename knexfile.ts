@@ -105,9 +105,12 @@ export function dbConnection(
   };
 }
 
-/** Knex pool for the running app. DB_POOL_MAX caps connections per process. */
+/**
+ * Knex pool for the running app. DB_POOL_MAX caps connections per process
+ * (env validation refuses 0; here 0 is the default too, never a pool of 1).
+ */
 export function dbPool(env: Env = process.env): Knex.PoolConfig {
-  const max = Math.max(1, intEnv(env, 'DB_POOL_MAX', DEFAULT_POOL_MAX));
+  const max = intEnv(env, 'DB_POOL_MAX', DEFAULT_POOL_MAX) || DEFAULT_POOL_MAX;
   return {
     min: Math.min(2, max),
     max,
