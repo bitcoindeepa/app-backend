@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import {
+  checkMigrationOrder,
   duplicateTimestamps,
   malformedMigrations,
   MIGRATION_FILE,
@@ -14,13 +15,14 @@ describe('migration order (#84)', () => {
     '20261211000003_add_subscription_end_tracking.ts',
   ];
 
-  it("keeps this repo's migrations well-formed and their timestamps unique", () => {
+  // Shared timestamps are the CI check's job: it lets one through when a
+  // back-merge brings an applied hotfix migration (see checkMigrationOrder)
+  it("keeps this repo's migrations well-formed", () => {
     const names = fs
       .readdirSync(path.join(__dirname, '..', 'migrations'))
       .filter((f) => f.endsWith('.ts'));
     expect(names.length).toBeGreaterThan(0);
     expect(malformedMigrations(names)).toEqual([]);
-    expect(duplicateTimestamps(names)).toEqual([]);
   });
 
   it('flags malformed names and shared timestamps', () => {
@@ -49,6 +51,64 @@ describe('migration order (#84)', () => {
       outOfOrder(['20261211000003_add_subscription_end_tracking.js'], existing),
     ).toHaveLength(1);
     expect(outOfOrder(['20261130000000_x.ts'], [])).toEqual([]);
+  });
+
+  describe('checkMigrationOrder', () => {
+    const dev = [
+      '20261211000003_add_subscription_end_tracking.ts',
+      '20261211000004_add_transaction_refunded_at.ts',
+    ];
+
+    it('fails a new migration that sorts before the base, and suggests a name', () => {
+      const { problems, warnings } = checkMigrationOrder({
+        base: 'dev',
+        baseNames: dev,
+        headNames: [...dev, '20261211000002_late.ts'],
+        production: dev.slice(0, 1),
+      });
+      expect(warnings).toEqual([]);
+      expect(problems).toEqual([
+        expect.stringContaining('Rename it to start with 20261211000005'),
+      ]);
+    });
+
+    it("only warns for hotfix migrations main brings into dev (they can't be renamed)", () => {
+      const main = [
+        '20261211000003_add_subscription_end_tracking.ts',
+        '20261211000004_hotfix.ts',
+        '20261211000001_older_hotfix.ts',
+      ];
+      const { problems, warnings } = checkMigrationOrder({
+        base: 'dev',
+        baseNames: dev,
+        headNames: [
+          ...dev,
+          '20261211000004_hotfix.ts',
+          '20261211000001_older_hotfix.ts',
+        ],
+        production: main,
+      });
+      expect(problems).toEqual([]);
+      expect(warnings).toEqual([
+        expect.stringContaining(
+          'timestamp 20261211000004 is used by more than one',
+        ),
+        expect.stringContaining('20261211000001_older_hotfix.ts sorts before'),
+      ]);
+    });
+
+    it('still fails a removed migration and shared timestamps not in production', () => {
+      const { problems } = checkMigrationOrder({
+        base: 'dev',
+        baseNames: dev,
+        headNames: [dev[0], '20261211000005_a.ts', '20261211000005_b.ts'],
+        production: [],
+      });
+      expect(problems).toEqual([
+        expect.stringContaining('timestamp 20261211000005'),
+        expect.stringContaining(`${dev[1]} exists on dev but not here`),
+      ]);
+    });
   });
 
   describe('nextMigrationPrefix', () => {

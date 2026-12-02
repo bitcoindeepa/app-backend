@@ -65,3 +65,66 @@ export function nextMigrationPrefix(
   );
   return stamp(new Date(Date.UTC(y, mo - 1, d, h, mi, s + 1)));
 }
+
+/**
+ * The migration order check (CI, `migrations:check-order`) as a pure
+ * function. `production` is what `main` has: those migrations already ran in
+ * production and can't be renamed, so a hotfix migration from `main` that a
+ * back-merge brings into `dev` is only a warning (dev databases run it after
+ * dev's own newer ones), not a failure nobody could fix.
+ */
+export function checkMigrationOrder({
+  base,
+  baseNames,
+  headNames,
+  production = [],
+}: {
+  base: string;
+  baseNames: string[];
+  headNames: string[];
+  production?: string[];
+}): { problems: string[]; warnings: string[]; added: string[] } {
+  const inProduction = new Set(production.map(migrationStem));
+  const applied = (name: string) => inProduction.has(migrationStem(name));
+  const added = headNames.filter((n) => !baseNames.includes(n));
+  const removed = baseNames.filter((n) => !headNames.includes(n));
+  const problems: string[] = [];
+  const warnings: string[] = [];
+
+  for (const name of malformedMigrations(added.filter((n) => !applied(n)))) {
+    problems.push(`${name}: name must be YYYYMMDDhhmmss_snake_case.ts`);
+  }
+  for (const ts of duplicateTimestamps(headNames)) {
+    const sharing = headNames.filter((n) => n.startsWith(ts));
+    const message = `timestamp ${ts} is used by more than one migration (${sharing.join(', ')})`;
+    if (sharing.some(applied)) {
+      warnings.push(
+        `${message}: one is already applied in production, so neither is renamed`,
+      );
+    } else {
+      problems.push(message);
+    }
+  }
+  const late = outOfOrder(added, baseNames);
+  const prefix = nextMigrationPrefix([...headNames, ...production]);
+  for (const name of late) {
+    const why = `${name} sorts before ${newestMigration(baseNames)}.ts on ${base}`;
+    if (applied(name)) {
+      warnings.push(
+        `${why}: it is already applied in production (it is on main), so it keeps its name. ` +
+          `Databases that have ${base}'s newer migrations run it after them.`,
+      );
+    } else {
+      problems.push(
+        `${why}: a database that already applied that one would run this after it. ` +
+          `Rename it to start with ${prefix} (or later).`,
+      );
+    }
+  }
+  for (const name of removed) {
+    problems.push(
+      `${name} exists on ${base} but not here: never rename or delete a migration that may be applied`,
+    );
+  }
+  return { problems, warnings, added };
+}
