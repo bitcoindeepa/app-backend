@@ -6,6 +6,10 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ## [Unreleased]
 
+### Changed
+
+- **Ops logs and alerts name members the same way everywhere**: `Telegram:` (their Telegram username, linked, no `@`), `App user:` (their Bitcoin Deepa @username) and `#UID<id>`. Alerts carry the member as a field (`userField(userId)`), the 3-hourly reminder uses the same label. A member with no stored Telegram username is looked up once with the bot's `getChat` and stored in `user.tg_username` (failures are retried after a while, not on every log). Where the ops log isn't configured (`TELEGRAM_BOT_TOKEN` or `LOG_GROUP_ID` unset, e.g. local dev and tests) only our DB is read: no `getChat` calls and nothing stored (#174)
+
 ## [2.2.0] - 2026-11-29
 
 ### New

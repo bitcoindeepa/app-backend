@@ -120,13 +120,15 @@ describe('Reminder of what waits for a human (e2e)', () => {
 
     await reminder.remind();
     expect(reminders()).toHaveLength(1);
+    // No ops log in the e2e env, so Telegram isn't asked: "unknown"
+    const member = `Telegram: unknown · App user: not set · #UID${USER}`;
     const text = reminders()[0][1];
     expect(text).toContain('3 item(s) still waiting for a human');
     expect(text).toContain(
-      `${saleId}: 100,000 sats for 21205.50 LKR, #UID${USER} - Refund outcome unknown`,
+      `${saleId}: 100,000 sats for 21205.50 LKR, ${member} - Refund outcome unknown`,
     );
-    expect(text).toContain(`B1: 1000.00 LKR, #UID${USER} - paid twice`);
-    expect(text).toContain(`P9: 4,568 sats, #UID${USER}`);
+    expect(text).toContain(`B1: 1000.00 LKR, ${member} - paid twice`);
+    expect(text).toContain(`P9: 4,568 sats, ${member}`);
     // The rich version: a table per group, same rows
     const rich = (
       logAlert.mock.calls as [string, string, { richHtml: string }][]
@@ -134,7 +136,7 @@ describe('Reminder of what waits for a human (e2e)', () => {
     expect(rich).toContain('<h4>Held one-time buys (1)</h4>');
     expect(rich).toContain('<table bordered striped compact>');
     expect(rich).toContain(
-      `<tr><td>B1</td><td>1000.00</td><td>#UID${USER}</td><td>paid twice</td></tr>`,
+      `<tr><td>B1</td><td>1000.00</td><td>${member}</td><td>paid twice</td></tr>`,
     );
     expect(rich).toContain(`<td>P9</td><td>4,568</td>`);
 

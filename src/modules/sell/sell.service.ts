@@ -43,7 +43,10 @@ import {
   CeyPayOfframp,
   CeyPayService,
 } from '../ceypay/ceypay.service';
-import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../telegram-logger/telegram-logger.service';
 import {
   BankAccountService,
   maskAccountNumber,
@@ -674,7 +677,8 @@ export class SellService {
     if (parked) {
       await this.telegramLogger.logAlert(
         'Sell',
-        `Sell order ${order.id} (${order.sats} sats from #UID${order.user_id}): ${alert}. Check the request in the bot before doing anything.`,
+        `Sell order ${order.id} (${order.sats} sats): ${alert}. Check the request in the bot before doing anything.`,
+        { fields: [userField(order.user_id)] },
       );
     }
   }
@@ -1096,7 +1100,8 @@ export class SellService {
     await this.telegramLogger.logAlert(
       'Sell',
       `Sell order ${order.id}: the payout was refused (${reason}), but an earlier attempt got no answer from CeyPay and may have created it. ` +
-        `${order.sats} sats of #UID${order.user_id} are collected and were NOT refunded: check CeyPay for externalRef ${order.id} before refunding.`,
+        `${order.sats} sats are collected and were NOT refunded: check CeyPay for externalRef ${order.id} before refunding.`,
+      { fields: [userField(order.user_id)] },
     );
   }
 
@@ -1152,9 +1157,10 @@ export class SellService {
     });
     await this.telegramLogger.logAlert(
       'Sell',
-      `Sell order ${order.id}: payout failed (${reason}) and refunding ${order.sats} sats to #UID${order.user_id} ` +
+      `Sell order ${order.id}: payout failed (${reason}) and refunding ${order.sats} sats ` +
         `${approvalId ? `is waiting for approval in the bot (transaction ${approvalId}) - approve it, then mark the order refunded` : unknown ? 'timed out' : `failed: ${result.message}`}. ` +
         `Check the bot ledger for memo sell-refund:${order.id}.`,
+      { fields: [userField(order.user_id)] },
     );
     return true;
   }
@@ -1256,8 +1262,9 @@ export class SellService {
         count++;
         await this.telegramLogger.logAlert(
           'Sell',
-          `Sell order ${row.id} (${row.sats} sats, #UID${row.user_id}) was stuck in ${status}. ` +
+          `Sell order ${row.id} (${row.sats} sats) was stuck in ${status}. ` +
             `Check the bot for ${lookFor(row)} to see whether it went through.`,
+          { fields: [userField(row.user_id)] },
         );
       }
     }
@@ -1283,8 +1290,9 @@ export class SellService {
       count++;
       await this.telegramLogger.logAlert(
         'Sell',
-        `Sell order ${row.id} (${row.sats} sats, #UID${row.user_id}) used all ${row.retry_count} payout attempts and was left in SATS_COLLECTED. ` +
+        `Sell order ${row.id} (${row.sats} sats) used all ${row.retry_count} payout attempts and was left in SATS_COLLECTED. ` +
           `Sats are collected; check CeyPay for externalRef ${row.id} before paying out or refunding.`,
+        { fields: [userField(row.user_id)] },
       );
     }
     return count;

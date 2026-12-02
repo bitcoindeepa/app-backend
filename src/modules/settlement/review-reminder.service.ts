@@ -12,6 +12,7 @@ import { escapeHtml } from '../../common/escape-html';
 import { SellStatus } from '../sell/sell.constants';
 import { MAX_SETTLEMENT_ATTEMPTS } from '../transaction/transaction.service';
 import { describeFailure } from './settlement-failure';
+import { userLabel } from '../telegram-logger/user-identity.service';
 
 /** How often the reminder goes out while anything is waiting */
 export const REMINDER_INTERVAL_HOURS = 3;
@@ -164,13 +165,14 @@ export class ReviewReminderService {
       >('id', 'user_id', 'sats', 'amount_lkr', 'failure_reason')
       .orderBy('updated_at')
       .limit(LISTED_PER_GROUP);
+    const who = await this.users(rows);
     return {
       heading: 'Sales in NEEDS_REVIEW',
       hint: 'sats collected, check before refunding',
       total: await this.count(query()),
       lines: rows.map(
         (row) =>
-          `${row.id}: ${num(row.sats)} sats for ${row.amount_lkr} LKR, #UID${row.user_id}` +
+          `${row.id}: ${num(row.sats)} sats for ${row.amount_lkr} LKR, ${who(row.user_id)}` +
           plainReason(row.failure_reason),
       ),
       columns: ['Order', 'Sats', 'LKR', 'User', 'Reason'],
@@ -178,7 +180,7 @@ export class ReviewReminderService {
         row.id,
         num(row.sats),
         row.amount_lkr,
-        `#UID${row.user_id}`,
+        who(row.user_id),
         richReason(row.failure_reason),
       ]),
     };
@@ -203,20 +205,21 @@ export class ReviewReminderService {
       >('payhere_pay_id', 'user_id', 'gross_amount', 'hold_reason')
       .orderBy('created_at')
       .limit(LISTED_PER_GROUP);
+    const who = await this.users(rows);
     return {
       heading: 'Held one-time buys',
       hint: 'POST /transaction/release-hold/<id>, or refund in PayHere',
       total: await this.count(query()),
       lines: rows.map(
         (row) =>
-          `${row.payhere_pay_id}: ${row.gross_amount ?? '?'} LKR, #UID${row.user_id ?? '?'}` +
+          `${row.payhere_pay_id}: ${row.gross_amount ?? '?'} LKR, ${who(row.user_id)}` +
           plainReason(row.hold_reason),
       ),
       columns: ['Payment', 'LKR', 'User', 'Reason'],
       rows: rows.map((row) => [
         row.payhere_pay_id,
         row.gross_amount ?? '?',
-        `#UID${row.user_id ?? '?'}`,
+        who(row.user_id),
         richReason(row.hold_reason),
       ]),
     };
@@ -251,6 +254,7 @@ export class ReviewReminderService {
       )
       .orderBy('ended_at')
       .limit(LISTED_PER_GROUP);
+    const who = await this.users(rows);
     const why = (row: (typeof rows)[number]) =>
       row.ended_reason === 'SWITCHED'
         ? `replaced by ${row.replaced_by_payhere_sub_id ?? '?'}`
@@ -260,14 +264,10 @@ export class ReviewReminderService {
       hint: 'POST /transaction/payhere-cancel/<id>, or ?already_cancelled=true after cancelling it in PayHere',
       total: await this.count(query()),
       lines: rows.map(
-        (row) => `${row.payhere_sub_id}: ${why(row)}, #UID${row.user_id}`,
+        (row) => `${row.payhere_sub_id}: ${why(row)}, ${who(row.user_id)}`,
       ),
       columns: ['Plan', 'Why it ended', 'User'],
-      rows: rows.map((row) => [
-        row.payhere_sub_id,
-        why(row),
-        `#UID${row.user_id}`,
-      ]),
+      rows: rows.map((row) => [row.payhere_sub_id, why(row), who(row.user_id)]),
     };
   }
 
@@ -298,6 +298,7 @@ export class ReviewReminderService {
       >('payhere_pay_id', 'user_id', 'satoshis_purchased', 'settlement_failure')
       .orderBy('last_retry_at')
       .limit(LISTED_PER_GROUP);
+    const who = await this.users(rows);
     return {
       // Refusals retrying can't fix stop after one attempt: the Reason says why
       heading: 'Paid but not settled (retries stopped)',
@@ -305,7 +306,7 @@ export class ReviewReminderService {
       total: await this.count(query()),
       lines: rows.map(
         (row) =>
-          `${row.payhere_pay_id}: ${num(row.satoshis_purchased)} sats, #UID${row.user_id ?? '?'}` +
+          `${row.payhere_pay_id}: ${num(row.satoshis_purchased)} sats, ${who(row.user_id)}` +
           plainReason(
             row.settlement_failure
               ? describeFailure(row.settlement_failure)
@@ -316,13 +317,26 @@ export class ReviewReminderService {
       rows: rows.map((row) => [
         row.payhere_pay_id,
         num(row.satoshis_purchased),
-        `#UID${row.user_id ?? '?'}`,
+        who(row.user_id),
         richReason(
           row.settlement_failure
             ? describeFailure(row.settlement_failure)
             : null,
         ),
       ]),
+    };
+  }
+
+  /** The rows' members, looked up together: user id → userLabel */
+  private async users(
+    rows: ReadonlyArray<{ user_id: string | null }>,
+  ): Promise<(id: string | null) => string> {
+    const found = await this.telegramLogger.describeUsers(
+      rows.map((row) => row.user_id),
+    );
+    return (id) => {
+      const identity = id ? found.get(id) : undefined;
+      return identity ? userLabel(identity) : `#UID${id ?? '?'}`;
     };
   }
 

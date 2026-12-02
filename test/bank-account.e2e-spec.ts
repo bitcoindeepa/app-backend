@@ -14,7 +14,10 @@ import {
   asUser,
   submitBankAccount,
 } from './support/bank-account-helpers';
-import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../src/modules/telegram-logger/telegram-logger.service';
 
 describe('Bank account verification (e2e)', () => {
   let ctx: TestContext;
@@ -75,6 +78,7 @@ describe('Bank account verification (e2e)', () => {
       expect(alert).toHaveBeenCalledWith(
         'Bank review',
         expect.stringContaining(`${ADMIN_ORIGIN}/bank-reviews`),
+        { fields: [userField(USER)] },
       );
       alert.mockRestore();
       const row = await account(id);

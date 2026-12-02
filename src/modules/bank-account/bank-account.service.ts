@@ -19,7 +19,10 @@ import {
   ceyPayTimeoutMs,
 } from '../ceypay/ceypay.service';
 import { R2StorageService } from '../storage/r2-storage.service';
-import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../telegram-logger/telegram-logger.service';
 import { type User, UserService } from '../user/user.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
 import { DiditService } from '../didit/didit.service';
@@ -326,11 +329,12 @@ export class BankAccountService {
       'Bank review',
       // plain text: logAlert escapes it
       `New bank account to review\n` +
-        `User: #UID${userId} (${kycName})\n` +
+        `Name on ID: ${kycName}\n` +
         `Account name: ${dto.accountName}\n` +
         `Bank: ${bank.name}\n` +
         `Name match: ${Math.round(score * 100)}%` +
         (dashboard ? `\n${dashboard}/bank-reviews` : ''),
+      { fields: [userField(userId)] },
     );
 
     return toUserView(row);
