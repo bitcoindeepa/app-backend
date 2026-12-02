@@ -36,7 +36,7 @@ export function expiryReminderMessage(
   return (
     `🪪 <b>Your ID document expires soon</b>\n` +
     `The ID you verified with Bitcoin Deepa expires on ${dayjs(expiresOn).format('D MMMM YYYY')} (${when}).\n` +
-    `Once it expires, buying and selling pause until you verify again with a valid ID. ` +
+    `Once it expires, new buys, plan changes and selling pause until you verify again with a valid ID. Your current plan keeps running. ` +
     `If you're renewing it, keep the new one ready: you can verify with it in the app as soon as your current ID expires.`
   );
 }

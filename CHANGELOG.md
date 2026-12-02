@@ -8,6 +8,7 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ### New
 
+- **Members are reminded before their ID document expires**: Didit only reports an expired document after the fact (`Kyc Expired`), so the ID's expiry date is now stored on approval (`user.kyc_document_expires_on`) and a daily job DMs each approved member once, 30 days before it expires (`KYC_EXPIRY_REMINDER_DAYS`). `GET /user/kyc/status` returns `document_expires_on`. Members approved before this: `bun run backfill:kyc-document-expiry` (dry run; `--execute` writes). Migration: `user.kyc_document_expires_on`, `user.kyc_expiry_reminder_sent_for` (#175)
 - **Review page in the admin dashboard** (`/admin/settlement-reviews`): everything the 3-hourly "Waiting for review" reminder lists - payments whose settlement stopped, held one-time buys, sales in `NEEDS_REVIEW` and replaced plans PayHere may still bill - with the member and the reason, plus buttons for the fixes that needed `curl` and the admin key: **Retry** a stopped settlement, **Release** a held buy, **Cancel at PayHere** or record a manual cancel. Actions are audited and named in the alert (`by admin:<email>`). Retry only restarts a payment whose settlement stopped (not one held, retrying or waiting for approval in the bot). The page lists items at once and keeps old ones (the reminder waits 30 min and drops buys after 7 days), and the reminder now links to it. `pending-count` drives a sidebar badge. The `x-admin-key` endpoints stay
 
 ### Fixed

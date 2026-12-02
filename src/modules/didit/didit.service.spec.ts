@@ -88,6 +88,7 @@ describe('DiditService', () => {
         status: 'In Progress',
         url: 'https://v/s1',
         verifiedName: null,
+        documentExpiresOn: null,
       });
       expect(fetchSpy.mock.calls[0][0]).toBe(
         'https://didit.test/v3/session/s1/decision/',
@@ -100,6 +101,7 @@ describe('DiditService', () => {
         status: null,
         url: 'https://v/s2',
         verifiedName: null,
+        documentExpiresOn: null,
       });
     });
 
