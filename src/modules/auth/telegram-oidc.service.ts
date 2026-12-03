@@ -24,7 +24,15 @@ export type LoginErrorCode =
   | 'bad_state'
   | 'attempt_expired'
   | 'exchange_failed'
-  | 'rate_limited';
+  | 'rate_limited'
+  // Sign in with CeyPass (ceypass-oidc.service.ts)
+  | 'missing_link_id'
+  /** Connecting CeyPass: that CeyPass account is another member's */
+  | 'ceypass_in_use'
+  /** Connecting CeyPass: this member already has another CeyPass account */
+  | 'ceypass_other_account'
+  /** Connecting CeyPass needs a signed-in web session */
+  | 'signed_out';
 
 export class LoginError extends Error {
   constructor(readonly code: LoginErrorCode) {

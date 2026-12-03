@@ -36,6 +36,7 @@ import {
 import {
   appOrigins,
   attemptCookieName,
+  ceypassAttemptCookieName,
   cookieOptions,
   readCookie,
   sessionCookieName,
@@ -45,6 +46,8 @@ import { P2pService, type P2pLoginCredential } from '../p2p/p2p.service';
 import { isP2pEnabled } from '../../common/p2p-enabled';
 import { errorMessage } from '../../common/error-message';
 import { PasskeyService } from '../passkey/passkey.service';
+import { CeyPassOidcService } from './ceypass-oidc.service';
+import { accountIdOf, isAccountId, isMemberId } from '../user/member-id';
 
 interface TelegramUser {
   id: number;
@@ -83,6 +86,7 @@ export class AuthController {
     private readonly p2p: P2pService,
     private readonly rateLimiter: AuthRateLimiter,
     private readonly passkeys: PasskeyService,
+    private readonly ceypass: CeyPassOidcService,
   ) {}
 
   // ---- Web: Log In with Telegram (OIDC redirect + PKCE) ----
@@ -155,6 +159,113 @@ export class AuthController {
         cookieOptions(SESSION_POLICY.web.absoluteMs),
       );
       this.logger.log(`Web login for user ${telegramId}`);
+      res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
+    } catch (err) {
+      this.loginFailed(res, err);
+    }
+  }
+
+  // ---- Web: Sign in with CeyPass (the shared Ceylon Cash account) ----
+
+  /**
+   * Sends the browser to CeyPass. `connect=1` connects CeyPass to the
+   * signed-in member instead of signing in (needs this browser's web
+   * session; nothing changes about the session).
+   */
+  @Get('ceypass/start')
+  async ceypassStart(
+    @Query('return_to') returnTo: unknown,
+    @Query('connect') connect: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    try {
+      await this.rateLimiter.hit('start', clientIp(req));
+      let linkUserId: string | null = null;
+      if (connect === '1') {
+        const token = readCookie(req, sessionCookieName());
+        const session = token ? await this.sessions.validate(token) : null;
+        if (!session || session.sessionKind !== 'web') {
+          throw new LoginError('signed_out');
+        }
+        linkUserId = session.id;
+      }
+      const { attemptId, url } = await this.ceypass.start({
+        returnTo,
+        linkUserId,
+      });
+      res.cookie(
+        ceypassAttemptCookieName(),
+        attemptId,
+        cookieOptions(LOGIN_ATTEMPT_TTL_MS),
+      );
+      res.redirect(HttpStatus.FOUND, url);
+    } catch (error) {
+      this.loginFailed(res, error);
+    }
+  }
+
+  /**
+   * Back from CeyPass. The member is the ID token's link_id: the member
+   * connected to it, else a new member without Telegram (their own account
+   * ID and bot wallet). Starts a web session like the Telegram login; it is
+   * locked like any other while the member has a passkey.
+   */
+  @Get('ceypass/callback')
+  async ceypassCallback(
+    @Query('code') code: unknown,
+    @Query('state') state: unknown,
+    @Query('error') error: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    const attemptId = readCookie(req, ceypassAttemptCookieName());
+    res.clearCookie(ceypassAttemptCookieName(), cookieOptions());
+    try {
+      await this.rateLimiter.hit('callback', clientIp(req));
+      const login = await this.ceypass.callback({
+        attemptId,
+        code,
+        state,
+        error,
+      });
+      const linkId = login.claims.link_id;
+
+      if (login.linkUserId) {
+        const result = await this.userService.connectCeyPass(
+          login.linkUserId,
+          linkId,
+        );
+        if (result === 'in_use') throw new LoginError('ceypass_in_use');
+        if (result === 'other_account') {
+          throw new LoginError('ceypass_other_account');
+        }
+        this.logger.log(`CeyPass connected to user ${login.linkUserId}`);
+        res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
+        return;
+      }
+
+      const member =
+        (await this.userService.getUserByCeyPassLink(linkId)) ??
+        (await this.userService.createCeyPassMember({
+          linkId,
+          name: login.claims.name,
+        }));
+      if (isAccountId(member.id)) await this.ensureAppWallet(member.id);
+
+      // This browser's previous session ends here, as with the Telegram login
+      const previous = readCookie(req, sessionCookieName());
+      if (previous) await this.sessions.revokeToken(previous);
+      const session = await this.sessions.create(member.id, 'web', {
+        userAgent: req.header('user-agent'),
+        ip: req.ip,
+      });
+      res.cookie(
+        sessionCookieName(),
+        session.token,
+        cookieOptions(SESSION_POLICY.web.absoluteMs),
+      );
+      this.logger.log(`CeyPass web login for user ${member.id}`);
       res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
     } catch (err) {
       this.loginFailed(res, err);
@@ -255,7 +366,15 @@ export class AuthController {
   @UseGuards(ConditionalAuthGuard)
   me(@CurrentUser() user: RequestWithUser['user']) {
     return {
-      user: { telegram_id: user.id, username: user.username ?? null },
+      user: {
+        // The member id. `telegram_id` is its old name, kept because the app
+        // reads it; for a member without Telegram it is their account ID.
+        id: user.id,
+        telegram_id: user.id,
+        // null for the ENABLE_AUTH=false mock user (not a member ID)
+        account_id: isMemberId(user.id) ? accountIdOf(user.id) : null,
+        username: user.username ?? null,
+      },
       session: { kind: user.sessionKind ?? 'legacy' },
     };
   }
@@ -382,6 +501,24 @@ export class AuthController {
         `Login for ${telegramId}: bot /init failed, wallet not linked (${errorMessage(error)})`,
       );
       return { walletLinked: false, canMessage: null };
+    }
+  }
+
+  /**
+   * The bot wallet of a member without Telegram (safe to repeat). Best
+   * effort like linkWallet: an outage or a bot with app wallets off doesn't
+   * block sign-in; wallet calls fail until a later sign-in creates it.
+   */
+  private async ensureAppWallet(accountId: string): Promise<boolean> {
+    if (!isP2pEnabled()) return false;
+    try {
+      await this.p2p.createAppWallet(accountId);
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        `CeyPass login for ${accountId}: bot wallet not created (${errorMessage(error)})`,
+      );
+      return false;
     }
   }
 

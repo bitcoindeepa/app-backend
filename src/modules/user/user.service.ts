@@ -7,6 +7,7 @@ import {
 import { usernameUnavailableReason } from './username';
 import { accountIdForTelegramId } from './member-id';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'crypto';
 import { KnexService } from '../knex/knex.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { LarkService } from '../lark/lark.service';
@@ -161,6 +162,69 @@ export class UserService {
         account_id: accountIdForTelegramId(profile.id),
         telegram_id: profile.id,
       });
+  }
+
+  /** The member signed in to CeyPass with this link (CeyPass's per-app id) */
+  async getUserByCeyPassLink(linkId: string): Promise<User | undefined> {
+    return this.knexService
+      .knex<User>('user')
+      .where('ceypass_link_id', linkId)
+      .first();
+  }
+
+  /**
+   * A member who joined through CeyPass, without Telegram: their account ID
+   * is a new random (v4) UUID and is also their user.id (member-id.ts).
+   * The unique index settles two first sign-ins racing: the loser reads the
+   * winner's row.
+   */
+  async createCeyPassMember(profile: {
+    linkId: string;
+    name?: string;
+  }): Promise<User> {
+    const accountId = randomUUID();
+    const [created] = await this.knexService
+      .knex<User>('user')
+      .insert({
+        id: accountId,
+        account_id: accountId,
+        ceypass_link_id: profile.linkId,
+        first_name:
+          profile.name?.trim().slice(0, 100) || 'Bitcoin Deepa member',
+      })
+      .onConflict('ceypass_link_id')
+      .ignore()
+      .returning('*');
+    const user = created ?? (await this.getUserByCeyPassLink(profile.linkId));
+    if (!user) throw new Error('CeyPass member was not created');
+    return user;
+  }
+
+  /**
+   * Connect a CeyPass account to an existing member (a Telegram member who
+   * signs in to CeyPass from settings). 'in_use': that CeyPass account is
+   * another member's; 'other_account': this member already has a different
+   * one. Connecting the same one again is fine.
+   */
+  async connectCeyPass(
+    userId: string,
+    linkId: string,
+  ): Promise<'connected' | 'in_use' | 'other_account'> {
+    const owner = await this.getUserByCeyPassLink(linkId);
+    if (owner) return owner.id === userId ? 'connected' : 'in_use';
+    try {
+      const updated = await this.knexService
+        .knex('user')
+        .where('id', userId)
+        .whereNull('ceypass_link_id')
+        .update({ ceypass_link_id: linkId });
+      if (updated === 1) return 'connected';
+    } catch (error) {
+      if ((error as { code?: string })?.code === '23505') return 'in_use';
+      throw error;
+    }
+    const user = await this.getUserOrThrow(userId);
+    return user.ceypass_link_id === linkId ? 'connected' : 'other_account';
   }
 
   /**

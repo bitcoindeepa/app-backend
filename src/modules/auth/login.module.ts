@@ -3,6 +3,7 @@ import { AuthModule } from './auth.module';
 import { AuthController } from './auth.controller';
 import { AuthRateLimiter } from './auth-rate-limiter';
 import { TelegramOidcService } from './telegram-oidc.service';
+import { CeyPassOidcService } from './ceypass-oidc.service';
 import { SessionCleanupService } from './session-cleanup.service';
 import { UserModule } from '../user/user.module';
 import { P2pModule } from '../p2p/p2p.module';
@@ -12,6 +13,11 @@ import { PasskeyModule } from '../passkey/passkey.module';
 @Module({
   imports: [AuthModule, UserModule, P2pModule, PasskeyModule],
   controllers: [AuthController],
-  providers: [TelegramOidcService, AuthRateLimiter, SessionCleanupService],
+  providers: [
+    TelegramOidcService,
+    CeyPassOidcService,
+    AuthRateLimiter,
+    SessionCleanupService,
+  ],
 })
 export class LoginModule {}
