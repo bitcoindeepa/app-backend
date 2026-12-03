@@ -213,7 +213,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       cookie: `sid=${token}`,
       connect: true,
     });
-    expect(back.headers.location).toBe(`${APP}/dashboard`);
+    expect(back.headers.location).toBe(`${APP}/dashboard?ceypass=connected`);
     expect(session).toBeUndefined(); // the same session goes on
     expect(
       (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
@@ -229,8 +229,24 @@ describe('Sign in with CeyPass (e2e)', () => {
       .insert({ id: '100000555', first_name: 'X', ceypass_link_id: LINK });
     mockCeyPass(idToken());
     const taken = await signIn({ cookie: `sid=${token}`, connect: true });
+    // Back to the page that started it, not the sign-in screen
     expect(taken.back.headers.location).toBe(
-      `${APP}/?login_error=ceypass_in_use`,
+      `${APP}/dashboard?ceypass_error=ceypass_in_use`,
+    );
+
+    // Cancelled on CeyPass, or a token that doesn't verify: the same page
+    const start = await http()
+      .get('/auth/ceypass/start')
+      .query({ return_to: '/dashboard/profile', connect: 1 })
+      .set('Cookie', `sid=${token}`)
+      .expect(302);
+    const cancelled = await http()
+      .get('/auth/ceypass/callback')
+      .query({ error: 'access_denied' })
+      .set('Cookie', cookieFrom(start, 'ceypass_attempt') ?? '')
+      .expect(302);
+    expect(cancelled.headers.location).toBe(
+      `${APP}/dashboard/profile?ceypass_error=cancelled`,
     );
   });
 

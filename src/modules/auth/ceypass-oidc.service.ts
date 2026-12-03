@@ -8,6 +8,7 @@ import { appOrigins } from './cookies';
 import {
   LOGIN_ATTEMPT_TTL_MS,
   LoginError,
+  type LoginErrorCode,
   safeReturnTo,
 } from './telegram-oidc.service';
 
@@ -31,6 +32,31 @@ export interface CeyPassClaims {
   email?: string;
   email_verified?: boolean;
   name?: string;
+}
+
+/**
+ * A failure while connecting CeyPass to a signed-in member: the browser goes
+ * back to the page that started it (`?ceypass_error=<code>`), not to the
+ * sign-in screen, which a signed-in member never sees.
+ */
+export class CeyPassConnectError extends LoginError {
+  constructor(
+    code: LoginErrorCode,
+    readonly returnTo: string,
+  ) {
+    super(code);
+  }
+}
+
+/** `path` with one query parameter set (a same-app path from safeReturnTo) */
+export function withQueryParam(
+  path: string,
+  name: string,
+  value: string,
+): string {
+  const url = new URL(path, 'http://app.invalid');
+  url.searchParams.set(name, value);
+  return `${url.pathname}${url.search}${url.hash}`;
 }
 
 export interface CeyPassLoginStart {
@@ -144,7 +170,24 @@ export class CeyPassOidcService {
   }): Promise<CeyPassLoginResult> {
     if (!this.isConfigured()) throw new LoginError('not_configured');
     const attempt = await this.takeAttempt(params.attemptId);
+    try {
+      return await this.finish(attempt, params);
+    } catch (error) {
+      // A connect goes back to where it started, whatever went wrong
+      if (attempt?.link_user_id) {
+        throw new CeyPassConnectError(
+          error instanceof LoginError ? error.code : 'exchange_failed',
+          attempt.return_to,
+        );
+      }
+      throw error;
+    }
+  }
 
+  private async finish(
+    attempt: AttemptRow | null,
+    params: { code: unknown; state: unknown; error: unknown },
+  ): Promise<CeyPassLoginResult> {
     if (params.error) throw new LoginError('cancelled');
     if (!attempt || new Date(attempt.expires_at).getTime() <= Date.now()) {
       throw new LoginError('attempt_expired');

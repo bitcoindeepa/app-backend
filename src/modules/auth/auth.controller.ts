@@ -31,6 +31,7 @@ import { AuthRateLimiter, AuthRateLimitedError } from './auth-rate-limiter';
 import {
   LOGIN_ATTEMPT_TTL_MS,
   LoginError,
+  safeReturnTo,
   TelegramOidcService,
 } from './telegram-oidc.service';
 import {
@@ -46,7 +47,11 @@ import { P2pService, type P2pLoginCredential } from '../p2p/p2p.service';
 import { isP2pEnabled } from '../../common/p2p-enabled';
 import { errorMessage } from '../../common/error-message';
 import { PasskeyService } from '../passkey/passkey.service';
-import { CeyPassOidcService } from './ceypass-oidc.service';
+import {
+  CeyPassConnectError,
+  CeyPassOidcService,
+  withQueryParam,
+} from './ceypass-oidc.service';
 import { accountIdOf, isAccountId, isMemberId } from '../user/member-id';
 
 interface TelegramUser {
@@ -201,7 +206,25 @@ export class AuthController {
       );
       res.redirect(HttpStatus.FOUND, url);
     } catch (error) {
-      this.loginFailed(res, error);
+      // A signed-in member's connect goes back to its page (signed out: the sign-in screen)
+      const code =
+        error instanceof LoginError
+          ? error.code
+          : error instanceof AuthRateLimitedError
+            ? 'rate_limited'
+            : null;
+      if (connect === '1' && code === null) {
+        this.logger.error(`CeyPass connect failed: ${errorMessage(error)}`);
+      }
+      this.loginFailed(
+        res,
+        connect === '1' && code !== 'signed_out'
+          ? new CeyPassConnectError(
+              code ?? 'exchange_failed',
+              safeReturnTo(returnTo),
+            )
+          : error,
+      );
     }
   }
 
@@ -232,16 +255,27 @@ export class AuthController {
       const linkId = login.claims.link_id;
 
       if (login.linkUserId) {
-        const result = await this.userService.connectCeyPass(
-          login.linkUserId,
-          linkId,
-        );
-        if (result === 'in_use') throw new LoginError('ceypass_in_use');
-        if (result === 'other_account') {
-          throw new LoginError('ceypass_other_account');
+        const result = await this.userService
+          .connectCeyPass(login.linkUserId, linkId)
+          .catch((err: unknown) => {
+            this.logger.error(`CeyPass connect failed: ${errorMessage(err)}`);
+            return 'failed' as const;
+          });
+        if (result !== 'connected') {
+          throw new CeyPassConnectError(
+            result === 'in_use'
+              ? 'ceypass_in_use'
+              : result === 'other_account'
+                ? 'ceypass_other_account'
+                : 'exchange_failed',
+            login.returnTo,
+          );
         }
         this.logger.log(`CeyPass connected to user ${login.linkUserId}`);
-        res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
+        res.redirect(
+          HttpStatus.FOUND,
+          `${appUrl()}${withQueryParam(login.returnTo, 'ceypass', 'connected')}`,
+        );
         return;
       }
 
@@ -523,6 +557,13 @@ export class AuthController {
   }
 
   private loginFailed(res: Response, error: unknown): void {
+    if (error instanceof CeyPassConnectError) {
+      res.redirect(
+        HttpStatus.FOUND,
+        `${appUrl()}${withQueryParam(error.returnTo, 'ceypass_error', error.code)}`,
+      );
+      return;
+    }
     const code =
       error instanceof LoginError
         ? error.code
