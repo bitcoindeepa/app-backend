@@ -27,12 +27,12 @@ export async function up(knex: Knex): Promise<void> {
 
   // uuid_generate_v5 is uuid-ossp's (created by the package table's
   // migration); the same namespace as the bot and member-id.ts. Every id today is a
-  // Telegram ID (at most 19 digits fits a bigint; Telegram's are 52 bits).
+  // Telegram ID (Telegram's are 52 bits, so at most 16 digits).
   await knex.raw(
     `UPDATE "user"
         SET account_id = uuid_generate_v5(?::uuid, id),
             telegram_id = id::bigint
-      WHERE id ~ '^[1-9][0-9]{0,18}$'
+      WHERE id ~ '^[1-9][0-9]{0,15}$'
         AND account_id IS NULL`,
     [ACCOUNT_ID_NAMESPACE],
   );
