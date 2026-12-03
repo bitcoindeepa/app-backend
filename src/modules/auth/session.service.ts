@@ -271,6 +271,21 @@ export class SessionService {
       .update({ revoked_at: new Date() });
   }
 
+  /**
+   * Every session of the user but this one (CeyPass disconnected: a session it
+   * opened mustn't outlive it); returns how many
+   */
+  async revokeOtherSessions(
+    userId: string,
+    exceptSessionId: string | undefined,
+  ): Promise<number> {
+    const query = this.knex('user_session')
+      .where({ user_id: userId })
+      .whereNull('revoked_at');
+    if (exceptSessionId) void query.whereNot({ id: exceptSessionId });
+    return query.update({ revoked_at: new Date() });
+  }
+
   /** Every session of the user (all devices); returns how many */
   async revokeAllForUser(userId: string): Promise<number> {
     return this.knex('user_session')
@@ -296,6 +311,9 @@ export class SessionService {
         .where('expires_at', '<', now)
         .del()) +
       (await this.knex('passkey_login_attempt')
+        .where('expires_at', '<', now)
+        .del()) +
+      (await this.knex('ceypass_login_attempt')
         .where('expires_at', '<', now)
         .del());
     return { sessions, attempts };

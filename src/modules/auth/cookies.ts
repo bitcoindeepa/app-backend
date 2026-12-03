@@ -23,6 +23,10 @@ export const sessionCookieName = (): string =>
 export const attemptCookieName = (): string =>
   isProduction() ? '__Host-tg_attempt' : 'tg_attempt';
 
+/** Sign in with CeyPass's attempt (its own, so the two flows never mix) */
+export const ceypassAttemptCookieName = (): string =>
+  isProduction() ? '__Host-ceypass_attempt' : 'ceypass_attempt';
+
 /** HttpOnly, Path=/, never a Domain; Lax (None in cross-site dev); Secure in production */
 export const cookieOptions = (maxAgeMs?: number): CookieOptions => ({
   httpOnly: true,

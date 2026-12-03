@@ -1,4 +1,4 @@
-import { accountIdOf, telegramIdOf } from '../user/member-id';
+import { accountIdOf, isAccountId, telegramIdOf } from '../user/member-id';
 import {
   HttpException,
   HttpStatus,
@@ -36,6 +36,8 @@ import {
 const P2P_PATH = '/api/v1/p2p';
 /** Creates the user's bot wallet; not under /p2p but signed the same way */
 const INIT_PATH = '/api/v1/init';
+/** Creates a wallet without Telegram, named by its account ID (bot #234) */
+const WALLET_PATH = '/api/v1/wallet';
 
 /** What the controller sends back: the bot's status (200/202) and JSON */
 export interface P2pResult {
@@ -120,6 +122,30 @@ export class P2pService {
     );
     if (result.body.created === true) {
       await this.redis.del(CacheKeys.transaction.dcaSummary(userId));
+    }
+    return result;
+  }
+
+  /**
+   * The wallet of a member without Telegram (POST /api/v1/wallet, bot
+   * docs §6.1.1): named by their account ID in X-BDB-User, empty body. 201
+   * for a new wallet, 200 when it exists, so it is safe on every sign-in.
+   * Never for a Telegram member: their wallet comes from /init.
+   */
+  async createAppWallet(accountId: string): Promise<P2pResult> {
+    if (!isAccountId(accountId)) {
+      throw new Error('App wallets are named by an account ID');
+    }
+    const result = await this.call(
+      'POST',
+      WALLET_PATH,
+      user(accountId),
+      'read',
+      {},
+      LOGIN_INIT_TIMEOUT_MS,
+    );
+    if (result.body.created === true) {
+      await this.redis.del(CacheKeys.transaction.dcaSummary(accountId));
     }
     return result;
   }

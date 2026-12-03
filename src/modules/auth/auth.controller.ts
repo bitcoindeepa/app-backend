@@ -1,21 +1,29 @@
 import {
   Body,
+  ConflictException,
   Controller,
+  Delete,
+  ForbiddenException,
   Get,
   GoneException,
   HttpCode,
+  HttpException,
   HttpStatus,
   Logger,
+  NotFoundException,
+  Param,
   Post,
   Query,
   Req,
   Res,
+  ServiceUnavailableException,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { AuthService, JwtPayload } from './auth.service';
 import {
+  CeyPassConnectDto,
   PasskeyLoginDto,
   TelegramAuthDto,
   TelegramMiniAppLoginDto,
@@ -36,6 +44,7 @@ import {
 import {
   appOrigins,
   attemptCookieName,
+  ceypassAttemptCookieName,
   cookieOptions,
   readCookie,
   sessionCookieName,
@@ -45,6 +54,15 @@ import { P2pService, type P2pLoginCredential } from '../p2p/p2p.service';
 import { isP2pEnabled } from '../../common/p2p-enabled';
 import { errorMessage } from '../../common/error-message';
 import { PasskeyService } from '../passkey/passkey.service';
+import { PasskeyUnlockedGuard } from './passkey-unlocked.guard';
+import { AdminKeyGuard } from './admin-key.guard';
+import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import {
+  CeyPassConnectError,
+  CeyPassOidcService,
+  withQueryParam,
+} from './ceypass-oidc.service';
+import { accountIdOf, isAccountId, isMemberId } from '../user/member-id';
 
 interface TelegramUser {
   id: number;
@@ -83,6 +101,8 @@ export class AuthController {
     private readonly p2p: P2pService,
     private readonly rateLimiter: AuthRateLimiter,
     private readonly passkeys: PasskeyService,
+    private readonly ceypass: CeyPassOidcService,
+    private readonly telegramLogger: TelegramLoggerService,
   ) {}
 
   // ---- Web: Log In with Telegram (OIDC redirect + PKCE) ----
@@ -155,6 +175,247 @@ export class AuthController {
         cookieOptions(SESSION_POLICY.web.absoluteMs),
       );
       this.logger.log(`Web login for user ${telegramId}`);
+      res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
+    } catch (err) {
+      this.loginFailed(res, err);
+    }
+  }
+
+  // ---- Web: Sign in with CeyPass (the shared Ceylon Cash account) ----
+
+  /** Sends the browser to CeyPass to sign in */
+  @Get('ceypass/start')
+  async ceypassStart(
+    @Query('return_to') returnTo: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    try {
+      await this.rateLimiter.hit('start', clientIp(req));
+      const { attemptId, url } = await this.ceypass.start({ returnTo });
+      res.cookie(
+        ceypassAttemptCookieName(),
+        attemptId,
+        cookieOptions(LOGIN_ATTEMPT_TTL_MS),
+      );
+      res.redirect(HttpStatus.FOUND, url);
+    } catch (error) {
+      this.loginFailed(res, error);
+    }
+  }
+
+  /**
+   * Starts connecting CeyPass to the signed-in member: answers the CeyPass
+   * URL for the app to open, with the attempt cookie set. A POST, so the
+   * cookie session's Origin check applies (a GET could be started by any
+   * page). Connecting adds a second way into the account, so like adding a
+   * passkey it needs an unlocked web session: a Telegram login alone (or a
+   * stolen session cookie) can't do it. The callback checks the session again.
+   */
+  @Post('ceypass/connect')
+  @UseGuards(ConditionalAuthGuard, PasskeyUnlockedGuard)
+  @HttpCode(HttpStatus.OK)
+  async ceypassConnect(
+    @CurrentUser() user: RequestWithUser['user'],
+    @Body() body: CeyPassConnectDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<{ url: string }> {
+    if (user.sessionKind !== 'web') {
+      throw new ForbiddenException({
+        code: 'web_session_required',
+        message: 'Connect CeyPass from the web app.',
+      });
+    }
+    try {
+      await this.rateLimiter.hit('start', clientIp(req));
+    } catch (error) {
+      if (error instanceof AuthRateLimitedError) {
+        throw new HttpException(
+          {
+            code: 'rate_limited',
+            message: 'Too many attempts. Try again in a minute.',
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      throw error;
+    }
+    if (!this.ceypass.isConfigured()) {
+      throw new ServiceUnavailableException({
+        code: 'not_configured',
+        message: "CeyPass isn't available right now.",
+      });
+    }
+    const { attemptId, url } = await this.ceypass.start({
+      returnTo: body.return_to,
+      linkUserId: user.id,
+    });
+    res.cookie(
+      ceypassAttemptCookieName(),
+      attemptId,
+      cookieOptions(LOGIN_ATTEMPT_TTL_MS),
+    );
+    return { url };
+  }
+
+  /**
+   * Disconnects CeyPass from the member (unlocked web session, like adding or
+   * removing a passkey) and ends their other sessions: one CeyPass opened
+   * mustn't outlive it (the usual reason is "that isn't my CeyPass"). Refused
+   * for a member without Telegram, for whom CeyPass is the way in.
+   */
+  @Delete('ceypass')
+  @UseGuards(ConditionalAuthGuard, PasskeyUnlockedGuard)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async ceypassDisconnect(
+    @CurrentUser() user: RequestWithUser['user'],
+  ): Promise<void> {
+    const result = await this.userService.disconnectCeyPass(user.id);
+    if (result === 'only_sign_in') {
+      throw new ConflictException({
+        code: 'ceypass_only_sign_in',
+        message: 'CeyPass is how you sign in, so it stays connected.',
+      });
+    }
+    if (result === 'disconnected') {
+      const ended = await this.sessions.revokeOtherSessions(
+        user.id,
+        user.sessionId,
+      );
+      this.logger.log(
+        `CeyPass disconnected from user ${user.id}; ${ended} other session(s) ended`,
+      );
+      void this.telegramLogger.notifyUser(
+        user.id,
+        "CeyPass was disconnected from your Bitcoin Deepa account, and you were logged out on your other devices. If this wasn't you, contact support.",
+      );
+    }
+  }
+
+  /**
+   * Support (x-admin-key): disconnect a member's CeyPass after checking who
+   * they are (a taken-over account, next to the passkey admin-reset). Ends
+   * every session of theirs. 404 when none is connected; 409 when CeyPass is
+   * their only sign-in.
+   */
+  @Post('ceypass/admin-disconnect/:userId')
+  @UseGuards(AdminKeyGuard)
+  @HttpCode(HttpStatus.OK)
+  async ceypassAdminDisconnect(
+    @Param('userId') userId: string,
+  ): Promise<{ sessionsEnded: number }> {
+    const result = await this.userService.disconnectCeyPass(userId);
+    if (result === 'not_connected') {
+      throw new NotFoundException('No CeyPass connected for this user');
+    }
+    if (result === 'only_sign_in') {
+      throw new ConflictException({
+        code: 'ceypass_only_sign_in',
+        message: 'CeyPass is how this member signs in, so it stays connected.',
+      });
+    }
+    const sessionsEnded = await this.sessions.revokeAllForUser(userId);
+    this.logger.warn(
+      `Support disconnected CeyPass from user ${userId}; ${sessionsEnded} session(s) ended`,
+    );
+    void this.telegramLogger.notifyUser(
+      userId,
+      'Support disconnected CeyPass from your Bitcoin Deepa account and logged you out everywhere. Log in with Telegram to continue.',
+    );
+    return { sessionsEnded };
+  }
+
+  /**
+   * Back from CeyPass. The member is the ID token's link_id: the member
+   * connected to it, else a new member without Telegram (their own account
+   * ID and bot wallet). Starts a web session like the Telegram login; it is
+   * locked like any other while the member has a passkey.
+   */
+  @Get('ceypass/callback')
+  async ceypassCallback(
+    @Query('code') code: unknown,
+    @Query('state') state: unknown,
+    @Query('error') error: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    const attemptId = readCookie(req, ceypassAttemptCookieName());
+    res.clearCookie(ceypassAttemptCookieName(), cookieOptions());
+    try {
+      await this.rateLimiter.hit('callback', clientIp(req));
+      const login = await this.ceypass.callback({
+        attemptId,
+        code,
+        state,
+        error,
+      });
+      const linkId = login.claims.link_id;
+
+      if (login.linkUserId) {
+        // The browser must still hold that member's session, unlocked: a
+        // logout, an expiry or a lock since the connect started ends it
+        const token = readCookie(req, sessionCookieName());
+        const current = token ? await this.sessions.validate(token) : null;
+        if (
+          !current ||
+          current.sessionKind !== 'web' ||
+          current.id !== login.linkUserId
+        ) {
+          throw new CeyPassConnectError('signed_out', login.returnTo);
+        }
+        if (current.locked) {
+          throw new CeyPassConnectError('passkey_required', login.returnTo);
+        }
+        const result = await this.userService
+          .connectCeyPass(login.linkUserId, linkId)
+          .catch((err: unknown) => {
+            this.logger.error(`CeyPass connect failed: ${errorMessage(err)}`);
+            return 'failed' as const;
+          });
+        if (result !== 'connected') {
+          throw new CeyPassConnectError(
+            result === 'in_use'
+              ? 'ceypass_in_use'
+              : result === 'other_account'
+                ? 'ceypass_other_account'
+                : 'exchange_failed',
+            login.returnTo,
+          );
+        }
+        this.logger.log(`CeyPass connected to user ${login.linkUserId}`);
+        void this.telegramLogger.notifyUser(
+          login.linkUserId,
+          "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.",
+        );
+        res.redirect(
+          HttpStatus.FOUND,
+          `${appUrl()}${withQueryParam(login.returnTo, 'ceypass', 'connected')}`,
+        );
+        return;
+      }
+
+      const member =
+        (await this.userService.getUserByCeyPassLink(linkId)) ??
+        (await this.userService.createCeyPassMember({
+          linkId,
+          name: login.claims.name,
+        }));
+      if (isAccountId(member.id)) await this.ensureAppWallet(member.id);
+
+      // This browser's previous session ends here, as with the Telegram login
+      const previous = readCookie(req, sessionCookieName());
+      if (previous) await this.sessions.revokeToken(previous);
+      const session = await this.sessions.create(member.id, 'web', {
+        userAgent: req.header('user-agent'),
+        ip: req.ip,
+      });
+      res.cookie(
+        sessionCookieName(),
+        session.token,
+        cookieOptions(SESSION_POLICY.web.absoluteMs),
+      );
+      this.logger.log(`CeyPass web login for user ${member.id}`);
       res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
     } catch (err) {
       this.loginFailed(res, err);
@@ -255,7 +516,15 @@ export class AuthController {
   @UseGuards(ConditionalAuthGuard)
   me(@CurrentUser() user: RequestWithUser['user']) {
     return {
-      user: { telegram_id: user.id, username: user.username ?? null },
+      user: {
+        // The member id. `telegram_id` is its old name, kept because the app
+        // reads it; for a member without Telegram it is their account ID.
+        id: user.id,
+        telegram_id: user.id,
+        // null for the ENABLE_AUTH=false mock user (not a member ID)
+        account_id: isMemberId(user.id) ? accountIdOf(user.id) : null,
+        username: user.username ?? null,
+      },
       session: { kind: user.sessionKind ?? 'legacy' },
     };
   }
@@ -385,7 +654,33 @@ export class AuthController {
     }
   }
 
+  /**
+   * The bot wallet of a member without Telegram (safe to repeat). Best
+   * effort like linkWallet: an outage or a bot with app wallets off doesn't
+   * block sign-in; wallet calls fail until a later sign-in creates it.
+   */
+  private async ensureAppWallet(accountId: string): Promise<boolean> {
+    if (!isP2pEnabled()) return false;
+    try {
+      await this.p2p.createAppWallet(accountId);
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        `CeyPass login for ${accountId}: bot wallet not created (${errorMessage(error)})`,
+      );
+      return false;
+    }
+  }
+
   private loginFailed(res: Response, error: unknown): void {
+    // Signed out: back to the sign-in screen, the settings page would bounce there
+    if (error instanceof CeyPassConnectError && error.code !== 'signed_out') {
+      res.redirect(
+        HttpStatus.FOUND,
+        `${appUrl()}${withQueryParam(error.returnTo, 'ceypass_error', error.code)}`,
+      );
+      return;
+    }
     const code =
       error instanceof LoginError
         ? error.code
