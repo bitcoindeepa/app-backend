@@ -21,11 +21,13 @@ import { createHash } from 'crypto';
  */
 export const ACCOUNT_ID_NAMESPACE = '484eb627-3584-4d97-af4a-5f90609c1f57';
 
-const TELEGRAM_ID = /^[1-9][0-9]{0,19}$/;
+/** At most 16 digits: Telegram IDs fit in 52 bits, below 2^53 (checked too) */
+const TELEGRAM_ID = /^[1-9][0-9]{0,15}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** A Telegram user ID in decimal (no sign, no leading zero) */
-export const isTelegramId = (id: string): boolean => TELEGRAM_ID.test(id);
+export const isTelegramId = (id: string): boolean =>
+  TELEGRAM_ID.test(id) && Number.isSafeInteger(Number(id));
 
 /** An account ID as the bot writes it: a lower-case UUID */
 export const isAccountId = (id: string): boolean => UUID.test(id);

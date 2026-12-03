@@ -29,6 +29,10 @@ describe('member ids', () => {
 
   it('tells Telegram IDs and account IDs apart', () => {
     expect(isTelegramId('111')).toBe(true);
+    expect(isTelegramId(String(Number.MAX_SAFE_INTEGER))).toBe(true);
+    // Above 2^53 a JS number (and the bot's JSON) can't hold it exactly
+    expect(isTelegramId('9007199254740993')).toBe(false);
+    expect(isTelegramId('12345678901234567')).toBe(false);
     expect(isTelegramId(ALICE)).toBe(false);
     expect(isAccountId(ALICE)).toBe(true);
     expect(isAccountId(ALICE.toUpperCase())).toBe(false);
