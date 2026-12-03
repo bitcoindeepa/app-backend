@@ -350,7 +350,9 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 Roles live in `admin_role` / `admin_role_permission`: read or write per feature (`dashboard`, `member`, `transaction`,
 `bank_review`, `log`, `iam`, `mcp`). System roles: Super Admin (everything, can't be edited), Admin (all but `iam`),
 Support (read-only) and Bank Reviewer. An admin without a role can sign in but sees nothing. There is always at least
-one active Super Admin. New admin endpoints must declare `@AdminFeature` / `@AdminPermission` / `@AdminPublic`, or
+one active Super Admin. `iam` write doesn't make someone a Super Admin: only a Super Admin can give or remove that
+role or change a Super Admin, and others can only give or edit roles that grant no more than their own (not their
+own role). New admin endpoints must declare `@AdminFeature` / `@AdminPermission` / `@AdminPublic`, or
 `AdminSessionGuard` refuses them. Claude (MCP) needs the `mcp` feature.
 
 **Health** (`/health`)
