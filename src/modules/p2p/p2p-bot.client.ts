@@ -1,3 +1,4 @@
+import { isMemberId } from '../user/member-id';
 import { Injectable, Logger } from '@nestjs/common';
 import type { KeyObject } from 'crypto';
 import axios from 'axios';
@@ -18,7 +19,7 @@ import {
 export type P2pCaller =
   | { kind: 'initData'; value: string }
   | { kind: 'idToken'; value: string }
-  | { kind: 'user'; telegramId: string };
+  | { kind: 'user'; userId: string };
 
 export interface P2pBotResponse {
   status: number;
@@ -37,8 +38,8 @@ export const P2P_KEY_ENV = 'BITCOINDEEPA_PRIVATE_KEY_PEM';
  * The bot's /api/v1/init and /api/v1/p2p API, signed with the bot key (the
  * same key as the DCA wallet's send API). No X-Wallet-ID.
  * - init: BDB-P2P-ED25519-V1 over ..., sha256(credential), sha256(body)
- * - everything else: BDB-P2P-ED25519-V2 over ..., telegramId, sha256(body),
- *   with X-BDB-User: telegramId and no Telegram header
+ * - everything else: BDB-P2P-ED25519-V2 over ..., userId, sha256(body),
+ *   with X-BDB-User: userId and no Telegram header
  */
 @Injectable()
 export class P2pBotClient {
@@ -89,15 +90,17 @@ export class P2pBotClient {
     let who: Record<string, string>;
     let signed: ReturnType<typeof signBotRequest>;
     if (caller.kind === 'user') {
-      if (!/^\d+$/.test(caller.telegramId)) {
-        throw new Error('P2P caller is not a numeric Telegram ID');
+      // user.id: the Telegram ID, or the account ID of a member without
+      // Telegram (the bot takes either in X-BDB-User and the signed text)
+      if (!isMemberId(caller.userId)) {
+        throw new Error('P2P caller is not a member ID');
       }
-      who = { 'X-BDB-User': caller.telegramId };
+      who = { 'X-BDB-User': caller.userId };
       signed = signBotRequest({
         version: P2P_SIGNING_VERSION_V2,
         method,
         pathWithQuery: path,
-        hashedLines: [caller.telegramId, sha256hex(raw)],
+        hashedLines: [caller.userId, sha256hex(raw)],
         key: this.key,
       });
     } else {

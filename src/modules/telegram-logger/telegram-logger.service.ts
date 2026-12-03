@@ -1,3 +1,4 @@
+import { telegramIdOf } from '../user/member-id';
 import { Injectable, Logger } from '@nestjs/common';
 import type { JwtPayload } from '../auth/auth.service';
 import { Package } from '../package/package.service';
@@ -384,11 +385,14 @@ export class TelegramLoggerService {
   }
 
   /**
-   * Direct message to a user through the bot (best effort; never throws).
+   * Direct message to a member through the bot (best effort; never throws).
+   * Takes their user.id; members without Telegram get nothing (false).
    * `text` is HTML - escape user-supplied parts with escapeHtml().
    */
-  async notifyUser(telegramId: string, text: string): Promise<boolean> {
+  async notifyUser(userId: string, text: string): Promise<boolean> {
     if (!this.botToken) return false;
+    const telegramId = telegramIdOf(userId);
+    if (!telegramId) return false;
     try {
       const response = await fetch(
         `https://api.telegram.org/bot${this.botToken}/sendMessage`,

@@ -84,7 +84,7 @@ describe('P2P sends (e2e)', () => {
     expect(ctx.p2pBot.request).toHaveBeenCalledWith(
       'POST',
       '/api/v1/p2p/send',
-      { kind: 'user', telegramId: USER },
+      { kind: 'user', userId: USER },
       sendBody,
     );
   });
@@ -102,7 +102,7 @@ describe('P2P sends (e2e)', () => {
     expect(ctx.p2pBot.request).toHaveBeenCalledWith(
       'GET',
       '/api/v1/p2p/me',
-      { kind: 'user', telegramId: USER },
+      { kind: 'user', userId: USER },
       undefined,
     );
   });

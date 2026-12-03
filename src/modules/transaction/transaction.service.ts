@@ -1,3 +1,4 @@
+import { isAccountId } from '../user/member-id';
 import {
   BadRequestException,
   Injectable,
@@ -1901,7 +1902,13 @@ export class TransactionService {
    * so the app labels transfers with our usernames, not Telegram's.
    */
   async markCounterparties<
-    T extends { direction: string; from_id: number; to_id: number },
+    T extends {
+      direction: string;
+      from_id: number;
+      to_id: number;
+      from_account?: string;
+      to_account?: string;
+    },
   >(
     rows: T[],
   ): Promise<
@@ -1910,9 +1917,16 @@ export class TransactionService {
       counterparty_avatar_seed: string | null;
     })[]
   > {
-    const other = (row: T) =>
-      String(row.direction === 'outgoing' ? row.to_id : row.from_id);
-    const ids = [...new Set(rows.map(other))];
+    // The other side's user.id: their Telegram ID, or (a wallet without
+    // Telegram, id 0) their account ID, which is then their user.id
+    const other = (row: T) => {
+      const out = row.direction === 'outgoing';
+      const id = out ? row.to_id : row.from_id;
+      if (id) return String(id);
+      const account = (out ? row.to_account : row.from_account) ?? '';
+      return isAccountId(account) ? account : '';
+    };
+    const ids = [...new Set(rows.map(other))].filter(Boolean);
     const members =
       ids.length === 0
         ? []
@@ -2115,9 +2129,7 @@ export class TransactionService {
     let pot_balance = 0;
     let pots: UserBalancePot[] = [];
     if (this.bitcoinDeepaService.isConfigured()) {
-      const balance = await this.bitcoinDeepaService.getUserBalance(
-        parseInt(user_id, 10),
-      );
+      const balance = await this.bitcoinDeepaService.getUserBalance(user_id);
       if (balance.success) {
         total_balance = balance.balance ?? 0;
         // The bot sends "30,342.75"; store it like our own figure ("30342.75")
