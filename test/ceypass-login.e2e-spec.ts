@@ -7,6 +7,7 @@ import {
 } from './support/test-app';
 import { importEsm } from '../src/common/import-esm';
 import { CeyPassOidcService } from '../src/modules/auth/ceypass-oidc.service';
+import { SessionService } from '../src/modules/auth/session.service';
 import { isAccountId } from '../src/modules/user/member-id';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
@@ -317,6 +318,8 @@ describe('Sign in with CeyPass (e2e)', () => {
       .knex('user')
       .where({ id: USER })
       .update({ ceypass_link_id: LINK });
+    // Another device, e.g. a session that CeyPass opened
+    const other = await ctx.app.get(SessionService).create(USER, 'web');
     await http()
       .delete('/auth/ceypass')
       .set('Cookie', `sid=${token}`)
@@ -329,6 +332,12 @@ describe('Sign in with CeyPass (e2e)', () => {
       USER,
       expect.stringContaining('CeyPass was disconnected'),
     );
+    // That session is over; this one goes on
+    await http()
+      .get('/auth/me')
+      .set('Cookie', `sid=${other.token}`)
+      .expect(401);
+    await http().get('/auth/me').set('Cookie', `sid=${token}`).expect(200);
 
     // A member without Telegram: CeyPass is their way in
     mockCeyPass(idToken());
@@ -339,6 +348,48 @@ describe('Sign in with CeyPass (e2e)', () => {
       .set('Origin', APP)
       .expect(409);
     expect(res.body.code).toBe('ceypass_only_sign_in');
+  });
+
+  it('lets support disconnect CeyPass and end every session', async () => {
+    const admin = { 'x-admin-key': process.env.ADMIN_API_KEY! };
+    await http()
+      .post(`/auth/ceypass/admin-disconnect/${USER}`)
+      .set(admin)
+      .expect(404);
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_link_id: LINK });
+    await http().post(`/auth/ceypass/admin-disconnect/${USER}`).expect(403);
+    const res = await http()
+      .post(`/auth/ceypass/admin-disconnect/${USER}`)
+      .set(admin)
+      .expect(200);
+    expect(res.body.sessionsEnded).toBeGreaterThanOrEqual(1);
+    expect(
+      (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
+    ).toBeNull();
+    await http()
+      .get('/auth/me')
+      .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
+      .expect(401);
+  });
+
+  it('says a Telegram member has Telegram, even before their row has telegram_id', async () => {
+    await ctx.knex('user').where({ id: USER }).update({ telegram_id: null });
+    const res = await http()
+      .get('/user/me')
+      .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
+      .expect(200);
+    expect(String(res.body.telegram_id)).toBe(USER);
+
+    mockCeyPass(idToken());
+    const { session } = await signIn();
+    const me = await http()
+      .get('/user/me')
+      .set('Cookie', session ?? '')
+      .expect(200);
+    expect(me.body.telegram_id).toBeNull();
   });
 
   it('refuses a token from another key, another audience, or without link_id', async () => {

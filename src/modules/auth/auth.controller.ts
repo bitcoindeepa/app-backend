@@ -10,6 +10,8 @@ import {
   HttpException,
   HttpStatus,
   Logger,
+  NotFoundException,
+  Param,
   Post,
   Query,
   Req,
@@ -53,6 +55,7 @@ import { isP2pEnabled } from '../../common/p2p-enabled';
 import { errorMessage } from '../../common/error-message';
 import { PasskeyService } from '../passkey/passkey.service';
 import { PasskeyUnlockedGuard } from './passkey-unlocked.guard';
+import { AdminKeyGuard } from './admin-key.guard';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
   CeyPassConnectError,
@@ -258,8 +261,9 @@ export class AuthController {
 
   /**
    * Disconnects CeyPass from the member (unlocked web session, like adding or
-   * removing a passkey). Refused for a member without Telegram, for whom
-   * CeyPass is the way in.
+   * removing a passkey) and ends their other sessions: one CeyPass opened
+   * mustn't outlive it (the usual reason is "that isn't my CeyPass"). Refused
+   * for a member without Telegram, for whom CeyPass is the way in.
    */
   @Delete('ceypass')
   @UseGuards(ConditionalAuthGuard, PasskeyUnlockedGuard)
@@ -275,12 +279,51 @@ export class AuthController {
       });
     }
     if (result === 'disconnected') {
-      this.logger.log(`CeyPass disconnected from user ${user.id}`);
+      const ended = await this.sessions.revokeOtherSessions(
+        user.id,
+        user.sessionId,
+      );
+      this.logger.log(
+        `CeyPass disconnected from user ${user.id}; ${ended} other session(s) ended`,
+      );
       void this.telegramLogger.notifyUser(
         user.id,
-        "CeyPass was disconnected from your Bitcoin Deepa account. If this wasn't you, contact support.",
+        "CeyPass was disconnected from your Bitcoin Deepa account, and you were logged out on your other devices. If this wasn't you, contact support.",
       );
     }
+  }
+
+  /**
+   * Support (x-admin-key): disconnect a member's CeyPass after checking who
+   * they are (a taken-over account, next to the passkey admin-reset). Ends
+   * every session of theirs. 404 when none is connected; 409 when CeyPass is
+   * their only sign-in.
+   */
+  @Post('ceypass/admin-disconnect/:userId')
+  @UseGuards(AdminKeyGuard)
+  @HttpCode(HttpStatus.OK)
+  async ceypassAdminDisconnect(
+    @Param('userId') userId: string,
+  ): Promise<{ sessionsEnded: number }> {
+    const result = await this.userService.disconnectCeyPass(userId);
+    if (result === 'not_connected') {
+      throw new NotFoundException('No CeyPass connected for this user');
+    }
+    if (result === 'only_sign_in') {
+      throw new ConflictException({
+        code: 'ceypass_only_sign_in',
+        message: 'CeyPass is how this member signs in, so it stays connected.',
+      });
+    }
+    const sessionsEnded = await this.sessions.revokeAllForUser(userId);
+    this.logger.warn(
+      `Support disconnected CeyPass from user ${userId}; ${sessionsEnded} session(s) ended`,
+    );
+    void this.telegramLogger.notifyUser(
+      userId,
+      'Support disconnected CeyPass from your Bitcoin Deepa account and logged you out everywhere. Log in with Telegram to continue.',
+    );
+    return { sessionsEnded };
   }
 
   /**
