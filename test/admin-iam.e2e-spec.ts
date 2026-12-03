@@ -123,37 +123,154 @@ describe('Admin IAM and RBAC (e2e)', () => {
         .expect(403);
     });
 
-    it('keeps at least one active Super Admin', async () => {
-      // A custom role that may manage admins, without being Super Admin
-      const manager = await me()
-        .post('/admin/iam/roles', {
-          name: 'Admin manager',
-          permissions: { iam: { write: true } },
-        })
-        .expect(201);
-      const other = await signInAdmin(ctx, {
-        email: 'other@example.com',
-        roleId: (manager.body as RoleView).id,
-      });
-      const superId = await adminId('admin@example.com');
-
-      // admin@example.com is the only Super Admin
-      await as(other)
-        .patch(`/admin/iam/users/${superId}/role`, {
-          roleId: SYSTEM_ROLE_IDS.admin,
-        })
-        .expect(409);
-      await as(other)
-        .patch(`/admin/iam/users/${superId}/active`, { active: false })
-        .expect(409);
-
-      // With a second Super Admin, either change is fine
+    it('lets a Super Admin demote or deactivate another Super Admin', async () => {
       await signInAdmin(ctx, { email: 'second@example.com' });
-      await as(other)
+      const superId = await adminId('admin@example.com');
+      const secondId = await adminId('second@example.com');
+      await me()
+        .patch(`/admin/iam/users/${secondId}/active`, { active: false })
+        .expect(200);
+      await me()
+        .patch(`/admin/iam/users/${secondId}/active`, { active: true })
+        .expect(200);
+      const again = await signInAdmin(ctx, { email: 'third@example.com' });
+      await as(again)
         .patch(`/admin/iam/users/${superId}/role`, {
           roleId: SYSTEM_ROLE_IDS.admin,
         })
         .expect(200);
+    });
+
+    describe('an admin with iam write who is not Super Admin', () => {
+      let manager: string[];
+      let managerRoleId: string;
+
+      beforeEach(async () => {
+        const role = await me()
+          .post('/admin/iam/roles', {
+            name: 'Admin manager',
+            permissions: { iam: { write: true }, member: { read: true } },
+          })
+          .expect(201);
+        managerRoleId = (role.body as RoleView).id;
+        manager = await signInAdmin(ctx, {
+          email: 'manager@example.com',
+          roleId: managerRoleId,
+        });
+      });
+
+      it("can't create, promote, demote or deactivate a Super Admin", async () => {
+        await as(manager)
+          .post('/admin/iam/users', {
+            ...newAdmin,
+            roleId: SYSTEM_ROLE_IDS.superAdmin,
+          })
+          .expect(403);
+
+        await signInAdmin(ctx, { email: 'other@example.com', roleId: null });
+        const otherId = await adminId('other@example.com');
+        await as(manager)
+          .patch(`/admin/iam/users/${otherId}/role`, {
+            roleId: SYSTEM_ROLE_IDS.superAdmin,
+          })
+          .expect(403);
+
+        // Even with a second Super Admin around, a Super Admin is off limits
+        await signInAdmin(ctx, { email: 'second@example.com' });
+        const superId = await adminId('admin@example.com');
+        await as(manager)
+          .patch(`/admin/iam/users/${superId}/role`, {
+            roleId: managerRoleId,
+          })
+          .expect(403);
+        await as(manager)
+          .patch(`/admin/iam/users/${superId}/role`, { roleId: null })
+          .expect(403);
+        await as(manager)
+          .patch(`/admin/iam/users/${superId}/active`, { active: false })
+          .expect(403);
+
+        const superAdmins = await ctx
+          .knex('admin_user')
+          .where({ role_id: SYSTEM_ROLE_IDS.superAdmin, banned: false })
+          .count<{ count: string }[]>('* as count');
+        expect(Number(superAdmins[0].count)).toBe(2);
+      });
+
+      it("can't give or touch roles with permissions it doesn't have", async () => {
+        // Support reads transactions, which the manager can't
+        await as(manager).post('/admin/iam/users', newAdmin).expect(403);
+        await as(manager)
+          .post('/admin/iam/roles', {
+            name: 'Everything',
+            permissions: { log: { read: true } },
+          })
+          .expect(403);
+        await as(manager)
+          .post('/admin/iam/roles', {
+            name: 'Member writer',
+            permissions: { member: { write: true } },
+          })
+          .expect(403);
+
+        await signInAdmin(ctx, {
+          email: 'support@example.com',
+          roleId: SYSTEM_ROLE_IDS.support,
+        });
+        const supportId = await adminId('support@example.com');
+        await as(manager)
+          .patch(`/admin/iam/users/${supportId}/role`, { roleId: null })
+          .expect(403);
+        await as(manager)
+          .patch(`/admin/iam/users/${supportId}/active`, { active: false })
+          .expect(403);
+        await as(manager)
+          .patch(`/admin/iam/roles/${SYSTEM_ROLE_IDS.support}`, {
+            permissions: {},
+          })
+          .expect(403);
+      });
+
+      it("can't edit its own role", async () => {
+        await as(manager)
+          .patch(`/admin/iam/roles/${managerRoleId}`, {
+            permissions: { iam: { write: true }, log: { read: true } },
+          })
+          .expect(403);
+        await as(manager)
+          .patch(`/admin/iam/roles/${managerRoleId}`, {
+            description: 'mine',
+          })
+          .expect(403);
+      });
+
+      it('can manage admins and roles within its own permissions', async () => {
+        const role = await as(manager)
+          .post('/admin/iam/roles', {
+            name: 'Member reader',
+            permissions: { member: { read: true } },
+          })
+          .expect(201);
+        const readerRoleId = (role.body as RoleView).id;
+        const created = await as(manager)
+          .post('/admin/iam/users', { ...newAdmin, roleId: readerRoleId })
+          .expect(201);
+        const id = (created.body as AdminView).id;
+        await as(manager)
+          .patch(`/admin/iam/users/${id}/role`, { roleId: managerRoleId })
+          .expect(200);
+        await as(manager)
+          .patch(`/admin/iam/users/${id}/active`, { active: false })
+          .expect(200);
+        await as(manager)
+          .patch(`/admin/iam/roles/${readerRoleId}`, {
+            permissions: { member: { read: true }, iam: { read: true } },
+          })
+          .expect(200);
+        await as(manager)
+          .delete(`/admin/iam/roles/${readerRoleId}`)
+          .expect(200);
+      });
     });
 
     it('deactivating signs the admin out and blocks sign-in until reactivated', async () => {
