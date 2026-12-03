@@ -1154,8 +1154,37 @@ describe('PayHere webhook (e2e)', () => {
         is_active: false,
         ended_reason: 'STOPPED_BY_PAYHERE',
       });
-      expect(s1.payhere_cancelled_at).toBeInstanceOf(Date);
+      // Unsigned stop fields and no payment to look up: not PayHere's word
+      expect(s1.payhere_cancelled_at).toBeNull();
       expect(await row('transaction', { payhere_pay_id: '0' })).toBeUndefined();
+    });
+
+    it("doesn't take a switched plan off the review page on a payment_id 0 stop", async () => {
+      await ctx.knex('subscription').where({ payhere_sub_id: 'S1' }).update({
+        is_active: false,
+        ended_at: new Date(),
+        ended_reason: 'SWITCHED',
+        payhere_cancelled_at: null,
+      });
+      await notify({
+        order_id: first,
+        payment_id: '0',
+        subscription_id: 'S1',
+        status_code: '-2',
+        message_type: 'RECURRING_STOPPED',
+        item_rec_status: '-1',
+      }).expect(200);
+      expect(
+        (await row('subscription', { payhere_sub_id: 'S1' }))
+          .payhere_cancelled_at,
+      ).toBeNull();
+      const { plansStillBillingQuery } = await import(
+        '../src/modules/settlement/review-queues'
+      );
+      const waiting = (await plansStillBillingQuery(ctx.knex).select(
+        'subscription.payhere_sub_id',
+      )) as { payhere_sub_id: string }[];
+      expect(waiting.map((p) => p.payhere_sub_id)).toEqual(['S1']);
     });
 
     it('refuses a SUCCESS with payment_id 0 and records nothing', async () => {

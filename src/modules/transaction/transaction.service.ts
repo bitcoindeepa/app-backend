@@ -928,7 +928,13 @@ export class TransactionService {
         // PayHere saying it stopped is its confirmation that it no longer
         // bills the plan, also for a switched or duplicate plan we had
         // already turned off (that clears it from the review reminder).
-        if (subscriptionEnded) {
+        // Not from a payment_id 0 notice: no payment backs it, so nothing
+        // checks it with PayHere, and message_type / item_rec_status aren't
+        // signed, so the payer could replay their plan's signed notice with
+        // a stop added. The plan still ends here (it can only be their own:
+        // order_id is signed), but a switched or duplicate plan stays on the
+        // review page until someone confirms PayHere stopped billing it.
+        if (subscriptionEnded && !isNoPaymentId(payment_id)) {
           await trx('subscription')
             .update({ payhere_cancelled_at: trx.fn.now() })
             .where('payhere_sub_id', subscription_id)
