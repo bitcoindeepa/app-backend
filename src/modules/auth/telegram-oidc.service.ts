@@ -32,7 +32,9 @@ export type LoginErrorCode =
   /** Connecting CeyPass: this member already has another CeyPass account */
   | 'ceypass_other_account'
   /** Connecting CeyPass needs a signed-in web session */
-  | 'signed_out';
+  | 'signed_out'
+  /** Connecting CeyPass needs a session unlocked with the member's passkey */
+  | 'passkey_required';
 
 export class LoginError extends Error {
   constructor(readonly code: LoginErrorCode) {

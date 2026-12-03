@@ -8,10 +8,17 @@ import { SessionCleanupService } from './session-cleanup.service';
 import { UserModule } from '../user/user.module';
 import { P2pModule } from '../p2p/p2p.module';
 import { PasskeyModule } from '../passkey/passkey.module';
+import { TelegramLoggerModule } from '../telegram-logger/telegram-logger.module';
 
 /** The user-app login routes (/auth/*): web OIDC, passkey, Mini App, logout */
 @Module({
-  imports: [AuthModule, UserModule, P2pModule, PasskeyModule],
+  imports: [
+    AuthModule,
+    UserModule,
+    P2pModule,
+    PasskeyModule,
+    TelegramLoggerModule,
+  ],
   controllers: [AuthController],
   providers: [
     TelegramOidcService,

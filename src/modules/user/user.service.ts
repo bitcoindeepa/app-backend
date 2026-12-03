@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { usernameUnavailableReason } from './username';
-import { accountIdForTelegramId } from './member-id';
+import { accountIdForTelegramId, isTelegramId } from './member-id';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { KnexService } from '../knex/knex.service';
@@ -225,6 +225,23 @@ export class UserService {
     }
     const user = await this.getUserOrThrow(userId);
     return user.ceypass_link_id === linkId ? 'connected' : 'other_account';
+  }
+
+  /**
+   * Remove the member's CeyPass link. A member without Telegram keeps it:
+   * CeyPass is how they sign in (only_sign_in).
+   */
+  async disconnectCeyPass(
+    userId: string,
+  ): Promise<'disconnected' | 'not_connected' | 'only_sign_in'> {
+    const user = await this.getUserOrThrow(userId);
+    if (!user.ceypass_link_id) return 'not_connected';
+    if (!isTelegramId(user.id)) return 'only_sign_in';
+    const updated = await this.knexService
+      .knex('user')
+      .where({ id: userId, ceypass_link_id: user.ceypass_link_id })
+      .update({ ceypass_link_id: null });
+    return updated === 1 ? 'disconnected' : 'not_connected';
   }
 
   /**

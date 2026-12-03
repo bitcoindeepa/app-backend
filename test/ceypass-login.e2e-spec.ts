@@ -9,6 +9,7 @@ import { importEsm } from '../src/common/import-esm';
 import { CeyPassOidcService } from '../src/modules/auth/ceypass-oidc.service';
 import { isAccountId } from '../src/modules/user/member-id';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
+import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 
 type Jose = typeof import('jose');
 
@@ -26,6 +27,7 @@ function cookieFrom(res: request.Response, name: string): string | undefined {
 
 describe('Sign in with CeyPass (e2e)', () => {
   let ctx: TestContext;
+  let notifyUser: jest.SpyInstance;
   let jose: Jose;
   let signingKey: CryptoKey;
   let jwks: { keys: unknown[] };
@@ -59,24 +61,37 @@ describe('Sign in with CeyPass (e2e)', () => {
       return json({ error: 'unexpected' }, 404);
     });
 
+  /** Connect from settings: POST with the session cookie and the app's Origin */
+  const startConnect = (cookie: string, returnTo = '/dashboard') =>
+    http()
+      .post('/auth/ceypass/connect')
+      .set('Cookie', cookie)
+      .set('Origin', APP)
+      .send({ return_to: returnTo });
+
   /** start (as this browser), then CeyPass sends it back with a code */
   const signIn = async (opts: { cookie?: string; connect?: boolean } = {}) => {
-    const start = await http()
-      .get('/auth/ceypass/start')
-      .query({
-        return_to: '/dashboard',
-        ...(opts.connect ? { connect: 1 } : {}),
-      })
-      .set('Cookie', opts.cookie ?? '')
-      .expect(302);
-    const url = new URL(start.headers.location);
-    const attempt = cookieFrom(start, 'ceypass_attempt');
+    let url: URL;
+    let attempt: string | undefined;
+    if (opts.connect) {
+      const start = await startConnect(opts.cookie ?? '').expect(200);
+      url = new URL(start.body.url);
+      attempt = cookieFrom(start, 'ceypass_attempt');
+    } else {
+      const start = await http()
+        .get('/auth/ceypass/start')
+        .query({ return_to: '/dashboard' })
+        .set('Cookie', opts.cookie ?? '')
+        .expect(302);
+      url = new URL(start.headers.location);
+      attempt = cookieFrom(start, 'ceypass_attempt');
+    }
     const back = await http()
       .get('/auth/ceypass/callback')
       .query({ code: 'the-code', state: url.searchParams.get('state') })
       .set('Cookie', [attempt, opts.cookie].filter(Boolean).join('; '))
       .expect(302);
-    return { start, url, back, session: cookieFrom(back, 'sid') };
+    return { url, back, session: cookieFrom(back, 'sid') };
   };
 
   beforeAll(async () => {
@@ -94,6 +109,10 @@ describe('Sign in with CeyPass (e2e)', () => {
   beforeEach(async () => {
     await resetData(ctx);
     ctx.app.get(CeyPassOidcService).resetKeys();
+    // afterEach restores every spy, so arm this one again for each test.
+    notifyUser = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+      .mockResolvedValue(true);
     ctx.p2pBot.isConfigured.mockReturnValue(true);
     ctx.p2pBot.request.mockReset();
     ctx.p2pBot.request.mockResolvedValue({
@@ -200,14 +219,16 @@ describe('Sign in with CeyPass (e2e)', () => {
   });
 
   it('connects CeyPass to the signed-in member instead of signing in', async () => {
-    const tg = await http()
-      .get('/auth/ceypass/start')
-      .query({ connect: 1 })
-      .expect(302);
-    expect(tg.headers.location).toBe(`${APP}/?login_error=signed_out`);
-
+    // Signed out, or without the app's Origin (any page could POST otherwise)
+    await http().post('/auth/ceypass/connect').send({}).expect(401);
     const token = ctx.tokenFor(USER);
     await ctx.knex('user_session').update({ kind: 'web' });
+    await http()
+      .post('/auth/ceypass/connect')
+      .set('Cookie', `sid=${token}`)
+      .send({})
+      .expect(403);
+
     mockCeyPass(idToken());
     const { back, session } = await signIn({
       cookie: `sid=${token}`,
@@ -218,6 +239,11 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(
       (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
     ).toBe(LINK);
+    // The member hears about it
+    expect(notifyUser).toHaveBeenCalledWith(
+      USER,
+      expect.stringContaining('CeyPass was connected'),
+    );
 
     // That CeyPass account can't be connected to anyone else
     await ctx
@@ -234,12 +260,11 @@ describe('Sign in with CeyPass (e2e)', () => {
       `${APP}/dashboard?ceypass_error=ceypass_in_use`,
     );
 
-    // Cancelled on CeyPass, or a token that doesn't verify: the same page
-    const start = await http()
-      .get('/auth/ceypass/start')
-      .query({ return_to: '/dashboard/profile', connect: 1 })
-      .set('Cookie', `sid=${token}`)
-      .expect(302);
+    // Cancelled on CeyPass: the same page
+    const start = await startConnect(
+      `sid=${token}`,
+      '/dashboard/profile',
+    ).expect(200);
     const cancelled = await http()
       .get('/auth/ceypass/callback')
       .query({ error: 'access_denied' })
@@ -248,6 +273,72 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(cancelled.headers.location).toBe(
       `${APP}/dashboard/profile?ceypass_error=cancelled`,
     );
+  });
+
+  it('refuses a connect from a session that is locked, or no longer this browser', async () => {
+    const token = ctx.tokenFor(USER);
+    await ctx.knex('user_session').update({ kind: 'web' });
+    // With a passkey, a session that hasn't unlocked with it can't connect
+    await ctx.knex('user_passkey').insert({
+      user_id: USER,
+      credential_id: 'cred-1',
+      public_key: Buffer.from('x'),
+      name: 'Phone',
+    });
+    const locked = await startConnect(`sid=${token}`).expect(403);
+    expect(locked.body.code).toBe('passkey_required');
+
+    // Unlocked when it started, then the browser logged out before coming back
+    await ctx.knex('user_session').update({ unlocked_at: new Date() });
+    const start = await startConnect(`sid=${token}`).expect(200);
+    const url = new URL(start.body.url);
+    const attempt = cookieFrom(start, 'ceypass_attempt') ?? '';
+    await http()
+      .post('/auth/logout')
+      .set('Cookie', `sid=${token}`)
+      .set('Origin', APP)
+      .expect(204);
+    mockCeyPass(idToken());
+    const back = await http()
+      .get('/auth/ceypass/callback')
+      .query({ code: 'the-code', state: url.searchParams.get('state') })
+      .set('Cookie', `${attempt}; sid=${token}`)
+      .expect(302);
+    expect(back.headers.location).toBe(`${APP}/?login_error=signed_out`);
+    expect(
+      (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
+    ).toBeNull();
+  });
+
+  it('disconnects CeyPass, but not from a member who signs in only with it', async () => {
+    const token = ctx.tokenFor(USER);
+    await ctx.knex('user_session').update({ kind: 'web' });
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_link_id: LINK });
+    await http()
+      .delete('/auth/ceypass')
+      .set('Cookie', `sid=${token}`)
+      .set('Origin', APP)
+      .expect(204);
+    expect(
+      (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
+    ).toBeNull();
+    expect(notifyUser).toHaveBeenCalledWith(
+      USER,
+      expect.stringContaining('CeyPass was disconnected'),
+    );
+
+    // A member without Telegram: CeyPass is their way in
+    mockCeyPass(idToken());
+    const { session } = await signIn();
+    const res = await http()
+      .delete('/auth/ceypass')
+      .set('Cookie', session ?? '')
+      .set('Origin', APP)
+      .expect(409);
+    expect(res.body.code).toBe('ceypass_only_sign_in');
   });
 
   it('refuses a token from another key, another audience, or without link_id', async () => {

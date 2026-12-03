@@ -1,21 +1,27 @@
 import {
   Body,
+  ConflictException,
   Controller,
+  Delete,
+  ForbiddenException,
   Get,
   GoneException,
   HttpCode,
+  HttpException,
   HttpStatus,
   Logger,
   Post,
   Query,
   Req,
   Res,
+  ServiceUnavailableException,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { AuthService, JwtPayload } from './auth.service';
 import {
+  CeyPassConnectDto,
   PasskeyLoginDto,
   TelegramAuthDto,
   TelegramMiniAppLoginDto,
@@ -31,7 +37,6 @@ import { AuthRateLimiter, AuthRateLimitedError } from './auth-rate-limiter';
 import {
   LOGIN_ATTEMPT_TTL_MS,
   LoginError,
-  safeReturnTo,
   TelegramOidcService,
 } from './telegram-oidc.service';
 import {
@@ -47,6 +52,8 @@ import { P2pService, type P2pLoginCredential } from '../p2p/p2p.service';
 import { isP2pEnabled } from '../../common/p2p-enabled';
 import { errorMessage } from '../../common/error-message';
 import { PasskeyService } from '../passkey/passkey.service';
+import { PasskeyUnlockedGuard } from './passkey-unlocked.guard';
+import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
   CeyPassConnectError,
   CeyPassOidcService,
@@ -92,6 +99,7 @@ export class AuthController {
     private readonly rateLimiter: AuthRateLimiter,
     private readonly passkeys: PasskeyService,
     private readonly ceypass: CeyPassOidcService,
+    private readonly telegramLogger: TelegramLoggerService,
   ) {}
 
   // ---- Web: Log In with Telegram (OIDC redirect + PKCE) ----
@@ -172,33 +180,16 @@ export class AuthController {
 
   // ---- Web: Sign in with CeyPass (the shared Ceylon Cash account) ----
 
-  /**
-   * Sends the browser to CeyPass. `connect=1` connects CeyPass to the
-   * signed-in member instead of signing in (needs this browser's web
-   * session; nothing changes about the session).
-   */
+  /** Sends the browser to CeyPass to sign in */
   @Get('ceypass/start')
   async ceypassStart(
     @Query('return_to') returnTo: unknown,
-    @Query('connect') connect: unknown,
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
     try {
       await this.rateLimiter.hit('start', clientIp(req));
-      let linkUserId: string | null = null;
-      if (connect === '1') {
-        const token = readCookie(req, sessionCookieName());
-        const session = token ? await this.sessions.validate(token) : null;
-        if (!session || session.sessionKind !== 'web') {
-          throw new LoginError('signed_out');
-        }
-        linkUserId = session.id;
-      }
-      const { attemptId, url } = await this.ceypass.start({
-        returnTo,
-        linkUserId,
-      });
+      const { attemptId, url } = await this.ceypass.start({ returnTo });
       res.cookie(
         ceypassAttemptCookieName(),
         attemptId,
@@ -206,24 +197,88 @@ export class AuthController {
       );
       res.redirect(HttpStatus.FOUND, url);
     } catch (error) {
-      // A signed-in member's connect goes back to its page (signed out: the sign-in screen)
-      const code =
-        error instanceof LoginError
-          ? error.code
-          : error instanceof AuthRateLimitedError
-            ? 'rate_limited'
-            : null;
-      if (connect === '1' && code === null) {
-        this.logger.error(`CeyPass connect failed: ${errorMessage(error)}`);
+      this.loginFailed(res, error);
+    }
+  }
+
+  /**
+   * Starts connecting CeyPass to the signed-in member: answers the CeyPass
+   * URL for the app to open, with the attempt cookie set. A POST, so the
+   * cookie session's Origin check applies (a GET could be started by any
+   * page). Connecting adds a second way into the account, so like adding a
+   * passkey it needs an unlocked web session: a Telegram login alone (or a
+   * stolen session cookie) can't do it. The callback checks the session again.
+   */
+  @Post('ceypass/connect')
+  @UseGuards(ConditionalAuthGuard, PasskeyUnlockedGuard)
+  @HttpCode(HttpStatus.OK)
+  async ceypassConnect(
+    @CurrentUser() user: RequestWithUser['user'],
+    @Body() body: CeyPassConnectDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<{ url: string }> {
+    if (user.sessionKind !== 'web') {
+      throw new ForbiddenException({
+        code: 'web_session_required',
+        message: 'Connect CeyPass from the web app.',
+      });
+    }
+    try {
+      await this.rateLimiter.hit('start', clientIp(req));
+    } catch (error) {
+      if (error instanceof AuthRateLimitedError) {
+        throw new HttpException(
+          {
+            code: 'rate_limited',
+            message: 'Too many attempts. Try again in a minute.',
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
       }
-      this.loginFailed(
-        res,
-        connect === '1' && code !== 'signed_out'
-          ? new CeyPassConnectError(
-              code ?? 'exchange_failed',
-              safeReturnTo(returnTo),
-            )
-          : error,
+      throw error;
+    }
+    if (!this.ceypass.isConfigured()) {
+      throw new ServiceUnavailableException({
+        code: 'not_configured',
+        message: "CeyPass isn't available right now.",
+      });
+    }
+    const { attemptId, url } = await this.ceypass.start({
+      returnTo: body.return_to,
+      linkUserId: user.id,
+    });
+    res.cookie(
+      ceypassAttemptCookieName(),
+      attemptId,
+      cookieOptions(LOGIN_ATTEMPT_TTL_MS),
+    );
+    return { url };
+  }
+
+  /**
+   * Disconnects CeyPass from the member (unlocked web session, like adding or
+   * removing a passkey). Refused for a member without Telegram, for whom
+   * CeyPass is the way in.
+   */
+  @Delete('ceypass')
+  @UseGuards(ConditionalAuthGuard, PasskeyUnlockedGuard)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async ceypassDisconnect(
+    @CurrentUser() user: RequestWithUser['user'],
+  ): Promise<void> {
+    const result = await this.userService.disconnectCeyPass(user.id);
+    if (result === 'only_sign_in') {
+      throw new ConflictException({
+        code: 'ceypass_only_sign_in',
+        message: 'CeyPass is how you sign in, so it stays connected.',
+      });
+    }
+    if (result === 'disconnected') {
+      this.logger.log(`CeyPass disconnected from user ${user.id}`);
+      void this.telegramLogger.notifyUser(
+        user.id,
+        "CeyPass was disconnected from your Bitcoin Deepa account. If this wasn't you, contact support.",
       );
     }
   }
@@ -255,6 +310,20 @@ export class AuthController {
       const linkId = login.claims.link_id;
 
       if (login.linkUserId) {
+        // The browser must still hold that member's session, unlocked: a
+        // logout, an expiry or a lock since the connect started ends it
+        const token = readCookie(req, sessionCookieName());
+        const current = token ? await this.sessions.validate(token) : null;
+        if (
+          !current ||
+          current.sessionKind !== 'web' ||
+          current.id !== login.linkUserId
+        ) {
+          throw new CeyPassConnectError('signed_out', login.returnTo);
+        }
+        if (current.locked) {
+          throw new CeyPassConnectError('passkey_required', login.returnTo);
+        }
         const result = await this.userService
           .connectCeyPass(login.linkUserId, linkId)
           .catch((err: unknown) => {
@@ -272,6 +341,10 @@ export class AuthController {
           );
         }
         this.logger.log(`CeyPass connected to user ${login.linkUserId}`);
+        void this.telegramLogger.notifyUser(
+          login.linkUserId,
+          "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.",
+        );
         res.redirect(
           HttpStatus.FOUND,
           `${appUrl()}${withQueryParam(login.returnTo, 'ceypass', 'connected')}`,
@@ -557,7 +630,8 @@ export class AuthController {
   }
 
   private loginFailed(res: Response, error: unknown): void {
-    if (error instanceof CeyPassConnectError) {
+    // Signed out: back to the sign-in screen, the settings page would bounce there
+    if (error instanceof CeyPassConnectError && error.code !== 'signed_out') {
       res.redirect(
         HttpStatus.FOUND,
         `${appUrl()}${withQueryParam(error.returnTo, 'ceypass_error', error.code)}`,
