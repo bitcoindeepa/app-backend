@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { Global, Inject, Module, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Knex } from 'knex';
@@ -94,7 +95,8 @@ export function adminAuthOptions(
                 name: user.name,
                 url,
               }),
-              idempotencyKey: `admin-reset/${token}`,
+              // A hash: Resend keeps the key, and the token is a live credential
+              idempotencyKey: `admin-reset/${createHash('sha256').update(token).digest('hex')}`,
             });
           },
         }),

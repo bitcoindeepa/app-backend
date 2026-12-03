@@ -7,7 +7,13 @@ import {
 } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
-import { fullPermissionMap, toPermissionMap } from './admin-access';
+import {
+  type AdminAccess,
+  canManageGrant,
+  fullPermissionMap,
+  loadRoleGrant,
+  toPermissionMap,
+} from './admin-access';
 import type { PermissionsInput } from './dto/iam.dto';
 import {
   ADMIN_FEATURES,
@@ -104,12 +110,16 @@ export class AdminRolesService {
     return role;
   }
 
-  async create(input: {
-    name: string;
-    description?: string;
-    permissions: PermissionsInput;
-  }): Promise<RoleView> {
+  async create(
+    actor: AdminAccess,
+    input: {
+      name: string;
+      description?: string;
+      permissions: PermissionsInput;
+    },
+  ): Promise<RoleView> {
     const rows = parsePermissions(input.permissions);
+    this.assertCanGrant(actor, rows);
     const id = await this.db.knex.transaction(async (trx) => {
       const [created] = await this.uniqueName(() =>
         trx('admin_role')
@@ -127,6 +137,7 @@ export class AdminRolesService {
   }
 
   async update(
+    actor: AdminAccess,
     id: string,
     input: {
       name?: string;
@@ -145,7 +156,9 @@ export class AdminRolesService {
     ) {
       throw new ForbiddenException("System roles can't be renamed");
     }
+    await this.assertCanEdit(actor, id);
     const rows = input.permissions ? parsePermissions(input.permissions) : null;
+    if (rows) this.assertCanGrant(actor, rows);
     await this.db.knex.transaction(async (trx) => {
       const changes: Record<string, unknown> = {};
       if (input.name !== undefined) changes.name = input.name;
@@ -163,11 +176,12 @@ export class AdminRolesService {
     return this.get(id);
   }
 
-  async remove(id: string): Promise<{ id: string }> {
+  async remove(actor: AdminAccess, id: string): Promise<{ id: string }> {
     const role = await this.find(id);
     if (role.is_system) {
       throw new ForbiddenException("System roles can't be deleted");
     }
+    await this.assertCanEdit(actor, id);
     const inUse = await this.db
       .knex('admin_user')
       .where({ role_id: id })
@@ -190,6 +204,36 @@ export class AdminRolesService {
     }
     await this.db.knex('admin_role').where({ id }).delete();
     return { id };
+  }
+
+  /**
+   * A non-Super-Admin can't edit their own role (they would set their own
+   * permissions) or a role that grants more than theirs.
+   */
+  private async assertCanEdit(actor: AdminAccess, id: string) {
+    if (actor.isSuperAdmin) return;
+    if (actor.roleId === id) {
+      throw new ForbiddenException("You can't change your own role");
+    }
+    const grant = await loadRoleGrant(this.db.knex, id);
+    if (grant && !canManageGrant(actor, grant)) {
+      throw new ForbiddenException(
+        "You can't change a role with permissions you don't have",
+      );
+    }
+  }
+
+  /** Only grants that are no more than the actor's own (see canManageGrant). */
+  private assertCanGrant(
+    actor: AdminAccess,
+    rows: ReturnType<typeof parsePermissions>,
+  ) {
+    const grant = { isSuperAdmin: false, permissions: toPermissionMap(rows) };
+    if (!canManageGrant(actor, grant)) {
+      throw new ForbiddenException(
+        "You can't grant permissions you don't have",
+      );
+    }
   }
 
   private async find(id: string) {

@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   GoneException,
   Inject,
   Injectable,
@@ -19,6 +20,12 @@ import {
   ADMIN_ROLE,
   adminDashboardUrl,
 } from '../auth/admin-auth.constants';
+import {
+  type AdminAccess,
+  canManageGrant,
+  loadRoleGrant,
+  type RoleGrant,
+} from './admin-access';
 import type { InviteAdminDto } from './dto/invite.dto';
 
 export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -103,13 +110,12 @@ export class AdminInvitesService {
 
   async create(
     actor: { id: string; name: string },
+    access: AdminAccess,
     { email, name, roleId }: InviteAdminDto,
   ): Promise<SentInvite> {
-    const role = await this.db
-      .knex('admin_role')
-      .where({ id: roleId })
-      .first<{ id: string } | undefined>('id');
-    if (!role) throw new BadRequestException('Unknown role');
+    const grant = await loadRoleGrant(this.db.knex, roleId);
+    if (!grant) throw new BadRequestException('Unknown role');
+    this.assertCanGrant(access, grant);
     const existing = await this.db
       .knex('admin_user')
       .whereRaw('lower(email) = ?', [email])
@@ -146,8 +152,11 @@ export class AdminInvitesService {
   /** A new link (the old one stops working) and 7 more days. */
   async resend(
     actor: { id: string; name: string },
+    access: AdminAccess,
     id: string,
   ): Promise<SentInvite> {
+    // The new link may come back to the caller (when it isn't emailed)
+    await this.assertCanManageInvite(access, id);
     const token = randomBytes(32).toString('base64url');
     const updated = await this.db
       .knex('admin_invite')
@@ -157,13 +166,13 @@ export class AdminInvitesService {
       .update({
         token_hash: hashInviteToken(token),
         expires_at: new Date(Date.now() + INVITE_TTL_MS),
-        updated_at: this.db.knex.fn.now(),
       });
     if (updated === 0) throw new NotFoundException('Invite not found');
     return this.deliver(id, token, actor.name);
   }
 
-  async revoke(id: string): Promise<{ id: string }> {
+  async revoke(access: AdminAccess, id: string): Promise<{ id: string }> {
+    await this.assertCanManageInvite(access, id);
     const updated = await this.db
       .knex('admin_invite')
       .where({ id })
@@ -193,21 +202,27 @@ export class AdminInvitesService {
       const row = await this.openByToken(trx, token, true);
       await trx('admin_invite')
         .where({ id: row.id })
-        .update({ accepted_at: trx.fn.now(), updated_at: trx.fn.now() });
+        .update({ accepted_at: trx.fn.now() });
       return row;
     });
 
+    const existing = await this.db
+      .knex('admin_user')
+      .whereRaw('lower(email) = ?', [invite.email.toLowerCase()])
+      .first<{ id: string } | undefined>('id');
+    if (existing) {
+      // It can never succeed: close it so it doesn't block a new invite
+      await this.db
+        .knex('admin_invite')
+        .where({ id: invite.id })
+        .update({ accepted_at: null, revoked_at: this.db.knex.fn.now() });
+      throw new ConflictException(
+        'An admin with this email already exists. Sign in instead.',
+      );
+    }
+
     let userId: string;
     try {
-      const existing = await this.db
-        .knex('admin_user')
-        .whereRaw('lower(email) = ?', [invite.email.toLowerCase()])
-        .first<{ id: string } | undefined>('id');
-      if (existing) {
-        throw new ConflictException(
-          'An admin with this email already exists. Sign in instead.',
-        );
-      }
       // Server-side call (no headers): bypasses disableSignUp, like admin:create
       const { user } = await this.auth.api.createUser({
         body: {
@@ -245,6 +260,32 @@ export class AdminInvitesService {
     });
     this.logger.log(`Invite for ${invite.email} accepted`);
     return { email: invite.email };
+  }
+
+  /**
+   * Inviting is held to the same rule as giving a role (canManageGrant): only a
+   * Super Admin can invite a Super Admin, anyone else only to a role that
+   * grants no more than their own.
+   */
+  private assertCanGrant(access: AdminAccess, grant: RoleGrant) {
+    if (!canManageGrant(access, grant)) {
+      throw new ForbiddenException(
+        grant.isSuperAdmin
+          ? 'Only a Super Admin can invite a Super Admin'
+          : "You can't invite someone to a role with permissions you don't have",
+      );
+    }
+  }
+
+  private async assertCanManageInvite(access: AdminAccess, id: string) {
+    if (access.isSuperAdmin) return;
+    const invite = await this.db
+      .knex('admin_invite')
+      .where({ id })
+      .first<{ role_id: string } | undefined>('role_id');
+    if (!invite) throw new NotFoundException('Invite not found');
+    const grant = await loadRoleGrant(this.db.knex, invite.role_id);
+    if (grant) this.assertCanGrant(access, grant);
   }
 
   private async openByToken(

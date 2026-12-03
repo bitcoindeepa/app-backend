@@ -15,7 +15,11 @@ import { Audited } from '../../audit/audited.decorator';
 import type { AdminSession } from '../auth/admin-auth.config';
 import { AdminFeature } from '../auth/admin-permission.decorator';
 import { AdminSessionGuard } from '../auth/admin-session.guard';
-import { CurrentAdmin } from '../auth/current-admin.decorator';
+import {
+  CurrentAdmin,
+  CurrentAdminAccess,
+} from '../auth/current-admin.decorator';
+import type { AdminAccess } from './admin-access';
 import { AdminInvitesService } from './admin-invites.service';
 import {
   AcceptInviteDto,
@@ -39,8 +43,12 @@ export class AdminInvitesController {
 
   @Post()
   @Audited({ action: 'CREATE', entity: 'admin_invite', idFrom: 'response' })
-  create(@Body() body: InviteAdminDto, @CurrentAdmin() { user }: AdminSession) {
-    return this.invites.create(user, body);
+  create(
+    @Body() body: InviteAdminDto,
+    @CurrentAdmin() { user }: AdminSession,
+    @CurrentAdminAccess() access: AdminAccess,
+  ) {
+    return this.invites.create(user, access, body);
   }
 
   @Post(':id/resend')
@@ -49,14 +57,18 @@ export class AdminInvitesController {
   resend(
     @Param('id', uuid) id: string,
     @CurrentAdmin() { user }: AdminSession,
+    @CurrentAdminAccess() access: AdminAccess,
   ) {
-    return this.invites.resend(user, id);
+    return this.invites.resend(user, access, id);
   }
 
   @Delete(':id')
   @Audited({ action: 'DELETE', entity: 'admin_invite' })
-  revoke(@Param('id', uuid) id: string) {
-    return this.invites.revoke(id);
+  revoke(
+    @Param('id', uuid) id: string,
+    @CurrentAdminAccess() access: AdminAccess,
+  ) {
+    return this.invites.revoke(access, id);
   }
 }
 

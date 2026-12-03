@@ -32,6 +32,10 @@ export async function up(knex: Knex): Promise<void> {
     CREATE UNIQUE INDEX admin_invite_open_email ON admin_invite (lower(email))
       WHERE accepted_at IS NULL AND revoked_at IS NULL
   `);
+  // Keeps updated_at current (20261211000000_updated_at_triggers)
+  await knex.raw(
+    'CREATE TRIGGER admin_invite_set_updated_at BEFORE UPDATE ON admin_invite FOR EACH ROW EXECUTE FUNCTION set_updated_at()',
+  );
 }
 
 export async function down(knex: Knex): Promise<void> {

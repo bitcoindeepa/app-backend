@@ -39,9 +39,11 @@ export class EmailService {
       this.logger.warn(
         `Email not configured (RESEND_API_KEY, EMAIL_FROM): "${message.subject}" to ${message.to} not sent`,
       );
-      // Local dev: the links are in the text, so print it (never in production)
-      if (this.config.get<string>('NODE_ENV') !== 'production') {
-        this.logger.log(`\n${message.text}`);
+      // Local dev only: the text holds live invite / password-reset links.
+      // debug stays on the console (log/warn/error also go to the `log`
+      // table), and only NODE_ENV=development, never staging or previews.
+      if (this.config.get<string>('NODE_ENV') === 'development') {
+        this.logger.debug(`\n${message.text}`);
       }
       return false;
     }

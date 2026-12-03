@@ -225,6 +225,83 @@ describe('Admin invites and password reset (e2e)', () => {
         .expect(200);
       await me.delete(`/admin/iam/roles/${roleId}`).expect(200);
     });
+    it("closes an invite whose email became an admin, so it can't block a new one", async () => {
+      await me.post('/admin/iam/invites', invite).expect(201);
+      const token = tokenOf(lastEmailLink(ctx, 'new.admin@example.com'));
+      await signInAdmin(ctx, { email: 'new.admin@example.com' });
+      await anon('/admin/invites/accept', { token, password: PASSWORD }).expect(
+        409,
+      );
+      await anon('/admin/invites/lookup', { token }).expect(404);
+      const list = await me.get('/admin/iam/invites').expect(200);
+      expect(list.body).toEqual([]);
+    });
+
+    it('stamps updated_at on every change', async () => {
+      const created = await me.post('/admin/iam/invites', invite).expect(201);
+      const id = (created.body as InviteView).id;
+      const before = await ctx
+        .knex('admin_invite')
+        .where({ id })
+        .first<{ updated_at: Date }>('updated_at');
+      await ctx
+        .knex('admin_invite')
+        .where({ id })
+        .update({ updated_at: new Date('2020-01-01') });
+      await me.delete(`/admin/iam/invites/${id}`).expect(200);
+      const after = await ctx
+        .knex('admin_invite')
+        .where({ id })
+        .first<{ updated_at: Date }>('updated_at');
+      expect(after.updated_at.getTime()).toBeGreaterThanOrEqual(
+        before.updated_at.getTime(),
+      );
+    });
+
+    it("doesn't let iam write invite above itself, or resend or revoke such an invite", async () => {
+      const role = await me
+        .post('/admin/iam/roles', {
+          name: 'Admin manager',
+          permissions: { iam: { write: true }, member: { read: true } },
+        })
+        .expect(201);
+      const managerRoleId = (role.body as { id: string }).id;
+      const manager = await signInAdmin(ctx, {
+        email: 'manager@example.com',
+        roleId: managerRoleId,
+      });
+      const as = (method: 'post' | 'delete', url: string, body?: object) =>
+        request(server())
+          [method](url)
+          .set('Origin', ADMIN_ORIGIN)
+          .set('Cookie', manager)
+          .send(body);
+
+      await as('post', '/admin/iam/invites', {
+        ...invite,
+        roleId: SYSTEM_ROLE_IDS.superAdmin,
+      }).expect(403);
+      // Support reads transactions, which the manager can't
+      await as('post', '/admin/iam/invites', invite).expect(403);
+      await as('post', '/admin/iam/invites', {
+        ...invite,
+        roleId: managerRoleId,
+      }).expect(201);
+
+      // A Super Admin invite: a resend would hand the manager the new link
+      ctx.email.send.mockResolvedValue(false);
+      const sup = await me
+        .post('/admin/iam/invites', {
+          ...invite,
+          email: 'super@example.com',
+          roleId: SYSTEM_ROLE_IDS.superAdmin,
+        })
+        .expect(201);
+      const supId = (sup.body as InviteView).id;
+      await as('post', `/admin/iam/invites/${supId}/resend`).expect(403);
+      await as('delete', `/admin/iam/invites/${supId}`).expect(403);
+      await me.post(`/admin/iam/invites/${supId}/resend`).expect(200);
+    });
   });
 
   describe('password reset', () => {

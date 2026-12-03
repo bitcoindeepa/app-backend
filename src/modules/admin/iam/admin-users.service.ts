@@ -8,6 +8,11 @@ import {
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import { ADMIN_ROLE } from '../auth/admin-auth.constants';
+import {
+  type AdminAccess,
+  canManageGrant,
+  loadRoleGrant,
+} from './admin-access';
 import { SUPER_ADMIN_ROLE_ID } from './iam.constants';
 
 export interface AdminUserView {
@@ -73,17 +78,17 @@ export class AdminUsersService {
     return toView(row);
   }
 
-  async setRole(actorId: string, id: string, roleId: string | null) {
+  async setRole(
+    actorId: string,
+    actor: AdminAccess,
+    id: string,
+    roleId: string | null,
+  ) {
     this.notSelf(actorId, id, 'change your own role');
-    if (roleId) {
-      const role = await this.db
-        .knex('admin_role')
-        .where({ id: roleId })
-        .first<{ id: string } | undefined>('id');
-      if (!role) throw new BadRequestException('Unknown role');
-    }
     await this.db.knex.transaction(async (trx) => {
+      if (roleId) await this.assertCanAssign(trx, actor, roleId);
       const target = await this.lockTarget(trx, id);
+      await this.assertCanManage(trx, actor, target);
       if (
         target.role_id === SUPER_ADMIN_ROLE_ID &&
         roleId !== SUPER_ADMIN_ROLE_ID
@@ -98,7 +103,12 @@ export class AdminUsersService {
   }
 
   /** Deactivating bans the account and signs it out everywhere. */
-  async setActive(actorId: string, id: string, active: boolean) {
+  async setActive(
+    actorId: string,
+    actor: AdminAccess,
+    id: string,
+    active: boolean,
+  ) {
     this.notSelf(
       actorId,
       id,
@@ -106,6 +116,7 @@ export class AdminUsersService {
     );
     await this.db.knex.transaction(async (trx) => {
       const target = await this.lockTarget(trx, id);
+      await this.assertCanManage(trx, actor, target);
       if (!active && target.role_id === SUPER_ADMIN_ROLE_ID) {
         await this.keepOneSuperAdmin(trx, id);
       }
@@ -126,6 +137,47 @@ export class AdminUsersService {
     if (actorId === id) throw new ForbiddenException(`You can't ${what}`);
   }
 
+  /**
+   * Only a Super Admin can give the Super Admin role; anyone else only roles
+   * that grant no more than their own (see canManageGrant).
+   */
+  private async assertCanAssign(
+    knex: Knex | Knex.Transaction,
+    actor: AdminAccess,
+    roleId: string,
+  ) {
+    const grant = await loadRoleGrant(knex, roleId);
+    if (!grant) throw new BadRequestException('Unknown role');
+    if (!canManageGrant(actor, grant)) {
+      throw new ForbiddenException(
+        grant.isSuperAdmin
+          ? 'Only a Super Admin can give the Super Admin role'
+          : "You can't give a role with permissions you don't have",
+      );
+    }
+  }
+
+  /**
+   * Changing or deactivating an admin is held to the same rule as assigning
+   * their role: a non-Super-Admin can't act on a Super Admin, or on an admin
+   * whose role grants more than their own.
+   */
+  private async assertCanManage(
+    trx: Knex.Transaction,
+    actor: AdminAccess,
+    target: { role_id: string | null },
+  ) {
+    if (actor.isSuperAdmin || !target.role_id) return;
+    const grant = await loadRoleGrant(trx, target.role_id);
+    if (grant && !canManageGrant(actor, grant)) {
+      throw new ForbiddenException(
+        grant.isSuperAdmin
+          ? 'Only a Super Admin can change a Super Admin'
+          : "You can't change an admin whose role has permissions you don't have",
+      );
+    }
+  }
+
   private async lockTarget(trx: Knex.Transaction, id: string) {
     const target = await trx('admin_user')
       .where({ id, role: ADMIN_ROLE })
@@ -139,8 +191,9 @@ export class AdminUsersService {
 
   /**
    * Refuses to leave no active Super Admin: nobody could manage admins or roles
-   * any more. Locks the Super Admin rows so two concurrent changes can't both
-   * pass this check.
+   * any more. Only a Super Admin can act on one, and never on themselves, so
+   * this is what stops two Super Admins demoting each other at the same time:
+   * it locks the Super Admin rows so both changes can't pass the check.
    */
   private async keepOneSuperAdmin(trx: Knex.Transaction, leavingId: string) {
     const others = await trx('admin_user')

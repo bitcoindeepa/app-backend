@@ -22,10 +22,35 @@ describe('EmailService', () => {
   });
 
   it('sends nothing without RESEND_API_KEY and EMAIL_FROM', async () => {
-    await expect(service({ RESEND_API_KEY: 're_x' }).send(message)).resolves.toBe(
-      false,
-    );
+    await expect(
+      service({ RESEND_API_KEY: 're_x' }).send(message),
+    ).resolves.toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('prints the text (with its links) only in development, at debug', async () => {
+    const { Logger } = await import('@nestjs/common');
+    const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation();
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const secret = { ...message, text: 'https://x/reset?token=live' };
+    try {
+      for (const NODE_ENV of ['production', 'staging', 'test', undefined]) {
+        await service({ NODE_ENV }).send(secret);
+      }
+      expect(debug).not.toHaveBeenCalled();
+      await service({ NODE_ENV: 'development' }).send(secret);
+      expect(debug).toHaveBeenCalledWith(expect.stringContaining('token=live'));
+      for (const spy of [log, warn]) {
+        for (const call of spy.mock.calls) {
+          expect(String(call[0])).not.toContain('token=live');
+        }
+      }
+    } finally {
+      debug.mockRestore();
+      log.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   it('posts to Resend with the key and idempotency key', async () => {

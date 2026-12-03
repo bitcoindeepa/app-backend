@@ -85,3 +85,42 @@ export async function loadAdminAccess(
     permissions: toPermissionMap(rows),
   };
 }
+
+/** What a role grants: Super Admin, or its per-feature permissions. */
+export type RoleGrant = Pick<AdminAccess, 'isSuperAdmin' | 'permissions'>;
+
+/** Loads what a role grants, or null when it doesn't exist. */
+export async function loadRoleGrant(
+  knex: Knex,
+  roleId: string,
+): Promise<RoleGrant | null> {
+  if (roleId === SUPER_ADMIN_ROLE_ID) {
+    return { isSuperAdmin: true, permissions: fullPermissionMap() };
+  }
+  const role = await knex('admin_role')
+    .where({ id: roleId })
+    .first<{ id: string } | undefined>('id');
+  if (!role) return null;
+  const rows = await knex('admin_role_permission')
+    .where({ role_id: roleId })
+    .select<
+      { feature: string; can_read: boolean; can_write: boolean }[]
+    >('feature', 'can_read', 'can_write');
+  return { isSuperAdmin: false, permissions: toPermissionMap(rows) };
+}
+
+/**
+ * Whether `actor` may hand out (or take away) what `grant` gives. A Super
+ * Admin may do anything. Anyone else may never touch the Super Admin role, and
+ * only grants that are no more than their own, feature by feature, so `iam`
+ * write can't be used to climb above the role that has it.
+ */
+export function canManageGrant(actor: RoleGrant, grant: RoleGrant): boolean {
+  if (actor.isSuperAdmin) return true;
+  if (grant.isSuperAdmin) return false;
+  return ADMIN_FEATURES.every(
+    (f) =>
+      (!grant.permissions[f].read || actor.permissions[f].read) &&
+      (!grant.permissions[f].write || actor.permissions[f].write),
+  );
+}
