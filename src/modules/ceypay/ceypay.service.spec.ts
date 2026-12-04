@@ -35,10 +35,15 @@ describe('CeyPayService', () => {
     it('signs timestamp + METHOD + path + body with sha256(secret) as the key', async () => {
       request.mockResolvedValue({ data: { paymentId: 'p1' } });
       const body = {
-        fxLockId: 'f',
+        floatCurrency: 'LKR' as const,
+        amountLkr: 200.08,
         userId: 'u',
         userBankId: 'b',
         externalRef: 'e',
+        fundingSource: 'PREFUNDED_FLOAT' as const,
+        sourceVaspName: 'Bitcoin Deepa',
+        unhostedWallet: false as const,
+        beneficiaryRelationship: 'SELF' as const,
       };
       await service.createOfframp(body);
 
