@@ -127,7 +127,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `DATABASE_URL` | Postgres connection string; used before the `PG_*` values |
 | `PG_HOST`, `PG_PORT`, `PG_DB`, `PG_USER`, `PG_PW` | Postgres connection as separate values |
 | `RUN_MIGRATIONS_ON_STARTUP` | Migrations run every time the app starts, in every environment; `false` turns that off (e.g. a local app pointed at a shared database) |
-| `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration |
+| `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration. It reads only `package`, `subscription`, `transaction`, `buy_order`, `sell_order`, `exchange_rate_log` and `user_public`; new tables need an explicit grant |
 | `REDIS_URL` | Redis connection string; without Redis, caching and rate limits are off |
 | `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DATABASE` | Redis as separate values |
 | `REDIS_TTL_DEFAULT` | Default cache lifetime in seconds (300) |
@@ -313,9 +313,11 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 **Transactions** (`/transaction`)
 
 - `POST /transaction/payhere-webhook`: PayHere notifications (public, MD5-signed)
-- `GET /transaction/list?page=&limit=`: purchases and sales together, newest first (limit 10, max 100). Each
-  item has a `type`: `BUY` is the transaction row with its plan; `SELL` is `{ type, created_at, sell_order }`.
-  Treat an item without `type` as `BUY`
+- `GET /transaction/list?page=&limit=&include_pending=`: purchases and sales together, newest first (limit 10,
+  max 100). Each item has a `type`: `BUY` is the transaction row with its plan; `SELL` is
+  `{ type, created_at, sell_order }`. With `include_pending=true`, also `PENDING_BUY`
+  (`{ type, created_at, buy_order }`): a one-time checkout PayHere hasn't notified us about yet, until its
+  payment is recorded or it expires. Treat an item without `type` as `BUY`
 - `GET /transaction/latest`, `GET /transaction/dca-summary` (total sats and average price)
 - `GET /transaction/bot-history?limit=&offset=`: the member's bot wallet transfers, with purchases marked
 - `POST /transaction/reset-retry-counts`: the bot's callback when the DCA wallet receives sats
