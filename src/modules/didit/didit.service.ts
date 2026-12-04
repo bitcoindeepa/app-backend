@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { CreateSessionResponse } from './dto/create-session.dto';
 import { DiditStatusType } from '../user/enums/kyc-status.enum';
 import { verifiedNameFrom } from './verified-name.util';
+import { DIDIT_TIMEOUT_MS, isTimeoutError } from '../../common/http-timeout';
 
 export interface DiditSession {
   status: DiditStatusType | null;
@@ -61,6 +62,7 @@ export class DiditService {
           'x-api-key': this.apiKey,
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(DIDIT_TIMEOUT_MS),
       });
 
       if (!response.ok) {
@@ -88,6 +90,7 @@ export class DiditService {
       if (error instanceof HttpException) {
         throw error;
       }
+      if (isTimeoutError(error)) throw this.unavailable();
       throw new HttpException(
         'Failed to create verification session',
         HttpStatus.INTERNAL_SERVER_ERROR,
@@ -113,6 +116,7 @@ export class DiditService {
             accept: 'application/json',
             'x-api-key': this.apiKey,
           },
+          signal: AbortSignal.timeout(DIDIT_TIMEOUT_MS),
         },
       );
 
@@ -142,10 +146,19 @@ export class DiditService {
       if (error instanceof HttpException) {
         throw error;
       }
+      if (isTimeoutError(error)) throw this.unavailable();
       throw new HttpException(
         'Failed to get session',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
+  }
+
+  /** Didit didn't answer within DIDIT_TIMEOUT_MS. */
+  private unavailable(): HttpException {
+    return new HttpException(
+      'Identity verification is not responding. Please try again shortly.',
+      HttpStatus.SERVICE_UNAVAILABLE,
+    );
   }
 }
