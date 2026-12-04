@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Pool, type PoolConfig } from 'pg';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { dbSsl } from '../../../knexfile';
 import { KnexService } from '../knex/knex.service';
 import { errorMessage } from '../../common/error-message';
 import { AuditEntity, type AuditEntry } from '../audit/audit.constants';
@@ -265,12 +266,15 @@ export class McpDbService implements OnApplicationBootstrap, OnModuleDestroy {
 /**
  * Host, port, database and TLS of the app's own database (DATABASE_URL, or
  * the PG_* variables like knexfile.ts), without its user and password.
+ * TLS: a DATABASE_URL's sslmode, else DB_SSL (knexfile's dbSsl), else
+ * 'require' in production.
  */
 export function mcpPoolConnection(
   env: Record<string, string | undefined>,
   production: boolean,
 ): PoolConfig {
-  const ssl = production ? { rejectUnauthorized: false } : false;
+  const ssl =
+    dbSsl(env) ?? (production ? { rejectUnauthorized: false } : false);
   if (env.DATABASE_URL) {
     const url = new URL(env.DATABASE_URL);
     const sslmode = url.searchParams.get('sslmode');
