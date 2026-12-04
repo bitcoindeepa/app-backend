@@ -127,7 +127,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `DATABASE_URL` | Postgres connection string; used before the `PG_*` values |
 | `PG_HOST`, `PG_PORT`, `PG_DB`, `PG_USER`, `PG_PW` | Postgres connection as separate values |
 | `RUN_MIGRATIONS_ON_STARTUP` | Migrations run every time the app starts, in every environment; `false` turns that off (e.g. a local app pointed at a shared database) |
-| `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration |
+| `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration. It reads only `package`, `subscription`, `transaction`, `buy_order`, `sell_order`, `exchange_rate_log` and `user_public`; new tables need an explicit grant |
 | `REDIS_URL` | Redis connection string; without Redis, caching and rate limits are off |
 | `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DATABASE` | Redis as separate values |
 | `REDIS_TTL_DEFAULT` | Default cache lifetime in seconds (300) |
