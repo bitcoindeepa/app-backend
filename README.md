@@ -313,9 +313,11 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 **Transactions** (`/transaction`)
 
 - `POST /transaction/payhere-webhook`: PayHere notifications (public, MD5-signed)
-- `GET /transaction/list?page=&limit=`: purchases and sales together, newest first (limit 10, max 100). Each
-  item has a `type`: `BUY` is the transaction row with its plan; `SELL` is `{ type, created_at, sell_order }`.
-  Treat an item without `type` as `BUY`
+- `GET /transaction/list?page=&limit=&include_pending=`: purchases and sales together, newest first (limit 10,
+  max 100). Each item has a `type`: `BUY` is the transaction row with its plan; `SELL` is
+  `{ type, created_at, sell_order }`. With `include_pending=true`, also `PENDING_BUY`
+  (`{ type, created_at, buy_order }`): a one-time checkout PayHere hasn't notified us about yet, until its
+  payment is recorded or it expires. Treat an item without `type` as `BUY`
 - `GET /transaction/latest`, `GET /transaction/dca-summary` (total sats and average price)
 - `GET /transaction/bot-history?limit=&offset=`: the member's bot wallet transfers, with purchases marked
 - `POST /transaction/reset-retry-counts`: the bot's callback when the DCA wallet receives sats
