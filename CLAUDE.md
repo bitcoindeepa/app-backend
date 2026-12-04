@@ -349,6 +349,7 @@ PORT=3000
 - `GET /admin/me` - Current admin (admin session cookie)
 - `GET /admin/analytics/summary` - Users, KYC, subscriptions and settled SUCCESS-payment totals (LKR, fees, sats), plus `unsettled` (SUCCESS payments whose sats weren't sent: count, LKR, sats)
 - `GET /admin/analytics/daily?days=7|30|90` - Zero-filled daily settled LKR, payment count, unsettled LKR and new users (Asia/Colombo days)
+- `GET /admin/analytics/buyers-vs-price?period=dip|24h|7d|30d|3m|1y|all&oneTimeOnly=true|false` - BTC/LKR price line (`exchange_rate_log`) with members' buys over it (grouped per member per bucket), top buyers and totals; only handle + avatar seed + amounts; Redis-cached 20 s; `dip` = since the 7-day high
 - `GET /admin/transactions?page=&pageSize=10|20|50|100&status=&kind=RECURRING|ONE_TIME&from=&to=&q=` - Paginated transactions, newest first, with member, plan (null for one-time buys) and `kind`. `from`/`to` are inclusive YYYY-MM-DD days in Sri Lanka time; `q` matches payment id, member id or name. Returns `{ items, total, page, pageSize, pageCount }`
 - `GET /admin/members?page=&pageSize=&kyc=&subscription=active|none&q=` - Paginated members, newest first, with active plan, settled SUCCESS-payment totals (LKR, sats) and unsettled LKR. `q` matches Telegram id, name, email or phone
 - `GET /admin/admins` - All dashboard admins (`id`, `name`, `email`, `banned`, `createdAt`), oldest first
