@@ -340,7 +340,7 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 **Admin** (admin session cookie)
 
 - `/api/admin-auth/*`: Better Auth sign-in, sign-out and session
-- `GET /admin/me`, `GET /admin/analytics/summary`, `GET /admin/analytics/daily?days=7|30|90`
+- `GET /admin/me`, `GET /admin/analytics/summary`, `GET /admin/analytics/daily?days=7|30|90`, `GET /admin/analytics/buyers-vs-price?period=&oneTimeOnly=` (settled buys over the BTC/LKR line)
 - `GET /admin/transactions`, `GET /admin/members` (paged, filtered, searchable)
 - `GET /admin/admins`, `POST /admin/admins`
 - `GET /admin/bank-reviews`, `GET /admin/bank-reviews/pending-count`, `GET /admin/bank-reviews/:id/statement`,

@@ -8,7 +8,7 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ### New
 
-- **Buyers vs price for the admin dashboard**: `GET /admin/analytics/buyers-vs-price?period=dip|24h|7d|30d|3m|1y|all&oneTimeOnly=` returns the BTC/LKR line from `exchange_rate_log` with each member's buys over it (grouped per member per time bucket, so long periods stay bounded), a top-buyers list and totals. Admin session only; only the handle, avatar seed and amounts leave the database. Cached 20 s in Redis. `dip` starts at the highest price of the last 7 days
+- **Buyers vs price for the admin dashboard**: `GET /admin/analytics/buyers-vs-price?period=dip|24h|7d|30d|3m|1y|all&oneTimeOnly=` returns the BTC/LKR line from `exchange_rate_log` with each member's settled buys over it (grouped per member per time bucket, so long periods stay bounded), a top-buyers list and totals. Admin session only; only the handle, avatar seed and amounts leave the database. Cached 20 s in Redis. `dip` starts at the highest price of the last 7 days
 
 ## [2.3.0] - 2026-12-04
 

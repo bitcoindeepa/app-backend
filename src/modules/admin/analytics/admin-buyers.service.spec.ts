@@ -1,4 +1,4 @@
-import { AdminBuyersService } from './admin-buyers.service';
+import { AdminBuyersService, bucketSql } from './admin-buyers.service';
 import { PERIOD_CONFIG, priceChangePct } from './buyers-vs-price.periods';
 
 const rows = (r: unknown[]) => Promise.resolve({ rows: r });
@@ -105,6 +105,30 @@ describe('AdminBuyersService', () => {
     ).toBe(false);
   });
 
+  it('counts only settled SUCCESS payments, in every buy query', async () => {
+    const { service, raw } = setup();
+    await service.buyersVsPrice('7d', false);
+    const buyQueries = raw.mock.calls
+      .map(([sql]) => String(sql))
+      .filter((sql) => sql.includes('"transaction" t'));
+    expect(buyQueries).toHaveLength(3);
+    for (const sql of buyQueries) {
+      expect(sql).toContain("t.status = 'SUCCESS' and t.settled");
+    }
+  });
+
+  it('weighs the price over priced payments only and skips unpriced buckets', async () => {
+    const { service, raw } = setup();
+    await service.buyersVsPrice('7d', false);
+    const sql = raw.mock.calls
+      .map(([q]) => String(q))
+      .find((q) => q.includes('group by 1, u.id'))!;
+    expect(
+      sql.match(/filter \(where t\.btc_price_at_purchase is not null\)/g),
+    ).toHaveLength(2);
+    expect(sql).toContain('having count(t.btc_price_at_purchase) > 0');
+  });
+
   it('serves a cached answer without touching the database', async () => {
     const cached = { period: '30d' };
     const { service, raw, redis } = setup(cached);
@@ -120,6 +144,19 @@ describe('AdminBuyersService', () => {
       'admin:buyers-vs-price:1y:1',
       expect.anything(),
       { ttl: 20 },
+    );
+  });
+});
+
+describe('bucketSql', () => {
+  it('starts day buckets at midnight in Sri Lanka', () => {
+    expect(bucketSql('t.created_at', 86400)).toBe(
+      "extract(epoch from date_trunc('day', t.created_at at time zone 'Asia/Colombo') at time zone 'Asia/Colombo') * 1000",
+    );
+  });
+  it('keeps shorter buckets as epoch multiples', () => {
+    expect(bucketSql('created_at', 900)).toBe(
+      'floor(extract(epoch from created_at) / 900) * 900 * 1000',
     );
   });
 });

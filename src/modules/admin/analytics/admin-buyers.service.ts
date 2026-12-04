@@ -50,6 +50,28 @@ export interface BuyersVsPrice {
 
 type Row = Record<string, string | number | null>;
 
+const TZ = 'Asia/Colombo';
+
+/**
+ * SQL for the ms epoch of the bucket `column` falls in. Day-sized buckets
+ * start at midnight in Sri Lanka, like the rest of admin analytics; shorter
+ * ones are plain epoch multiples. `seconds` comes from PERIOD_CONFIG (a
+ * constant), never from the request.
+ */
+export function bucketSql(column: string, seconds: number): string {
+  if (seconds >= 86_400 && seconds % 86_400 === 0) {
+    return `extract(epoch from date_trunc('day', ${column} at time zone '${TZ}') at time zone '${TZ}') * 1000`;
+  }
+  return `floor(extract(epoch from ${column}) / ${seconds}) * ${seconds} * 1000`;
+}
+
+/**
+ * Payments that count as bought: SUCCESS and settled, as in
+ * AdminAnalyticsService. Unsettled ones (held, stopped, or never listed by
+ * PayHere, the replay case) would otherwise show up as buyers.
+ */
+const BOUGHT = `t.status = 'SUCCESS' and t.settled`;
+
 /**
  * Who bought, how much and at what price, over the BTC/LKR line. Admin-only
  * (the controller's guard); the member's handle and avatar seed are all that
@@ -105,32 +127,39 @@ export class AdminBuyersService {
 
     const [priceRes, buyRes, topRes, statRes] = await Promise.all([
       this.knex.raw<{ rows: Row[] }>(
-        `select floor(extract(epoch from created_at) / :pb) * :pb * 1000 as t,
+        `select ${bucketSql('created_at', cfg.priceBucket)} as t,
                 round(avg(btc_lkr)) as lkr
          from exchange_rate_log
          where created_at >= :since
          group by 1 order by 1`,
-        { pb: cfg.priceBucket, since },
+        { since },
       ),
       this.knex.raw<{ rows: Row[] }>(
-        `select floor(extract(epoch from t.created_at) / :bb) * :bb * 1000 as t,
+        // Weighted price over the priced payments only (btc_price_at_purchase
+        // is NULL until the backfill cron prices one); a bucket with none
+        // priced yet has no price to plot, so it is left out of the chart
+        // (it still counts in top and stats)
+        `select ${bucketSql('t.created_at', cfg.buyBucket)} as t,
                 cast(u.id as text) as member_id, ${handle} as handle, ${seed} as seed,
                 sum(t.gross_amount) as lkr, sum(t.satoshis_purchased) as sats,
                 sum(t.gross_amount * t.btc_price_at_purchase)
-                  / nullif(sum(t.gross_amount), 0) as price,
+                    filter (where t.btc_price_at_purchase is not null)
+                  / nullif(sum(t.gross_amount)
+                    filter (where t.btc_price_at_purchase is not null), 0) as price,
                 count(*) as n
          from "transaction" t join "user" u on u.id = t.user_id
-         where t.status = 'SUCCESS' and t.created_at >= :since ${kindFilter}
+         where ${BOUGHT} and t.created_at >= :since ${kindFilter}
          group by 1, u.id, 3, 4
+         having count(t.btc_price_at_purchase) > 0
          order by lkr desc limit :max`,
-        { bb: cfg.buyBucket, since, max: MAX_BUYS },
+        { since, max: MAX_BUYS },
       ),
       this.knex.raw<{ rows: Row[] }>(
         `select cast(u.id as text) as member_id, ${handle} as handle, ${seed} as seed,
                 sum(t.gross_amount) as lkr, sum(t.satoshis_purchased) as sats,
                 count(*) as n
          from "transaction" t join "user" u on u.id = t.user_id
-         where t.status = 'SUCCESS' and t.created_at >= :since ${kindFilter}
+         where ${BOUGHT} and t.created_at >= :since ${kindFilter}
          group by u.id, 2, 3
          order by lkr desc limit :top`,
         { since, top: MAX_TOP },
@@ -140,7 +169,7 @@ export class AdminBuyersService {
                 coalesce(sum(t.gross_amount), 0) as lkr,
                 coalesce(sum(t.satoshis_purchased), 0) as sats
          from "transaction" t
-         where t.status = 'SUCCESS' and t.created_at >= :since ${kindFilter}`,
+         where ${BOUGHT} and t.created_at >= :since ${kindFilter}`,
         { since },
       ),
     ]);
@@ -165,7 +194,7 @@ export class AdminBuyersService {
           avatarSeed: String(r.seed),
           lkr: toApiNumber(r.lkr as string),
           sats: toApiNumber(r.sats as string),
-          priceLkr: Math.round(Number(r.price ?? 0)),
+          priceLkr: Math.round(Number(r.price)),
           count: Number(r.n),
         }))
         .sort((a, b) => a.t - b.t),
