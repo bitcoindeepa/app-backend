@@ -285,6 +285,17 @@ class EnvironmentVariables {
   @Min(1)
   BITCOINDEEPA_TIMEOUT?: number;
 
+  // Telegram IDs of Bitcoin Deepa's own bot wallets, for the admin
+  // dashboard's liquidity widget (GET /admin/liquidity). Optional: a wallet
+  // without one shows as not configured.
+  @IsOptional()
+  @Matches(/^\d+$/)
+  BITCOINDEEPA_TG_ID_DCA?: string;
+
+  @IsOptional()
+  @Matches(/^\d+$/)
+  BITCOINDEEPA_TG_ID_CEYLONCASH_MULTISIG?: string;
+
   // BitcoinDeepa bot wallet API (Ed25519-signed). Required in production:
   // without them every payout stops (HMAC is gone, there is no fallback).
   // A key that is set must parse as Ed25519 in any environment.
