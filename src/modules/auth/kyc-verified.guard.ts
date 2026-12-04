@@ -4,30 +4,22 @@ import {
   ExecutionContext,
   ForbiddenException,
 } from '@nestjs/common';
-import { Reflector } from '@nestjs/core';
 import { UserService } from '../user/user.service';
 import { JwtPayload } from './auth.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
 
+/**
+ * Lets the request through only when the member's KYC is APPROVED. It always
+ * checks wherever it is applied (handler or controller): there is no
+ * separate opt-in decorator that could be forgotten and silently turn the
+ * check off (#128). Apply it after ConditionalAuthGuard.
+ */
 @Injectable()
 export class KycVerifiedGuard implements CanActivate {
-  constructor(
-    private userService: UserService,
-    private reflector: Reflector,
-  ) {}
+  constructor(private userService: UserService) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    // Check if KYC verification is required for this endpoint
-    const requireKyc = this.reflector.get<boolean>(
-      'requireKyc',
-      context.getHandler(),
-    );
-    if (!requireKyc) {
-      return true;
-    }
-
-    const request = context.switchToHttp().getRequest();
-    const user: JwtPayload = request.user;
+    const { user } = context.switchToHttp().getRequest<{ user?: JwtPayload }>();
 
     if (!user) {
       throw new ForbiddenException('User not authenticated');

@@ -131,4 +131,39 @@ describe('DiditService', () => {
       expect(status(err)).toBe(500);
     });
   });
+
+  describe('timeouts (#99)', () => {
+    const timeout = () =>
+      Promise.reject(
+        new DOMException(
+          'The operation was aborted due to timeout',
+          'TimeoutError',
+        ),
+      );
+
+    it('gives every call a timeout signal', async () => {
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(Response.json({ session_id: 's1' })),
+      );
+      const service = makeService();
+      await service.createVerificationSession('1');
+      await service.getSession('s1');
+      for (const call of fetchSpy.mock.calls) {
+        expect((call[1] as RequestInit).signal).toBeInstanceOf(AbortSignal);
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('answers 503 when Didit does not answer in time', async () => {
+      fetchSpy.mockImplementation(timeout);
+      const service = makeService();
+      for (const call of [
+        () => service.createVerificationSession('1'),
+        () => service.getSession('s1'),
+      ]) {
+        const err = await call().catch((e: unknown) => e);
+        expect(status(err)).toBe(HttpStatus.SERVICE_UNAVAILABLE);
+      }
+    });
+  });
 });
