@@ -2,6 +2,7 @@ import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { AdminSessionGuard } from '../auth/admin-session.guard';
 import { AdminAnalyticsService } from './admin-analytics.service';
 import { AdminBuyersService } from './admin-buyers.service';
+import { AdminPriceService } from './admin-price.service';
 import {
   BuyersVsPriceQueryDto,
   DailyAnalyticsQueryDto,
@@ -13,6 +14,7 @@ export class AdminAnalyticsController {
   constructor(
     private readonly analytics: AdminAnalyticsService,
     private readonly buyers: AdminBuyersService,
+    private readonly prices: AdminPriceService,
   ) {}
 
   @Get('summary')
@@ -23,6 +25,18 @@ export class AdminAnalyticsController {
   @Get('daily')
   daily(@Query() { days }: DailyAnalyticsQueryDto) {
     return this.analytics.daily(days);
+  }
+
+  /** KYC funnel, active plans and sell orders by status */
+  @Get('breakdowns')
+  breakdowns(@Query() { days }: DailyAnalyticsQueryDto) {
+    return this.analytics.breakdowns(days);
+  }
+
+  /** Live BTC/LKR and the buy and sell fees */
+  @Get('price')
+  price() {
+    return this.prices.price();
   }
 
   @Get('buyers-vs-price')
