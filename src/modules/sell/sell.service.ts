@@ -7,6 +7,7 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { sellBankChargeLkr, sellFeeBasisPoints } from '../../common/sell-fees';
 import {
   LKR_DP,
   ROUND_DOWN,
@@ -340,13 +341,12 @@ export class SellService {
   }
 
   private static feeBasisPoints(): number {
-    return parseInt(process.env.BITCOINDEEPA_SELL_FEE_BASIS_POINTS || '0', 10);
+    return sellFeeBasisPoints();
   }
 
   /** Flat LKR bank transfer charge per sale (default 30; 0 must be explicit) */
   private static bankChargeLkr(): number {
-    const raw = process.env.SELL_BANK_CHARGE_LKR;
-    return raw === undefined || raw.trim() === '' ? 30 : Number(raw);
+    return sellBankChargeLkr();
   }
 
   private static quoteTtlSeconds(): number {
