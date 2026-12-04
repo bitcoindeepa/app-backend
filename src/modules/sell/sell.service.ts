@@ -89,6 +89,8 @@ const DECLINED_REASON = 'Declined by the user';
 
 /** An order read syncs with the bot at most once per this many seconds */
 const READ_SYNC_SECONDS = 3;
+/** A refund waiting this long for bot approval is reported (once a day), like settlement's */
+const REFUND_APPROVAL_OVERDUE_HOURS = 25;
 
 /**
  * "The next payout attempt is due": attempts left, and 2^n minutes have
@@ -126,6 +128,8 @@ export interface SellOrderRow {
   ceypay_payment_id: string | null;
   bot_collect_id: string | null;
   bot_payment_hash: string | null;
+  /** A refund waiting for approval in the bot (202): the send to follow */
+  refund_send_id: string | null;
   collect_expires_at: Date | null;
   collect_state: CollectState | null;
   bank_ref: string | null;
@@ -1122,30 +1126,49 @@ export class SellService {
       result.success ||
       ('already_completed' in result && result.already_completed)
     ) {
-      await this.setStatus(this.knex, order.id, [SellStatus.REFUNDING], {
-        status: SellStatus.REFUNDED,
-        refunded: true,
-        failure_reason: reason,
-      });
-      await this.telegramLogger.notifyUser(
-        order.user_id,
-        `↩️ <b>Sale cancelled</b>\nWe couldn't pay out ${order.amount_lkr} LKR, so ${toApiNumber(order.sats).toLocaleString('en-US')} sats were returned to your wallet.`,
+      await this.markRefunded(order.id, reason);
+      return true;
+    }
+
+    // Above the bot's approval threshold: the refund waits for a human in
+    // Telegram. The order stays REFUNDING with the send's id, and
+    // syncRefundApproval follows it (#114).
+    const approvalId =
+      'awaiting_approval_id' in result
+        ? result.awaiting_approval_id
+        : undefined;
+    if (approvalId) {
+      const stored = await this.setStatus(
+        this.knex,
+        order.id,
+        [SellStatus.REFUNDING],
+        { refund_send_id: approvalId },
+      );
+      if (!stored) {
+        // The order left REFUNDING meanwhile: nothing will follow this send
+        this.logger.error(
+          `Sell ${order.id}: refund ${approvalId} awaits bot approval, but the order is no longer REFUNDING`,
+        );
+        await this.telegramLogger.logAlert(
+          'Sell',
+          `Sell order ${order.id}: the refund of ${order.sats} sats to #UID${order.user_id} is waiting for approval in the bot ` +
+            `(transaction ${approvalId}), but the order is no longer REFUNDING, so nothing follows it. ` +
+            `Check the order and the bot ledger for memo sell-refund:${order.id} before approving.`,
+          { level: 'stopped', title: 'refund approval not followed' },
+        );
+        return true;
+      }
+      await this.telegramLogger.logAlert(
+        'Sell',
+        `Sell order ${order.id}: payout failed (${reason}); the refund of ${order.sats} sats to #UID${order.user_id} ` +
+          `is waiting for approval in the bot (transaction ${approvalId}). Approve it there: the order follows it and completes the refund.`,
+        { level: 'waiting', title: 'refund waiting for bot approval' },
       );
       return true;
     }
 
     const unknown = 'outcome_unknown' in result && result.outcome_unknown;
-    // Above the bot's approval threshold: the refund waits for a human in
-    // Telegram. Sell has no approval polling, so a person follows it up.
-    const approvalId =
-      'awaiting_approval_id' in result
-        ? result.awaiting_approval_id
-        : undefined;
-    const outcome = approvalId
-      ? `awaiting bot approval (transaction ${approvalId})`
-      : unknown
-        ? 'outcome unknown'
-        : 'failed';
+    const outcome = unknown ? 'outcome unknown' : 'failed';
     await this.setStatus(this.knex, order.id, [SellStatus.REFUNDING], {
       status: SellStatus.NEEDS_REVIEW,
       failure_reason: `Refund ${outcome} (${result.message ?? ''}) after: ${reason}`,
@@ -1153,10 +1176,95 @@ export class SellService {
     await this.telegramLogger.logAlert(
       'Sell',
       `Sell order ${order.id}: payout failed (${reason}) and refunding ${order.sats} sats to #UID${order.user_id} ` +
-        `${approvalId ? `is waiting for approval in the bot (transaction ${approvalId}) - approve it, then mark the order refunded` : unknown ? 'timed out' : `failed: ${result.message}`}. ` +
+        `${unknown ? 'timed out' : `failed: ${result.message}`}. ` +
         `Check the bot ledger for memo sell-refund:${order.id}.`,
     );
     return true;
+  }
+
+  /** REFUNDING -> REFUNDED and tell the member. Only the instance that made the change notifies. */
+  private async markRefunded(id: string, reason: string): Promise<boolean> {
+    const row = await this.setStatus(this.knex, id, [SellStatus.REFUNDING], {
+      status: SellStatus.REFUNDED,
+      refunded: true,
+      failure_reason: reason,
+    });
+    if (!row) return false;
+    await this.telegramLogger.notifyUser(
+      row.user_id,
+      `↩️ <b>Sale cancelled</b>\nWe couldn't pay out ${row.amount_lkr} LKR, so ${toApiNumber(row.sats).toLocaleString('en-US')} sats were returned to your wallet.`,
+    );
+    return true;
+  }
+
+  /**
+   * Follow a refund waiting for approval in the bot (REFUNDING with a
+   * refund_send_id): executed -> REFUNDED; rejected, expired or unknown to
+   * the bot -> NEEDS_REVIEW (nothing was returned). Anything else: still
+   * waiting; reported once a day after REFUND_APPROVAL_OVERDUE_HOURS.
+   * Never touches updated_at while waiting: the overdue check counts from it.
+   */
+  async syncRefundApproval(row: SellOrderRow): Promise<void> {
+    if (row.status !== SellStatus.REFUNDING || !row.refund_send_id) return;
+    const sendId = row.refund_send_id;
+    const reason = row.failure_reason ?? 'Bank transfer failed';
+    const status = await this.bitcoinDeepa.getSendStatus(sendId);
+
+    if (status !== null && status !== 'NOT_FOUND') {
+      if (status.status === 'executed') {
+        if (await this.markRefunded(row.id, reason)) {
+          this.logger.log(
+            `Sell ${row.id}: approved refund ${sendId} executed, ${row.sats} sats returned`,
+          );
+        }
+        return;
+      }
+      if (status.status !== 'rejected' && status.status !== 'expired') {
+        return this.alertIfRefundOverdue(row); // pending / approved / in_flight
+      }
+    } else if (status === null) {
+      return this.alertIfRefundOverdue(row); // unreadable now: next minute
+    }
+
+    // rejected, expired, or the bot doesn't know it: nothing was returned
+    const outcome =
+      status === 'NOT_FOUND' ? 'unknown to the bot' : status.status;
+    const parked = await this.setStatus(
+      this.knex,
+      row.id,
+      [SellStatus.REFUNDING],
+      {
+        status: SellStatus.NEEDS_REVIEW,
+        failure_reason: `Refund approval ${sendId} ${outcome} after: ${reason}`,
+      },
+    );
+    if (!parked) return;
+    await this.telegramLogger.logAlert(
+      'Sell',
+      `Sell order ${row.id}: the refund of ${row.sats} sats to #UID${row.user_id} (bot transaction ${sendId}) was ${outcome}. ` +
+        `The member's sats are still with us: check the bot ledger for memo sell-refund:${row.id}, then return them.`,
+      { level: 'stopped', title: `refund approval ${outcome}` },
+    );
+  }
+
+  private async alertIfRefundOverdue(row: SellOrderRow): Promise<void> {
+    const waitedMs = Date.now() - new Date(row.updated_at).getTime();
+    if (waitedMs < REFUND_APPROVAL_OVERDUE_HOURS * 60 * 60_000) return;
+    if (
+      await this.redisService.setIfAbsent(
+        `dca:alert:sell-refund-overdue:${row.id}`,
+        24 * 60 * 60,
+      )
+    ) {
+      await this.telegramLogger
+        .logAlert(
+          'Sell',
+          `Sell order ${row.id}: the refund of ${row.sats} sats to #UID${row.user_id} has waited over ${REFUND_APPROVAL_OVERDUE_HOURS}h ` +
+            `for approval in the bot (transaction ${row.refund_send_id}). Check it there. Reported once a day.`,
+          { level: 'waiting', title: 'refund approval not final' },
+        )
+        .catch(() => undefined);
+    }
   }
 
   private async notifyCompleted(order: SellOrderRow) {
@@ -1237,7 +1345,11 @@ export class SellService {
       ],
       [
         SellStatus.REFUNDING,
-        (q) => void q.whereRaw("updated_at <= now() - interval '5 minutes'"),
+        // A refund waiting for bot approval isn't stuck: syncRefundApproval follows it
+        (q) =>
+          void q
+            .whereNull('refund_send_id')
+            .whereRaw("updated_at <= now() - interval '5 minutes'"),
         (row) => `memo sell-refund:${row.id}`,
       ],
     ];
