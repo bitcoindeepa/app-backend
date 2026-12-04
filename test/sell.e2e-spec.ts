@@ -713,7 +713,7 @@ describe('Sell flow (e2e)', () => {
           expect(ctx.p2pBot.request).toHaveBeenCalledWith(
             'POST',
             '/api/v1/p2p/collect/col-test-1/approve',
-            { kind: 'user', telegramId: USER },
+            { kind: 'user', userId: USER },
             {},
           );
         });

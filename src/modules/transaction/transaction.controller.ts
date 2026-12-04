@@ -222,7 +222,7 @@ export class TransactionController {
     const offsetNum = parseIntParam(offset, 0, 0, Number.MAX_SAFE_INTEGER);
 
     const history = await this.bitcoinDeepaService.getUserTransactions(
-      Number(user.id),
+      user.id,
       limitNum,
       offsetNum,
     );

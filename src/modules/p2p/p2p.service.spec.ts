@@ -1,3 +1,4 @@
+import { accountIdForTelegramId } from '../user/member-id';
 import { HttpException } from '@nestjs/common';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
 import { LOGIN_INIT_TIMEOUT_MS, P2pService } from './p2p.service';
@@ -10,7 +11,7 @@ import type { BitcoinPriceService } from '../bitcoin-price/bitcoin-price.service
 /** Login only: the fresh Telegram credential for /api/v1/init */
 const credential = { kind: 'initData' as const, value: 'init' };
 /** Every other call: our session names the user (X-BDB-User, V2) */
-const asUser = { kind: 'user' as const, telegramId: '42' };
+const asUser = { kind: 'user' as const, userId: '42' };
 
 async function errorOf(
   p: Promise<unknown>,
@@ -171,6 +172,7 @@ describe('P2pService', () => {
         status: 200,
         body: {
           telegram_id: 7,
+          account_id: accountIdForTelegramId('7'),
           username: 'nimal',
           name: 'Nimal S.',
           avatar_seed: 'abc',
@@ -190,6 +192,16 @@ describe('P2pService', () => {
       expect(
         await errorOf(service.resolveRecipient('42', { to: 'me_me' })),
       ).toMatchObject({ status: 400, body: { code: 'cannot_send_to_self' } });
+    });
+
+    it('404 for a member without Telegram (sends name recipients by Telegram ID)', async () => {
+      users.getUserByUsername.mockResolvedValue({
+        id: '0b7f3c1e-4a2d-4c8e-9f10-2a3b4c5d6e7f',
+        first_name: 'App',
+      });
+      expect(
+        await errorOf(service.resolveRecipient('42', { to: 'app_only' })),
+      ).toMatchObject({ status: 404, body: { code: 'recipient_not_found' } });
     });
   });
 
