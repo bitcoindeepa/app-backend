@@ -57,6 +57,7 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
       status: 'Approved',
       url: null,
       verifiedName: 'Amal Perera',
+      documentExpiresOn: '2030-04-01',
     }),
   };
   const controller = new DiditController(
@@ -154,7 +155,11 @@ describe('DiditController webhook', () => {
         status: 'Approved',
         decision: {
           id_verifications: [
-            { full_name: 'Freja Nielsen', status: 'Approved' },
+            {
+              full_name: 'Freja Nielsen',
+              status: 'Approved',
+              expiration_date: '2031-06-02',
+            },
           ],
         },
       });
@@ -163,8 +168,38 @@ describe('DiditController webhook', () => {
         kyc_verified_at: expect.any(Date),
         kyc_rejection_reason: null,
         kyc_full_name: 'Freja Nielsen',
+        kyc_document_expires_on: '2031-06-02',
       });
       expect(didit.getSession).not.toHaveBeenCalled();
+    });
+
+    it('fetches the document expiry from Didit when the webhook has none', async () => {
+      const { controller, userService, didit } = setup();
+      await call(controller, {
+        session_id: 's1',
+        status: 'Approved',
+        decision: { id_verifications: [{ full_name: 'Freja Nielsen' }] },
+      });
+      expect(didit.getSession).toHaveBeenCalledWith('s1');
+      expect(userService.updateKycStatus).toHaveBeenCalledWith(
+        'u1',
+        expect.objectContaining({
+          kyc_full_name: 'Freja Nielsen',
+          kyc_document_expires_on: '2030-04-01',
+        }),
+      );
+    });
+
+    it('clears the document expiry when KYC is no longer approved', async () => {
+      const { controller, userService } = setup(SECRET, KycStatus.APPROVED);
+      await call(controller, { session_id: 's1', status: 'Kyc Expired' });
+      expect(userService.updateKycStatus).toHaveBeenCalledWith(
+        'u1',
+        expect.objectContaining({
+          kyc_status: KycStatus.KYC_EXPIRED,
+          kyc_document_expires_on: null,
+        }),
+      );
     });
 
     it('fetches the verified name from Didit when the webhook has none', async () => {

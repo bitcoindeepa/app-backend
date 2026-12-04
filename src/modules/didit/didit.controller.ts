@@ -16,6 +16,7 @@ import { RedisService } from '../redis/redis.service';
 import { WebhookDto } from './dto/webhook.dto';
 import { DiditService } from './didit.service';
 import { verifiedNameFrom } from './verified-name.util';
+import { documentExpiryFrom } from './document-expiry.util';
 import * as crypto from 'crypto';
 
 const MAX_WEBHOOK_AGE_SECONDS = 300;
@@ -96,7 +97,7 @@ export class DiditController {
 
       await this.userService.applyDiditResult(user.id, user.kyc_status, {
         ...webhookData,
-        verifiedName: await this.verifiedName(webhookData),
+        ...(await this.approvalDetails(webhookData)),
       });
       return { success: true };
     } catch (error) {
@@ -114,18 +115,33 @@ export class DiditController {
   }
 
   /**
-   * The name on the ID, for approvals: from the webhook's decision, else
-   * from Didit's API. Missing is not fatal: bank account submission fetches
-   * it again before it is needed.
+   * The name on the ID and when the document expires, for approvals: from
+   * the webhook's decision, else from Didit's API. Missing is not fatal: bank
+   * account submission fetches the name again before it is needed, and a
+   * member without an expiry date just gets no reminder before it.
    */
-  private async verifiedName(webhook: WebhookDto): Promise<string | null> {
-    if (webhook.status !== 'Approved') return null;
-    const fromWebhook = verifiedNameFrom(webhook.decision);
-    if (fromWebhook) return fromWebhook;
+  private async approvalDetails(webhook: WebhookDto): Promise<{
+    verifiedName: string | null;
+    documentExpiresOn: string | null;
+  }> {
+    if (webhook.status !== 'Approved') {
+      return { verifiedName: null, documentExpiresOn: null };
+    }
+    const fromWebhook = {
+      verifiedName: verifiedNameFrom(webhook.decision),
+      documentExpiresOn: documentExpiryFrom(webhook.decision),
+    };
+    if (fromWebhook.verifiedName && fromWebhook.documentExpiresOn) {
+      return fromWebhook;
+    }
     const session = await this.diditService
       .getSession(webhook.session_id)
       .catch(() => null);
-    return session?.verifiedName ?? null;
+    return {
+      verifiedName: fromWebhook.verifiedName ?? session?.verifiedName ?? null,
+      documentExpiresOn:
+        fromWebhook.documentExpiresOn ?? session?.documentExpiresOn ?? null,
+    };
   }
 
   /**

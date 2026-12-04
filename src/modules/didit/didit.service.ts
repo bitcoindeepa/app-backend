@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { CreateSessionResponse } from './dto/create-session.dto';
 import { DiditStatusType } from '../user/enums/kyc-status.enum';
 import { verifiedNameFrom } from './verified-name.util';
+import { documentExpiryFrom } from './document-expiry.util';
 import { DIDIT_TIMEOUT_MS, isTimeoutError } from '../../common/http-timeout';
 
 export interface DiditSession {
@@ -10,6 +11,8 @@ export interface DiditSession {
   url: string | null;
   /** Name read from the member's ID, once Didit has one */
   verifiedName: string | null;
+  /** When the verified ID document expires (YYYY-MM-DD), once Didit has read it */
+  documentExpiresOn: string | null;
 }
 
 @Injectable()
@@ -98,7 +101,7 @@ export class DiditService {
     }
   }
 
-  /** Status, resume URL and verified name of a session, or null if Didit doesn't know it. */
+  /** Status, resume URL, verified name and document expiry of a session, or null if Didit doesn't know it. */
   async getSession(sessionId: string): Promise<DiditSession | null> {
     const result = await this.getDecision(sessionId);
     if (!result) return null;
@@ -109,6 +112,7 @@ export class DiditService {
         (result.url as string | undefined) ??
         null,
       verifiedName: verifiedNameFrom(result),
+      documentExpiresOn: documentExpiryFrom(result),
     };
   }
 
