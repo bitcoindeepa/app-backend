@@ -556,6 +556,89 @@ describe('One-time buy (e2e)', () => {
     });
   });
 
+  describe('pending buys in history', () => {
+    const list = (query = '') =>
+      http().get(`/transaction/list?limit=10${query}`).set(auth()).expect(200);
+
+    it('lists an unpaid checkout only when asked, until its payment is recorded', async () => {
+      // Cached before the checkout exists: creating it must clear that page
+      expect((await list('&include_pending=true')).body.total_count).toBe(0);
+      const { order_id, amount } = await newBuy(10000);
+
+      const pending = await list('&include_pending=true');
+      expect(pending.body.total_count).toBe(1);
+      expect(pending.body.transactions).toEqual([
+        {
+          type: 'PENDING_BUY',
+          created_at: expect.any(String),
+          buy_order: expect.objectContaining({
+            order_id,
+            amount_lkr: 10000,
+            currency: 'LKR',
+            status: 'AWAITING_PAYMENT',
+            payhere_pay_id: null,
+            satoshis: null,
+            settled: false,
+            expires_at: expect.any(String),
+          }),
+        },
+      ]);
+      // Builds that don't know the item type never get one
+      expect((await list()).body.total_count).toBe(0);
+
+      await notify({
+        order_id,
+        payment_id: 'B1',
+        payhere_amount: amount,
+      }).expect(200);
+      const paid = await list('&include_pending=true');
+      expect(paid.body.total_count).toBe(1);
+      expect(paid.body.transactions[0]).toMatchObject({
+        type: 'BUY',
+        payhere_pay_id: 'B1',
+        kind: 'ONE_TIME',
+      });
+    });
+
+    it('drops a checkout once it expires or its payment is recorded', async () => {
+      const expired = await newBuy(1000);
+      await ctx
+        .knex('buy_order')
+        .where({ order_id: expired.order_id })
+        .update({ expires_at: ctx.knex.raw("now() - interval '1 minute'") });
+      const paid = await newBuy(1500);
+      await notify({
+        order_id: paid.order_id,
+        payment_id: 'B2',
+        payhere_amount: paid.amount,
+      }).expect(200);
+      const open = await newBuy(2000);
+      // Another member's checkout is never listed
+      await ctx.knex('buy_order').insert({
+        order_id: '00000000-0000-4000-8000-000000000001',
+        user_id: OTHER_USER,
+        kind: 'ONE_TIME',
+        amount: 3000,
+        currency: 'LKR',
+        expires_at: ctx.knex.raw("now() + interval '30 minutes'"),
+      });
+
+      const res = await http()
+        .get('/transaction/list?limit=10&include_pending=true')
+        .set(auth())
+        .expect(200);
+      const items = res.body.transactions as {
+        type: string;
+        payhere_pay_id?: string;
+        buy_order?: { order_id: string };
+      }[];
+      expect(
+        items.map((i) => i.buy_order?.order_id ?? i.payhere_pay_id),
+      ).toEqual([open.order_id, 'B2']);
+      expect(items.map((i) => i.type)).toEqual(['PENDING_BUY', 'BUY']);
+    });
+  });
+
   describe('bot history', () => {
     const botRow = (
       id: number,
