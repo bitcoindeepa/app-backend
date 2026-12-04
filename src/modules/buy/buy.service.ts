@@ -15,6 +15,13 @@ import { UserService } from '../user/user.service';
 import { PayHereService } from '../payhere/payhere.service';
 import { BitcoinPriceService } from '../bitcoin-price/bitcoin-price.service';
 import type { Status } from '../transaction/transaction.service';
+import { RedisService } from '../redis/redis.service';
+import { CacheKeys } from '../redis/utils/cache-keys.util';
+import {
+  unpaidBuyOrderView,
+  type BuyOrderView,
+  type PendingBuyOrderRow,
+} from './buy-order-view';
 import { computeBuyFees } from '../../common/buy-fees';
 import {
   buyLimits,
@@ -24,23 +31,7 @@ import {
 
 const CURRENCY = 'LKR';
 
-export type BuyOrderStatus = 'AWAITING_PAYMENT' | Status;
-
-export interface BuyOrderView {
-  order_id: string;
-  amount_lkr: number;
-  currency: string;
-  created_at: Date;
-  /** AWAITING_PAYMENT until PayHere notifies us */
-  status: BuyOrderStatus;
-  payhere_pay_id: string | null;
-  satoshis: number | null;
-  settled: boolean;
-  /** Paid, but held for a manual check before the sats are sent */
-  held: boolean;
-  /** Until then the checkout can be paid */
-  expires_at: Date;
-}
+export type { BuyOrderStatus, BuyOrderView } from './buy-order-view';
 
 @Injectable()
 export class BuyService {
@@ -51,6 +42,7 @@ export class BuyService {
     private readonly userService: UserService,
     private readonly payHereService: PayHereService,
     private readonly bitcoinPriceService: BitcoinPriceService,
+    private readonly redisService: RedisService,
   ) {}
 
   private get knex(): Knex {
@@ -127,6 +119,10 @@ export class BuyService {
         ]),
       });
     });
+    // History lists unpaid checkouts (include_pending): show this one now
+    await this.redisService.delByPattern(
+      CacheKeys.patterns.userTransactionLists(userId),
+    );
 
     const link = this.payHereService.getLink({
       user_id: userId,
@@ -200,15 +196,9 @@ export class BuyService {
 
   /** A one-time order of this user, with its payment's progress. */
   async getOrder(userId: string, orderId: string): Promise<BuyOrderView> {
-    const order = await this.knex<{
-      order_id: string;
-      user_id: string;
-      kind: string;
-      amount: string;
-      currency: string;
-      created_at: Date;
-      expires_at: Date;
-    }>('buy_order')
+    const order = await this.knex<
+      PendingBuyOrderRow & { user_id: string; kind: string }
+    >('buy_order')
       .select('order_id', 'amount', 'currency', 'created_at', 'expires_at')
       .where({ order_id: orderId, user_id: userId, kind: 'ONE_TIME' })
       .first();
@@ -234,18 +224,15 @@ export class BuyService {
       .orderBy('created_at', 'desc')
       .first();
 
+    if (!tx) return unpaidBuyOrderView(order);
     return {
-      order_id: order.order_id,
-      amount_lkr: toApiNumber(order.amount), // API serialization
-      currency: order.currency,
-      created_at: order.created_at,
-      status: tx?.status ?? 'AWAITING_PAYMENT',
-      payhere_pay_id: tx?.payhere_pay_id ?? null,
-      satoshis: toApiNumberOrNull(tx?.satoshis_purchased),
-      settled: tx?.settled ?? false,
+      ...unpaidBuyOrderView(order),
+      status: tx.status,
+      payhere_pay_id: tx.payhere_pay_id,
+      satoshis: toApiNumberOrNull(tx.satoshis_purchased),
+      settled: tx.settled,
       // The reason is for the team, not the member
-      held: !!tx?.hold_reason && !tx.settled,
-      expires_at: order.expires_at,
+      held: !!tx.hold_reason && !tx.settled,
     };
   }
 }
