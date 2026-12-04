@@ -1,6 +1,6 @@
 {
   "name": "bitcoindeepa-dca-tma-be",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "",
   "author": "",
   "private": true,
@@ -22,6 +22,7 @@
     "backfill:payhere-orders": "ts-node src/scripts/backfill-payhere-order-id.ts",
     "backfill:kyc-names": "ts-node src/scripts/backfill-kyc-names.ts",
     "backfill:kyc-document-expiry": "ts-node src/scripts/backfill-kyc-document-expiry.ts",
+    "backfill:ceypay-originators": "ts-node src/scripts/backfill-ceypay-originators.ts",
     "db:reset": "npm run migrate:rollback && npm run migrate && npm run seed",
     "admin:create": "ts-node src/scripts/create-admin.ts",
     "mcp:client:create": "ts-node src/scripts/create-mcp-client.ts",

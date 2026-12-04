@@ -9,6 +9,7 @@ import { TelegramLoggerModule } from '../telegram-logger/telegram-logger.module'
 import { BankAccountService } from './bank-account.service';
 import { BankAccountController } from './bank-account.controller';
 import { BankVerifiedGuard } from './guards/bank-verified.guard';
+import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
 
 /**
  * Users' payout bank accounts and their admin verification (statement in R2,
@@ -25,7 +26,7 @@ import { BankVerifiedGuard } from './guards/bank-verified.guard';
     TelegramLoggerModule,
   ],
   controllers: [BankAccountController],
-  providers: [BankAccountService, BankVerifiedGuard],
-  exports: [BankAccountService, BankVerifiedGuard],
+  providers: [BankAccountService, BankVerifiedGuard, CeyPayOriginatorService],
+  exports: [BankAccountService, BankVerifiedGuard, CeyPayOriginatorService],
 })
 export class BankAccountModule {}

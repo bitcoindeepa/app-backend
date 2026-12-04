@@ -103,6 +103,26 @@ export class DiditService {
 
   /** Status, resume URL, verified name and document expiry of a session, or null if Didit doesn't know it. */
   async getSession(sessionId: string): Promise<DiditSession | null> {
+    const result = await this.getDecision(sessionId);
+    if (!result) return null;
+    return {
+      status: (result.status as DiditStatusType | undefined) ?? null,
+      url:
+        (result.session_url as string | undefined) ??
+        (result.url as string | undefined) ??
+        null,
+      verifiedName: verifiedNameFrom(result),
+      documentExpiresOn: documentExpiryFrom(result),
+    };
+  }
+
+  /**
+   * The raw decision of a session (GET /v3/session/{id}/decision/), or null
+   * if Didit doesn't know it. Holds the ID details (`id_verifications[]`).
+   */
+  async getDecision(
+    sessionId: string,
+  ): Promise<Record<string, unknown> | null> {
     if (!this.apiKey) {
       throw new HttpException(
         'Didit API not configured',
@@ -138,13 +158,7 @@ export class DiditService {
         );
       }
 
-      const result = await response.json();
-      return {
-        status: result.status ?? null,
-        url: result.session_url ?? result.url ?? null,
-        verifiedName: verifiedNameFrom(result),
-        documentExpiresOn: documentExpiryFrom(result),
-      };
+      return (await response.json()) as Record<string, unknown>;
     } catch (error) {
       this.logger.error(`Error getting Didit session ${sessionId}:`, error);
       if (error instanceof HttpException) {
