@@ -21,8 +21,14 @@ export class CacheKeys {
     // /transaction/list. `history` (was `transactions`) since pages hold
     // BUY and SELL items: a new build never serves a page cached in the
     // old shape, and an old build never serves one in the new shape.
-    list: (userId: string, page: number, limit: number): string =>
-      `${CacheKeys.PREFIX}:history:user:${userId}:page:${page}:limit:${limit}`,
+    // `pending`: with the member's unpaid checkouts (`include_pending`)
+    list: (
+      userId: string,
+      page: number,
+      limit: number,
+      includePending = false,
+    ): string =>
+      `${CacheKeys.PREFIX}:history:user:${userId}:page:${page}:limit:${limit}${includePending ? ':pending' : ''}`,
     latest: (userId: string): string =>
       `${CacheKeys.PREFIX}:transaction:latest:user:${userId}`,
     dcaSummary: (userId: string): string =>
