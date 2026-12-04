@@ -16,6 +16,8 @@ export interface BuyOrderView {
   settled: boolean;
   /** Paid, but held for a manual check before the sats are sent */
   held: boolean;
+  /** A held buy we refunded in PayHere instead: its sats are never sent */
+  refunded: boolean;
   /** Until then the checkout can be paid */
   expires_at: Date;
 }
@@ -41,6 +43,7 @@ export function unpaidBuyOrderView(order: PendingBuyOrderRow): BuyOrderView {
     satoshis: null,
     settled: false,
     held: false,
+    refunded: false,
     expires_at: order.expires_at,
   };
 }

@@ -127,7 +127,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `DATABASE_URL` | Postgres connection string; used before the `PG_*` values |
 | `PG_HOST`, `PG_PORT`, `PG_DB`, `PG_USER`, `PG_PW` | Postgres connection as separate values |
 | `RUN_MIGRATIONS_ON_STARTUP` | Migrations run every time the app starts, in every environment; `false` turns that off (e.g. a local app pointed at a shared database) |
-| `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration |
+| `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration. It reads only `package`, `subscription`, `transaction`, `buy_order`, `sell_order`, `exchange_rate_log` and `user_public`; new tables need an explicit grant |
 | `REDIS_URL` | Redis connection string; without Redis, caching and rate limits are off |
 | `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DATABASE` | Redis as separate values |
 | `REDIS_TTL_DEFAULT` | Default cache lifetime in seconds (300) |
@@ -348,7 +348,11 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 **Health** (`/health`)
 
-- `GET /health`: memory, disk, database and Redis; `GET /health/simple`: a plain OK
+- `GET /health`: readiness. Database and Redis each answer within 3 s, else 503; for uptime monitoring
+- `GET /health/simple`: liveness, `{ "status": "ok" }` while the process serves HTTP (Railway and the Docker
+  `HEALTHCHECK` use it, so a short DB or Redis outage doesn't fail a deploy)
+- Both are public and return no internals: a dependency that is down shows only `"message": "unavailable"` (the
+  real error is logged)
 
 </details>
 

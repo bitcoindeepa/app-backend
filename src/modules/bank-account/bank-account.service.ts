@@ -38,7 +38,7 @@ import {
   type StatementContentType,
 } from './bank-account.constants';
 import { matchAccountName } from './name-match.util';
-import { adminAppOrigins } from '../admin/auth/admin-auth.constants';
+import { adminDashboardUrl } from '../admin/auth/admin-auth.constants';
 import type {
   AddBankAccountDto,
   StatementUploadDto,
@@ -323,9 +323,7 @@ export class BankAccountService {
       return inserted;
     });
 
-    const dashboard = (
-      process.env.ADMIN_DASHBOARD_URL || adminAppOrigins()[0]
-    )?.replace(/\/+$/, '');
+    const reviewLink = adminDashboardUrl('/bank-reviews');
     await this.telegramLogger.logAlert(
       'Bank review',
       // plain text: logAlert escapes it
@@ -334,7 +332,7 @@ export class BankAccountService {
         `Account name: ${dto.accountName}\n` +
         `Bank: ${bank.name}\n` +
         `Name match: ${Math.round(score * 100)}%` +
-        (dashboard ? `\n${dashboard}/bank-reviews` : ''),
+        (reviewLink ? `\n${reviewLink}` : ''),
     );
 
     return toUserView(row);

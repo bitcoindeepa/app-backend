@@ -433,6 +433,33 @@ describe('One-time buy (e2e)', () => {
       expect(ctx.bitcoinDeepa.transferFunds).toHaveBeenCalledTimes(1);
       expect(await tx('B1')).toMatchObject({ settled: true });
     });
+
+    it('shows a held buy refunded in PayHere as refunded, not held', async () => {
+      const { order_id, amount } = await newBuy(1000);
+      await ctx
+        .knex('buy_order')
+        .where({ order_id })
+        .update({ expires_at: ctx.knex.raw("now() - interval '1 hour'") });
+      await notify({
+        order_id,
+        payment_id: 'B1',
+        payhere_amount: amount,
+      }).expect(200);
+      await ctx.app
+        .get(TransactionService)
+        .markHeldBuyRefunded('B1', 'admin:test');
+
+      const view = await http()
+        .get(`/buy/orders/${order_id}`)
+        .set(auth())
+        .expect(200);
+      expect(view.body).toMatchObject({
+        status: 'SUCCESS',
+        settled: false,
+        held: false,
+        refunded: true,
+      });
+    });
   });
 
   describe('order status, history and settlement', () => {
@@ -448,6 +475,7 @@ describe('One-time buy (e2e)', () => {
         status: 'AWAITING_PAYMENT',
         settled: false,
         held: false,
+        refunded: false,
       });
 
       await notify({
