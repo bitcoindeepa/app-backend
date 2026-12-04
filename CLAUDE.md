@@ -189,7 +189,7 @@ bun run test:e2e        # e2e against a disposable Postgres/Redis (see test/READ
 ```
 - Jest + `@nestjs/testing` + supertest. E2E boots the real `AppModule` via `configureApp()` (`src/app.setup.ts`, shared with `main.ts`) and stubs external services in `test/support/test-app.ts`.
 - E2E tests truncate tables and refuse to run against the `.env` database. Put new unit tests next to the code (`*.spec.ts`), new flows in `test/*.e2e-spec.ts`.
-- CI: `.github/workflows/test.yml` runs tsc, unit and e2e (Postgres + Redis services) on every PR.
+- CI: `.github/workflows/test.yml` runs the migration order check, tsc, unit and e2e (Postgres + Redis services) on every PR.
 - Branches: features go to `dev`; hotfixes go to `main`. Every push to `main` makes `.github/workflows/backmerge.yml` open (or update) a `backmerge/main-into-dev` PR into `dev`: merge it with a merge commit, and resolve conflicts on that branch keeping every check from `main`. Set the `BACKMERGE_TOKEN` secret so CI runs on that PR automatically.
 
 ### Development Commands
@@ -476,10 +476,11 @@ try {
 - `app.enableShutdownHooks()` is on, so `onModuleDestroy` (DB pool, Redis) runs on SIGTERM.
 
 ### Database Migrations
-1. Create migration file: `npx knex migrate:make migration_name`
+1. Create migration file: `bun run migration:make migration_name` (not `npx knex migrate:make`: until the calendar passes the newest file, which is dated ahead, it would name it before migrations already applied)
 2. Implement `up()` and `down()` methods
 3. Run migration: `bun run migrate`
 4. Create corresponding seed file if needed
+- **Order (#84):** a new migration's name must sort after every existing one, and an applied migration is never renamed or deleted. knex runs every unrecorded migration wherever it sorts: an existing database applies a new one last, a fresh one (CI, `db:reset`) in name order, so an early-sorting name builds a different schema. `migration:make` names it now (UTC) or newest + 1 s; CI's `migrations:check-order` checks each PR against its base and each push to `dev`/`main` against the commit before it (two PRs merged in the wrong order), and startup logs any pending migration that sorts before an applied one (`src/utils/migration-order.ts`). If a PR's migration is flagged after another merged first, rename it to the suggested prefix. Hotfix migrations: `migration:make` also counts `origin/dev`'s and `origin/main`'s migrations (fetch first), so one made on `main` sorts after `dev`'s newest; the check is given `main` as what production has applied, and a back-merge bringing one that still sorts early only warns (it has run in production: never rename it)
 - Every start applies pending migrations (`src/utils/run-migrations.ts`, before Nest boots), in every environment; `RUN_MIGRATIONS_ON_STARTUP=false` turns it off (e.g. a local `start:dev` against a shared database). Keep each migration compatible with the previous release: it keeps serving while the new one migrates, and a rollback starts an older build against the newer schema.
 - `updated_at`: the `set_updated_at()` trigger keeps it current (only when the row actually changes) on `transaction`, `user`, `subscription`, `buy_order`, `package` and `user_bank_account`, so don't set it by hand there. Attach it to new tables with `updated_at` (`CREATE TRIGGER <table>_set_updated_at BEFORE UPDATE ON <table> FOR EACH ROW EXECUTE FUNCTION set_updated_at()`). **Not** `sell_order`: its `updated_at` is set by hand on status changes and payout attempts only, and the sell crons time stuck orders from it. Not the Better Auth `admin_*` tables (the library sets its own)
 - The `analytics_readonly` role reads an allow-list only (`ANALYTICS_READONLY_TABLES` in `20261213000000_restrict_analytics_readonly.ts`: `package`, `subscription`, `transaction`, `buy_order`, `sell_order`, `exchange_rate_log`, the `user_public` view). New tables are **not** readable by it; grant one explicitly in its migration only if it holds no credentials or personal data (#90)

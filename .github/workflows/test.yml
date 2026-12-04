@@ -28,6 +28,23 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: bun install --frozen-lockfile
+      # New migrations must sort after every existing one (#84). A PR is checked
+      # against its base branch; a push to dev/main against the commit before
+      # it, which catches two PRs merged in the wrong order. Migrations already
+      # on main only warn (a back-merge of a hotfix can't rename them).
+      - name: Check migration order
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.base_ref || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "No base to compare against"; exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git tag -f order-check-base FETCH_HEAD
+          # main's migrations already ran in production: a back-merge may
+          # bring them in sorting before dev's, and they can't be renamed
+          git fetch --no-tags --depth=1 origin main
+          bun run migrations:check-order order-check-base FETCH_HEAD
       - run: npx tsc --noEmit
       - run: bun run test
       - run: bun run test:e2e
