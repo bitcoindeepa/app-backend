@@ -13,7 +13,6 @@ import {
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
 import { KycVerifiedGuard } from '../auth/kyc-verified.guard';
 import { PasskeyUnlockedGuard } from '../auth/passkey-unlocked.guard';
-import { RequireKyc } from '../auth/require-kyc.decorator';
 import { CurrentUser } from '../auth/user.decorator';
 import type { JwtPayload } from '../auth/auth.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
@@ -44,7 +43,6 @@ export class BankAccountController {
   /** Step 1: a temporary presigned PUT URL for the bank statement. */
   @Post('statement-upload')
   @UseGuards(SellEnabledGuard, KycVerifiedGuard)
-  @RequireKyc()
   createStatementUpload(
     @CurrentUser() user: JwtPayload,
     @Body() body: StatementUploadDto,
@@ -55,7 +53,6 @@ export class BankAccountController {
   /** Step 2: submit the account for admin review. */
   @Post()
   @UseGuards(SellEnabledGuard, KycVerifiedGuard, PasskeyUnlockedGuard)
-  @RequireKyc()
   add(@CurrentUser() user: JwtPayload, @Body() body: AddBankAccountDto) {
     return this.telegramLogger.trackAction(
       '🏦 Bank account submitted',
