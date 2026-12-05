@@ -337,14 +337,28 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 - `GET /p2p/me`, `POST /p2p/resolve`, `POST /p2p/send`, `GET /p2p/transfers/:id`
 
-**Admin** (admin session cookie)
+**Admin** (admin session cookie; each route needs its RBAC feature, read for GET and write otherwise)
 
-- `/api/admin-auth/*`: Better Auth sign-in, sign-out and session
-- `GET /admin/me`, `GET /admin/analytics/summary`, `GET /admin/analytics/daily?days=7|30|90`, `GET /admin/analytics/breakdowns?days=`, `GET /admin/analytics/price`, `GET /admin/analytics/buyers-vs-price?period=&oneTimeOnly=` (settled buys over the BTC/LKR line)
-- `GET /admin/transactions`, `GET /admin/members`, `GET /admin/sells` (paged, filtered, searchable)
-- `GET /admin/admins`, `POST /admin/admins`
+- `/api/admin-auth/*`: Better Auth sign-in, sign-out and session (its own `/admin/*` user routes are off)
+- `GET /admin/me`: the admin, their role and permissions (any admin)
+- `GET /admin/analytics/summary`, `GET /admin/analytics/daily?days=7|30|90`, `GET /admin/analytics/breakdowns?days=`,
+  `GET /admin/analytics/price`, `GET /admin/analytics/buyers-vs-price?period=&oneTimeOnly=` (settled buys over the
+  BTC/LKR line) (`dashboard`)
+- `GET /admin/transactions`, `GET /admin/sells` (`transaction`), `GET /admin/members` (`member`): paged, filtered,
+  searchable
+- `GET /admin/audit-log` (`log`)
+- `GET|POST /admin/iam/users`, `PATCH /admin/iam/users/:id/role`, `PATCH /admin/iam/users/:id/active` (`iam`)
+- `GET|POST /admin/iam/roles`, `GET /admin/iam/roles/features`, `GET|PATCH|DELETE /admin/iam/roles/:id` (`iam`)
 - `GET /admin/bank-reviews`, `GET /admin/bank-reviews/pending-count`, `GET /admin/bank-reviews/:id/statement`,
-  `POST /admin/bank-reviews/:id/approve`, `POST /admin/bank-reviews/:id/reject`
+  `POST /admin/bank-reviews/:id/approve`, `POST /admin/bank-reviews/:id/reject` (`bank_review`)
+
+Roles live in `admin_role` / `admin_role_permission`: read or write per feature (`dashboard`, `member`, `transaction`,
+`bank_review`, `log`, `iam`, `mcp`). System roles: Super Admin (everything, can't be edited), Admin (all but `iam`),
+Support (read-only) and Bank Reviewer. An admin without a role can sign in but sees nothing. There is always at least
+one active Super Admin. `iam` write doesn't make someone a Super Admin: only a Super Admin can give or remove that
+role or change a Super Admin, and others can only give or edit roles that grant no more than their own (not their
+own role). New admin endpoints must declare `@AdminFeature` / `@AdminPermission` / `@AdminPublic`, or
+`AdminSessionGuard` refuses them. Claude (MCP) needs the `mcp` feature.
 
 **Health** (`/health`)
 
@@ -386,7 +400,8 @@ PostgreSQL, with Knex migrations in `src/migrations` and seeds in `src/seeds`.
 - In production the app applies pending migrations itself on startup, before it serves anything. A migration that
   fails stops the start. Run long or non-transactional migrations by hand; if one is killed mid-run, the app won't
   start until `npx knex migrate:unlock`.
-- `bun run admin:create --email <email> --name "<name>"` creates the first dashboard admin.
+- `bun run admin:create --email <email> --name "<name>" [--role "<role>"]` creates a dashboard admin (Super Admin by
+  default, so the first one can manage the rest).
 - `bun run backfill:payhere-orders` and `bun run backfill:kyc-names` are one-off backfills: dry run by default,
   `--execute` writes.
 

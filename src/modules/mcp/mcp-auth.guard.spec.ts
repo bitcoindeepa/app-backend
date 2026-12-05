@@ -8,6 +8,25 @@ import type { AdminAuth } from '../admin/auth/admin-auth.config';
 import type { KnexService } from '../knex/knex.service';
 import { McpAuthGuard, verifyMcpAccessToken } from './mcp-auth.guard';
 import { importEsm } from '../../common/import-esm';
+import {
+  type AdminAccess,
+  emptyPermissionMap,
+  fullPermissionMap,
+} from '../admin/iam/admin-access';
+
+const withMcp: AdminAccess = {
+  roleId: 'r1',
+  roleName: 'Admin',
+  isSuperAdmin: false,
+  permissions: { ...emptyPermissionMap(), mcp: { read: true, write: false } },
+};
+const mockLoadAdminAccess = jest.fn<Promise<AdminAccess>, unknown[]>();
+jest.mock('../admin/iam/admin-access', () => ({
+  ...jest.requireActual<typeof import('../admin/iam/admin-access')>(
+    '../admin/iam/admin-access',
+  ),
+  loadAdminAccess: (...args: unknown[]) => mockLoadAdminAccess(...args),
+}));
 
 const importJose = () => importEsm<typeof import('jose')>('jose');
 
@@ -121,6 +140,9 @@ describe('McpAuthGuard', () => {
   afterEach(() => {
     process.env = { ...env };
   });
+  beforeEach(() => {
+    mockLoadAdminAccess.mockResolvedValue(withMcp);
+  });
 
   function guardWith(admin: Record<string, unknown> | undefined) {
     Object.assign(process.env, {
@@ -207,6 +229,22 @@ describe('McpAuthGuard', () => {
       `Bearer ${await sign({ sub: 'admin1', azp: CLIENT })}`,
     );
     await expect(guardWith(row).canActivate(ctx)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+  });
+
+  it("forbids an admin whose role doesn't allow MCP", async () => {
+    mockLoadAdminAccess.mockResolvedValue({
+      ...withMcp,
+      permissions: {
+        ...fullPermissionMap(),
+        mcp: { read: false, write: false },
+      },
+    });
+    const { ctx } = context(
+      `Bearer ${await sign({ sub: 'admin1', azp: CLIENT })}`,
+    );
+    await expect(guardWith(admin).canActivate(ctx)).rejects.toBeInstanceOf(
       ForbiddenException,
     );
   });

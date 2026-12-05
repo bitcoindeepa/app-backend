@@ -1,4 +1,5 @@
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import { AdminFeature } from '../auth/admin-permission.decorator';
 import { AdminSessionGuard } from '../auth/admin-session.guard';
 import { AdminAnalyticsService } from './admin-analytics.service';
 import { AdminBuyersService } from './admin-buyers.service';
@@ -10,6 +11,7 @@ import {
 
 @Controller('admin/analytics')
 @UseGuards(AdminSessionGuard)
+@AdminFeature('dashboard')
 export class AdminAnalyticsController {
   constructor(
     private readonly analytics: AdminAnalyticsService,
