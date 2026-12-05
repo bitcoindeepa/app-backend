@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { JwtPayload } from '../auth/auth.service';
 import { Package } from '../package/package.service';
 import { escapeHtml } from '../../common/escape-html';
+import { TELEGRAM_TIMEOUT_MS } from '../../common/http-timeout';
 
 export interface TgMessage {
   id: number | null;
@@ -420,6 +421,7 @@ export class TelegramLoggerService {
             text,
             parse_mode: 'HTML',
           }),
+          signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
         },
       );
       if (!response.ok) {
@@ -551,6 +553,7 @@ export class TelegramLoggerService {
             ...(this.logTopicId && { message_thread_id: this.logTopicId }),
             ...payload,
           }),
+          signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
         },
       );
       const data = (await response.json().catch(() => ({}))) as {

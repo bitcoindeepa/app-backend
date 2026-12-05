@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { CreateSessionResponse } from './dto/create-session.dto';
 import { DiditStatusType } from '../user/enums/kyc-status.enum';
 import { verifiedNameFrom } from './verified-name.util';
+import { DIDIT_TIMEOUT_MS, isTimeoutError } from '../../common/http-timeout';
 
 export interface DiditSession {
   status: DiditStatusType | null;
@@ -61,6 +62,7 @@ export class DiditService {
           'x-api-key': this.apiKey,
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(DIDIT_TIMEOUT_MS),
       });
 
       if (!response.ok) {
@@ -88,6 +90,7 @@ export class DiditService {
       if (error instanceof HttpException) {
         throw error;
       }
+      if (isTimeoutError(error)) throw this.unavailable();
       throw new HttpException(
         'Failed to create verification session',
         HttpStatus.INTERNAL_SERVER_ERROR,
@@ -97,6 +100,25 @@ export class DiditService {
 
   /** Status, resume URL and verified name of a session, or null if Didit doesn't know it. */
   async getSession(sessionId: string): Promise<DiditSession | null> {
+    const result = await this.getDecision(sessionId);
+    if (!result) return null;
+    return {
+      status: (result.status as DiditStatusType | undefined) ?? null,
+      url:
+        (result.session_url as string | undefined) ??
+        (result.url as string | undefined) ??
+        null,
+      verifiedName: verifiedNameFrom(result),
+    };
+  }
+
+  /**
+   * The raw decision of a session (GET /v3/session/{id}/decision/), or null
+   * if Didit doesn't know it. Holds the ID details (`id_verifications[]`).
+   */
+  async getDecision(
+    sessionId: string,
+  ): Promise<Record<string, unknown> | null> {
     if (!this.apiKey) {
       throw new HttpException(
         'Didit API not configured',
@@ -113,6 +135,7 @@ export class DiditService {
             accept: 'application/json',
             'x-api-key': this.apiKey,
           },
+          signal: AbortSignal.timeout(DIDIT_TIMEOUT_MS),
         },
       );
 
@@ -131,21 +154,25 @@ export class DiditService {
         );
       }
 
-      const result = await response.json();
-      return {
-        status: result.status ?? null,
-        url: result.session_url ?? result.url ?? null,
-        verifiedName: verifiedNameFrom(result),
-      };
+      return (await response.json()) as Record<string, unknown>;
     } catch (error) {
       this.logger.error(`Error getting Didit session ${sessionId}:`, error);
       if (error instanceof HttpException) {
         throw error;
       }
+      if (isTimeoutError(error)) throw this.unavailable();
       throw new HttpException(
         'Failed to get session',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
+  }
+
+  /** Didit didn't answer within DIDIT_TIMEOUT_MS. */
+  private unavailable(): HttpException {
+    return new HttpException(
+      'Identity verification is not responding. Please try again shortly.',
+      HttpStatus.SERVICE_UNAVAILABLE,
+    );
   }
 }

@@ -91,6 +91,16 @@ describe('Admin analytics (e2e)', () => {
         grossLkrLast30Days: 1000,
       },
       unsettled: { count: 1, grossLkr: 2000, satoshis: 10000 },
+      sells: {
+        completed: 0,
+        paidOutLkr: 0,
+        paidOutLkrLast30Days: 0,
+        grossLkr: 0,
+        feesLkr: 0,
+        satoshis: 0,
+        inFlight: 0,
+        needsReview: 0,
+      },
     });
   });
 

@@ -48,6 +48,11 @@ import {
 } from '../../common/buy-limits';
 import { NOT_IN_HISTORY_SELL_STATUSES } from '../sell/sell.constants';
 import {
+  unpaidBuyOrderView,
+  type BuyOrderView,
+  type PendingBuyOrderRow,
+} from '../buy/buy-order-view';
+import {
   toSellOrderView,
   type SellOrderRow,
   type SellOrderView,
@@ -161,7 +166,8 @@ export type TransactionWithPackage = Transaction & {
 
 export type HistoryItem =
   | (TransactionWithPackage & { type: 'BUY' })
-  | { type: 'SELL'; created_at: Date; sell_order: SellOrderView };
+  | { type: 'SELL'; created_at: Date; sell_order: SellOrderView }
+  | { type: 'PENDING_BUY'; created_at: Date; buy_order: BuyOrderView };
 
 export interface PaginatedTransactions {
   transactions: HistoryItem[];
@@ -1763,15 +1769,23 @@ export class TransactionService {
     }
   }
 
+  /**
+   * `includePending`: also list the member's one-time checkouts that PayHere
+   * hasn't notified us about yet and that can still be paid (`PENDING_BUY`),
+   * so a buy shows the moment the member is back from PayHere instead of when
+   * its webhook lands. Opt-in: builds that predate the item type would read
+   * it as a purchase.
+   */
   async getTransactionsByUserIdPaginated(
     user_id: string,
     page: number,
     limit: number,
+    includePending = false,
   ): Promise<PaginatedTransactions> {
     const result = await this.redisService.getOrSet(
-      CacheKeys.transaction.list(user_id, page, limit),
+      CacheKeys.transaction.list(user_id, page, limit, includePending),
       120,
-      () => this.loadTransactionsPage(user_id, page, limit),
+      () => this.loadTransactionsPage(user_id, page, limit, includePending),
     );
     return result!;
   }
@@ -1780,44 +1794,61 @@ export class TransactionService {
     user_id: string,
     page: number,
     limit: number,
+    includePending: boolean,
   ): Promise<PaginatedTransactions> {
     const knex = this.knexService.knex;
     // Purchases and sales as one list, so a page is cut across both
-    const feed = () =>
-      knex.from(
-        knex('transaction')
-          .select(
-            knex.raw("'BUY' as type"),
-            'payhere_pay_id as id',
-            'created_at',
-          )
-          .where('user_id', user_id)
-          .unionAll(
-            knex('sell_order')
-              .select(
-                knex.raw("'SELL' as type"),
-                knex.raw('id::text as id'),
-                'created_at',
-              )
-              .where('user_id', user_id)
-              .whereNotIn('status', NOT_IN_HISTORY_SELL_STATUSES),
-          )
-          .as('feed'),
-      );
+    const feed = () => {
+      const sources = knex('transaction')
+        .select(knex.raw("'BUY' as type"), 'payhere_pay_id as id', 'created_at')
+        .where('user_id', user_id)
+        .unionAll(
+          knex('sell_order')
+            .select(
+              knex.raw("'SELL' as type"),
+              knex.raw('id::text as id'),
+              'created_at',
+            )
+            .where('user_id', user_id)
+            .whereNotIn('status', NOT_IN_HISTORY_SELL_STATUSES),
+        );
+      if (includePending) {
+        // A checkout waiting for PayHere: once any payment of it is recorded,
+        // that transaction row stands for it; once it expires it drops off
+        void sources.unionAll(
+          knex('buy_order as o')
+            .select(
+              knex.raw("'PENDING_BUY' as type"),
+              knex.raw('o.order_id::text as id'),
+              'o.created_at',
+            )
+            .where('o.user_id', user_id)
+            .where('o.kind', 'ONE_TIME')
+            .where('o.expires_at', '>', knex.raw('now()'))
+            .whereNotExists((q) => {
+              void q
+                .select(knex.raw('1'))
+                .from('transaction as t')
+                .whereRaw('t.payhere_order_id = o.order_id');
+            }),
+        );
+      }
+      return knex.from(sources.as('feed'));
+    };
 
     const [countResult] = await feed().count<{ count: string }[]>('* as count');
     const totalCount = Number(countResult.count);
     const totalPages = Math.ceil(totalCount / limit);
 
     const pageRows = await feed()
-      .select<{ type: 'BUY' | 'SELL'; id: string }[]>('type', 'id')
+      .select<{ type: HistoryItem['type']; id: string }[]>('type', 'id')
       .orderBy([
         { column: 'created_at', order: 'desc' },
         { column: 'id', order: 'desc' },
       ])
       .limit(limit)
       .offset((page - 1) * limit);
-    const idsOf = (type: 'BUY' | 'SELL') =>
+    const idsOf = (type: HistoryItem['type']) =>
       pageRows.filter((r) => r.type === type).map((r) => r.id);
 
     // Joined with package info so callers get the LKR amount and plan name
@@ -1838,10 +1869,37 @@ export class TransactionService {
             .where('user_id', user_id)
             .whereIn('id', sellIds);
 
+    const pendingIds = idsOf('PENDING_BUY');
+    const pending =
+      pendingIds.length === 0
+        ? []
+        : await knex<PendingBuyOrderRow>('buy_order')
+            .select(
+              'order_id',
+              'amount',
+              'currency',
+              'created_at',
+              'expires_at',
+            )
+            .where('user_id', user_id)
+            .whereIn('order_id', pendingIds);
+
     const buyById = new Map(buys.map((b) => [b.payhere_pay_id, b]));
     const sellById = new Map(sells.map((s) => [s.id, s]));
+    const pendingById = new Map(pending.map((o) => [o.order_id, o]));
     const transactions: HistoryItem[] = [];
     for (const { type, id } of pageRows) {
+      if (type === 'PENDING_BUY') {
+        const order = pendingById.get(id);
+        if (order) {
+          transactions.push({
+            type: 'PENDING_BUY',
+            created_at: order.created_at,
+            buy_order: unpaidBuyOrderView(order),
+          });
+        }
+        continue;
+      }
       if (type === 'BUY') {
         const buy = buyById.get(id);
         if (buy) {

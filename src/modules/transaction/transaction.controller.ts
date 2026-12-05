@@ -201,6 +201,7 @@ export class TransactionController {
     @CurrentUser() user: JwtPayload,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('include_pending') includePending?: string,
   ) {
     const pageNum = parseIntParam(page, 1, 1, 10_000);
     const limitNum = parseIntParam(limit, 10, 1, 100);
@@ -210,6 +211,7 @@ export class TransactionController {
       user.id,
       pageNum,
       limitNum,
+      includePending === 'true',
     );
   }
 

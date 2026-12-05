@@ -19,6 +19,20 @@ export interface AnalyticsSummary {
   /** SUCCESS payments whose sats were not sent (yet): awaiting settlement,
    *  never confirmed by PayHere, or stopped after the last attempt */
   unsettled: { count: number; grossLkr: number; satoshis: number };
+  /** Sell orders; the totals are COMPLETED sales */
+  sells: {
+    completed: number;
+    /** LKR paid out to members, after the fee and bank charge */
+    paidOutLkr: number;
+    paidOutLkrLast30Days: number;
+    grossLkr: number;
+    feesLkr: number;
+    /** Sats collected by completed sales */
+    satoshis: number;
+    /** Collecting, sats collected, payout pending, refunding */
+    inFlight: number;
+    needsReview: number;
+  };
 }
 
 export interface DailyPoint {
@@ -29,6 +43,24 @@ export interface DailyPoint {
   /** SUCCESS payments not settled */
   unsettledGrossLkr: number;
   newUsers: number;
+  /** LKR paid out by sales completed that day */
+  soldLkr: number;
+  sales: number;
+}
+
+export interface AnalyticsBreakdowns {
+  /** Every member, per KYC status */
+  kyc: { status: string; count: number }[];
+  /** Active subscriptions, per package */
+  activePlans: {
+    packageId: string | null;
+    name: string;
+    frequency: string | null;
+    amountLkr: number | null;
+    count: number;
+  }[];
+  /** Sell orders created in the window, per status */
+  sellStatuses: { status: string; count: number }[];
 }
 
 /** A COUNT(*) */
@@ -62,8 +94,20 @@ export class AdminAnalyticsService {
         (select count(*) from "user" where created_at >= now() - interval '30 days') as users_new_30d,
         (select count(*) from subscription where is_active) as subs_active,
         (select count(*) from subscription) as subs_total,
+        s.*,
         p.*
       from (
+        select
+          count(*) filter (where status = 'COMPLETED') as sells_completed,
+          coalesce(sum(amount_lkr) filter (where status = 'COMPLETED'), 0) as sells_paid_out,
+          coalesce(sum(amount_lkr) filter (where status = 'COMPLETED' and completed_at >= now() - interval '30 days'), 0) as sells_paid_out_30d,
+          coalesce(sum(gross_lkr) filter (where status = 'COMPLETED'), 0) as sells_gross,
+          coalesce(sum(fee_lkr) filter (where status = 'COMPLETED'), 0) as sells_fees,
+          coalesce(sum(sats) filter (where status = 'COMPLETED'), 0) as sells_sats,
+          count(*) filter (where status in ('COLLECTING', 'SATS_COLLECTED', 'PAYOUT_PENDING', 'REFUNDING')) as sells_in_flight,
+          count(*) filter (where status = 'NEEDS_REVIEW') as sells_needs_review
+        from sell_order
+      ) s, (
         select
           count(*) filter (where settled) as successful,
           coalesce(sum(gross_amount) filter (where settled), 0) as gross,
@@ -103,6 +147,16 @@ export class AdminAnalyticsService {
         grossLkr: amount(r.unsettled_gross),
         satoshis: amount(r.unsettled_satoshis),
       },
+      sells: {
+        completed: num(r.sells_completed),
+        paidOutLkr: amount(r.sells_paid_out),
+        paidOutLkrLast30Days: amount(r.sells_paid_out_30d),
+        grossLkr: amount(r.sells_gross),
+        feesLkr: amount(r.sells_fees),
+        satoshis: amount(r.sells_sats),
+        inFlight: num(r.sells_in_flight),
+        needsReview: num(r.sells_needs_review),
+      },
     };
   }
 
@@ -115,6 +169,8 @@ export class AdminAnalyticsService {
         payments: string;
         unsettled_gross: string;
         new_users: string;
+        sold: string;
+        sales: string;
       }[];
     }>(
       `
@@ -140,15 +196,27 @@ export class AdminAnalyticsService {
         from "user"
         where created_at >= now() - make_interval(days => :days::int + 1)
         group by 1
+      ),
+      sales as (
+        select (completed_at at time zone :tz)::date as date,
+               coalesce(sum(amount_lkr), 0) as sold,
+               count(*) as sales
+        from sell_order
+        where status = 'COMPLETED'
+          and completed_at >= now() - make_interval(days => :days::int + 1)
+        group by 1
       )
       select to_char(d.date, 'YYYY-MM-DD') as date,
              coalesce(p.gross, 0) as gross,
              coalesce(p.payments, 0) as payments,
              coalesce(p.unsettled_gross, 0) as unsettled_gross,
-             coalesce(u.new_users, 0) as new_users
+             coalesce(u.new_users, 0) as new_users,
+             coalesce(s.sold, 0) as sold,
+             coalesce(s.sales, 0) as sales
       from days d
       left join payments p using (date)
       left join users u using (date)
+      left join sales s using (date)
       order by d.date
       `,
       { tz: TZ, days },
@@ -160,6 +228,72 @@ export class AdminAnalyticsService {
       payments: num(row.payments),
       unsettledGrossLkr: amount(row.unsettled_gross),
       newUsers: num(row.new_users),
+      soldLkr: amount(row.sold),
+      sales: num(row.sales),
     }));
+  }
+
+  /**
+   * Members per KYC status, active plans per package, and sell orders created
+   * in the last `days` days per status (the KYC funnel, plans and sell orders
+   * widgets).
+   */
+  async breakdowns(days: number): Promise<AnalyticsBreakdowns> {
+    const knex = this.knex;
+    const [kyc, plans, sells] = await Promise.all([
+      knex('user')
+        .select(knex.raw("coalesce(kyc_status::text, 'NOT_STARTED') as status"))
+        .count('* as count')
+        .groupByRaw('1') as unknown as Promise<
+        { status: string; count: string }[]
+      >,
+      knex('subscription as s')
+        .leftJoin('package as p', 'p.id', 's.package_id')
+        .where('s.is_active', true)
+        .select('p.id as package_id', 'p.name', 'p.frequency', 'p.amount')
+        .count('* as count')
+        .groupBy('p.id', 'p.name', 'p.frequency', 'p.amount')
+        .orderBy('count', 'desc') as unknown as Promise<
+        {
+          package_id: string | null;
+          name: string | null;
+          frequency: string | null;
+          amount: string | number | null;
+          count: string;
+        }[]
+      >,
+      knex('sell_order')
+        .where(
+          'created_at',
+          '>=',
+          knex.raw(
+            '((now() at time zone ?)::date - (?::int - 1))::timestamp at time zone ?',
+            [TZ, days, TZ],
+          ),
+        )
+        .select('status')
+        .count('* as count')
+        .groupBy('status') as unknown as Promise<
+        { status: string; count: string }[]
+      >,
+    ]);
+
+    return {
+      kyc: kyc.map((r) => ({
+        status: r.status,
+        count: num(r.count),
+      })),
+      activePlans: plans.map((r) => ({
+        packageId: r.package_id,
+        name: r.name ?? 'Unknown plan',
+        frequency: r.frequency,
+        amountLkr: r.amount === null ? null : amount(r.amount),
+        count: num(r.count),
+      })),
+      sellStatuses: sells.map((r) => ({
+        status: r.status,
+        count: num(r.count),
+      })),
+    };
   }
 }
