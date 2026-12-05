@@ -63,7 +63,11 @@ export interface TestContext {
     getSendStatus: jest.Mock;
     findSettlementTransfer: jest.Mock;
   };
-  didit: { createVerificationSession: jest.Mock; getSession: jest.Mock };
+  didit: {
+    createVerificationSession: jest.Mock;
+    getSession: jest.Mock;
+    getDecision: jest.Mock;
+  };
   ceyPay: {
     isConfigured: jest.Mock;
     getBanks: jest.Mock;
@@ -124,6 +128,7 @@ export async function createTestApp(): Promise<TestContext> {
   const didit = {
     createVerificationSession: jest.fn(),
     getSession: jest.fn().mockResolvedValue(null),
+    getDecision: jest.fn(),
   };
 
   // CeyPay's API is mocked, but webhook signatures are checked for real
@@ -320,6 +325,7 @@ export async function resetData(ctx: TestContext): Promise<void> {
       ...profile,
       kyc_status: 'APPROVED',
       kyc_full_name: 'Test User',
+      kyc_session_id: KYC_SESSION,
     },
     {
       id: OTHER_USER,
@@ -355,9 +361,31 @@ export const quoteAt = (rateUsdtLkr: number) => (amountUsdt: string) =>
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
   });
 
+/** The fixture member's Didit session, and the ID Didit approved on it. */
+export const KYC_SESSION = 'sess-approved';
+export const approvedDecision = () => ({
+  status: 'Approved',
+  id_verifications: [
+    {
+      status: 'Approved',
+      document_type: 'Identity Card',
+      document_number: '199012345678',
+      date_of_birth: '1990-01-15',
+      nationality: 'LKA',
+      issuing_state: 'LKA',
+      full_name: 'Test User',
+      address: null,
+      formatted_address: null,
+    },
+  ],
+});
+
 /** Default CeyPay / R2 / wallet behaviour for the sell flow. */
 export function resetSellMocks(ctx: TestContext): void {
   const { ceyPay, storage, bitcoinDeepa } = ctx;
+  ctx.didit.getDecision.mockImplementation(() =>
+    Promise.resolve(approvedDecision()),
+  );
   ceyPay.getBanks.mockResolvedValue(BANKS);
   ceyPay.upsertUser.mockImplementation((externalUserId: string) =>
     Promise.resolve({ userId: randomUUID(), externalUserId }),

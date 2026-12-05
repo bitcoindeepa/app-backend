@@ -99,6 +99,15 @@ export async function up(knex: Knex): Promise<void> {
       ADD CONSTRAINT admin_role_permission_grants_something CHECK (can_read OR can_write)
   `);
 
+  // Keeps updated_at current (20261211000000_updated_at_triggers). Our
+  // tables, unlike Better Auth's admin_* ones, which set their own.
+  for (const table of ['admin_role', 'admin_role_permission']) {
+    await knex.raw(
+      `CREATE TRIGGER ?? BEFORE UPDATE ON ?? FOR EACH ROW EXECUTE FUNCTION set_updated_at()`,
+      [`${table}_set_updated_at`, table],
+    );
+  }
+
   await knex.schema.alterTable('admin_user', (table) => {
     table
       .uuid('role_id')

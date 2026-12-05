@@ -42,7 +42,7 @@ export const FEATURE_CATALOGUE: Record<
   },
   transaction: {
     label: 'Transactions',
-    description: 'PayHere payments: plan charges and one-time buys',
+    description: 'PayHere payments (plan charges and one-time buys) and sales',
     writeLabel: null,
   },
   bank_review: {
