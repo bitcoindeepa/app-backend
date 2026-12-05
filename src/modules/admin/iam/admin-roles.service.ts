@@ -166,9 +166,7 @@ export class AdminRolesService {
         changes.description = input.description;
       if (Object.keys(changes).length > 0) {
         await this.uniqueName(() =>
-          trx('admin_role')
-            .where({ id })
-            .update({ ...changes, updated_at: trx.fn.now() }),
+          trx('admin_role').where({ id }).update(changes),
         );
       }
       if (rows) await this.replaceGrants(trx, id, rows);
