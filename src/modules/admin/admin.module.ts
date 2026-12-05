@@ -5,6 +5,7 @@ import { AdminAuthModule } from './auth/admin-auth.module';
 import { AdminIamModule } from './iam/admin-iam.module';
 import { AdminBankReviewsModule } from './bank-reviews/admin-bank-reviews.module';
 import { AdminMembersModule } from './members/admin-members.module';
+import { AdminSellsModule } from './sells/admin-sells.module';
 import { AdminSettlementReviewsModule } from './settlement-reviews/admin-settlement-reviews.module';
 import { AdminTransactionsModule } from './transactions/admin-transactions.module';
 
@@ -20,6 +21,7 @@ import { AdminTransactionsModule } from './transactions/admin-transactions.modul
     AdminMembersModule,
     AdminBankReviewsModule,
     AdminSettlementReviewsModule,
+    AdminSellsModule,
     AdminIamModule,
     AdminAuditLogModule,
   ],

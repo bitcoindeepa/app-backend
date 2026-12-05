@@ -88,3 +88,9 @@ export const SATS_PER_BTC = 100_000_000;
  */
 export const saleCollectMemo = (amountLkr: string | number): string =>
   `Bitcoin Deepa sale: ${formatLkr(amountLkr)} LKR to your bank account`;
+
+/**
+ * The Travel Rule counterparty CeyPay records on each sale's off-ramp: the
+ * member's sats were held with us, so the funds come from us.
+ */
+export const SELL_SOURCE_VASP_NAME = 'Bitcoin Deepa';

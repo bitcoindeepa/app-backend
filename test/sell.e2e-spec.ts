@@ -188,11 +188,21 @@ describe('Sell flow (e2e)', () => {
       const user = await ctx.knex('user').where({ id: USER }).first();
       expect(ctx.ceyPay.createOfframp).toHaveBeenCalledWith(
         expect.objectContaining({
+          // From the LKR float, for exactly the LKR promised, no FX lock
+          floatCurrency: 'LKR',
+          amountLkr: AMOUNT_LKR,
           userId: user.ceypay_user_id,
           userBankId: bank.ceypay_user_bank_id,
           externalRef: q.id,
           webhookUrl: 'https://example.test/sell/ceypay-webhook',
+          fundingSource: 'PREFUNDED_FLOAT',
+          sourceVaspName: 'Bitcoin Deepa',
+          unhostedWallet: false,
+          beneficiaryRelationship: 'SELF',
         }),
+      );
+      expect(ctx.ceyPay.createOfframp.mock.calls[0][0]).not.toHaveProperty(
+        'fxLockId',
       );
 
       const row = await order(q.id);
@@ -761,6 +771,53 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining('float'),
+      );
+    });
+
+    it('a member CeyPay holds no originator record for is posted, then paid', async () => {
+      ctx.ceyPay.createOfframp.mockRejectedValueOnce(
+        new CeyPayError(
+          'CeyPay payout failed: This user was created before originator identity was required. Re-submit it (HTTP 422)',
+          422,
+          false,
+        ),
+      );
+      const q = await quote();
+      ctx.ceyPay.upsertUser.mockClear();
+      const res = await asUser(ctx, USER)
+        .post(`/sell/orders/${q.id}/confirm`)
+        .expect(200);
+      expect(res.body.status).toBe('PAYOUT_PENDING');
+      expect(ctx.ceyPay.upsertUser).toHaveBeenCalledWith(
+        USER,
+        expect.objectContaining({ idType: 'NIC', cddStatus: 'VERIFIED' }),
+      );
+      expect(ctx.ceyPay.createOfframp).toHaveBeenCalledTimes(2);
+      expect(ctx.bitcoinDeepa.transferFunds).not.toHaveBeenCalled();
+    });
+
+    it("refunds when CeyPay needs an originator record the member's KYC can't give", async () => {
+      ctx.ceyPay.createOfframp.mockRejectedValueOnce(
+        new CeyPayError(
+          'CeyPay payout failed: This user was created before originator identity was required. (HTTP 422)',
+          422,
+          false,
+        ),
+      );
+      const q = await quote();
+      ctx.didit.getDecision.mockResolvedValueOnce({
+        status: 'Approved',
+        id_verifications: [{ status: 'Approved', document_type: 'Other' }],
+      });
+      const res = await asUser(ctx, USER)
+        .post(`/sell/orders/${q.id}/confirm`)
+        .expect(200);
+      expect(res.body.status).toBe('REFUNDED');
+      expect(ctx.ceyPay.createOfframp).toHaveBeenCalledTimes(1);
+      expect(logAlert).toHaveBeenCalledWith(
+        'Sell',
+        expect.stringContaining('originator record'),
+        expect.anything(),
       );
     });
 

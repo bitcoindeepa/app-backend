@@ -7,6 +7,7 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { sellBankChargeLkr, sellFeeBasisPoints } from '../../common/sell-fees';
 import {
   LKR_DP,
   ROUND_DOWN,
@@ -42,7 +43,11 @@ import {
   CeyPayError,
   CeyPayOfframp,
   CeyPayService,
+  type CreateOfframpRequest,
+  isMissingOriginator,
 } from '../ceypay/ceypay.service';
+import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
+import { OriginatorUnavailableError } from '../ceypay/originator';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
   BankAccountService,
@@ -55,6 +60,7 @@ import {
   DEFAULT_SELL_MAX_SATS,
   SATS_PER_BTC,
   saleCollectMemo,
+  SELL_SOURCE_VASP_NAME,
   SellStatus,
 } from './sell.constants';
 
@@ -327,6 +333,7 @@ export class SellService {
     private readonly bankAccounts: BankAccountService,
     private readonly telegramLogger: TelegramLoggerService,
     private readonly p2p: P2pService,
+    private readonly originator: CeyPayOriginatorService,
   ) {}
 
   private get knex(): Knex {
@@ -334,13 +341,12 @@ export class SellService {
   }
 
   private static feeBasisPoints(): number {
-    return parseInt(process.env.BITCOINDEEPA_SELL_FEE_BASIS_POINTS || '0', 10);
+    return sellFeeBasisPoints();
   }
 
   /** Flat LKR bank transfer charge per sale (default 30; 0 must be explicit) */
   private static bankChargeLkr(): number {
-    const raw = process.env.SELL_BANK_CHARGE_LKR;
-    return raw === undefined || raw.trim() === '' ? 30 : Number(raw);
+    return sellBankChargeLkr();
   }
 
   private static quoteTtlSeconds(): number {
@@ -933,14 +939,54 @@ export class SellService {
           ceypay_rate_usdt_lkr: String(quote.rateUsdtLkr),
           updated_at: this.knex.fn.now(),
         });
-      offramp = await this.ceyPay.createOfframp({
-        fxLockId: quote.fxLockId,
+      // From our LKR float, for exactly the LKR we promised. The quote above
+      // is bookkeeping (and marks the attempt, see payoutMayExist); CeyPay
+      // refuses an fxLockId on an LKR-float off-ramp
+      const request: CreateOfframpRequest = {
+        floatCurrency: 'LKR',
+        // A JS number for the API: 2-dp LKR, which a double holds exactly
+        amountLkr: toApiNumber(lkr(order.amount_lkr, ROUND_DOWN)),
         userId: account.ceypay_user_id,
         userBankId: account.ceypay_user_bank_id,
         externalRef: order.id,
         webhookUrl: ceyPayWebhookUrl(),
-      });
+        // Travel Rule provenance: the sats came from the member's wallet with
+        // us, and the LKR goes to their own (name-matched) account
+        fundingSource: 'PREFUNDED_FLOAT',
+        sourceVaspName: SELL_SOURCE_VASP_NAME,
+        unhostedWallet: false,
+        beneficiaryRelationship: 'SELF',
+        purpose: 'Sale of bitcoin',
+      };
+      try {
+        offramp = await this.ceyPay.createOfframp(request);
+      } catch (error) {
+        const err = CeyPayService.toError(error, 'payout');
+        // A member CeyPay registered before it required an originator record
+        // (it refuses before creating anything): post theirs, then once more
+        if (!isMissingOriginator(err)) throw err;
+        this.logger.warn(
+          `Sell ${id}: CeyPay has no originator record for member ${order.user_id}; posting it`,
+        );
+        await this.originator.post(order.user_id);
+        offramp = await this.ceyPay.createOfframp(request);
+      }
     } catch (error) {
+      if (error instanceof OriginatorUnavailableError) {
+        // Nothing was created for this request; earlier attempts are
+        // covered by payoutMayExist
+        await this.telegramLogger.logAlert(
+          'Sell',
+          `Sell order ${id}: CeyPay needs the member's originator record and their KYC can't supply it (${error.message}).`,
+          { level: 'stopped', fields: [['User', `#UID${order.user_id}`]] },
+        );
+        await this.failPayout(
+          order,
+          `Originator record: ${error.message}`,
+          payoutMayExist,
+        );
+        return;
+      }
       const err =
         error instanceof CeyPayError
           ? error
@@ -966,7 +1012,8 @@ export class SellService {
       if (err.status === 422) {
         await this.telegramLogger.logAlert(
           'Sell',
-          `CeyPay rejected a ${order.amount_lkr} LKR payout (sell ${id}): ${err.message}. Top up the CeyPay float.`,
+          `CeyPay rejected a ${order.amount_lkr} LKR payout (sell ${id}): ${err.message}. ` +
+            'If it names the balance, top up the CeyPay LKR float; if it names CDD, the sale needs a verified customer and source of funds.',
         );
       }
       await this.failPayout(order, err.message, payoutMayExist);
