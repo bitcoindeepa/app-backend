@@ -35,6 +35,7 @@ jobs:
       - name: Check migration order
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.base_ref || github.event.before }}
+          PUSH_TO_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             echo "No base to compare against"; exit 0
@@ -42,9 +43,17 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE"
           git tag -f order-check-base FETCH_HEAD
           # main's migrations already ran in production: a back-merge may
-          # bring them in sorting before dev's, and they can't be renamed
-          git fetch --no-tags --depth=1 origin main
-          bun run migrations:check-order order-check-base FETCH_HEAD
+          # bring them in sorting before dev's, and they can't be renamed.
+          # On a push to main, origin/main is this push, whose migrations
+          # haven't run yet: production is the commit before it.
+          if [ "$PUSH_TO_MAIN" = "true" ]; then
+            production=order-check-base
+          else
+            git fetch --no-tags --depth=1 origin main
+            git tag -f order-check-production FETCH_HEAD
+            production=order-check-production
+          fi
+          bun run migrations:check-order order-check-base "$production"
       - run: npx tsc --noEmit
       - run: bun run test
       - run: bun run test:e2e

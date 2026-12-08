@@ -97,6 +97,23 @@ describe('migration order (#84)', () => {
       ]);
     });
 
+    it('fails a push to main merged out of order (production is the commit before the push)', () => {
+      const before = [
+        '20261211000003_add_subscription_end_tracking.ts',
+        '20261211000004_hotfix.ts',
+      ];
+      const { problems, warnings } = checkMigrationOrder({
+        base: 'main',
+        baseNames: before,
+        headNames: [...before, '20261211000002_merged_late.ts'],
+        production: before,
+      });
+      expect(warnings).toEqual([]);
+      expect(problems).toEqual([
+        expect.stringContaining('20261211000002_merged_late.ts sorts before'),
+      ]);
+    });
+
     it('still fails a removed migration and shared timestamps not in production', () => {
       const { problems } = checkMigrationOrder({
         base: 'dev',

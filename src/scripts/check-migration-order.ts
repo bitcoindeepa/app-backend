@@ -10,8 +10,9 @@
  * against the commit before the push: that second run catches two PRs that
  * each passed on their own but were merged in the wrong order.
  *
- * <production-ref> (CI: origin/main) lists the migrations already applied in
- * production. A back-merge of main into dev brings hotfix migrations that may
+ * <production-ref> lists the migrations already applied in production: CI
+ * passes origin/main, or on a push to main the commit before the push (the
+ * pushed migrations haven't run yet). A back-merge of main into dev brings hotfix migrations that may
  * sort before dev's newest; they can't be renamed, so they only warn.
  */
 import { execFileSync } from 'child_process';
