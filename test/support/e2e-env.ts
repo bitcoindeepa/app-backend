@@ -69,7 +69,7 @@ Object.assign(process.env, {
   REDIS_URL: testRedis,
   JWT_SECRET: 'test-jwt-secret',
   ENABLE_AUTH: 'true',
-  ADMIN_API_KEY: 'test-admin-key',
+  ADMIN_API_KEY: 'test-admin-key-0123456789',
   BETTER_AUTH_SECRET: 'test-better-auth-secret-at-least-32-chars',
   BETTER_AUTH_URL: 'http://localhost:3000',
   ADMIN_APP_URL: 'http://localhost:5173',

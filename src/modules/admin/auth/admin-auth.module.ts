@@ -1,9 +1,8 @@
 import { createHash } from 'crypto';
 import { Global, Inject, Module, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { Knex } from 'knex';
 import { Pool } from 'pg';
-import config from '../../../../knexfile';
+import { dbConnection } from '../../../../knexfile';
 import {
   type AdminAuth,
   type AdminAuthOptions,
@@ -24,18 +23,9 @@ import { adminPasswordResetEmail } from '../../email/admin-emails';
 
 const ADMIN_AUTH_POOL = Symbol('ADMIN_AUTH_POOL');
 
-/** Small dedicated pg pool for Better Auth, using the same DB settings as Knex. */
+/** Small dedicated pg pool for Better Auth, with the same connection settings as Knex. */
 export function createAdminAuthPool(): Pool {
-  const env = process.env.NODE_ENV || 'development';
-  const knexConfig =
-    (config as Record<string, Knex.Config>)[env] ?? config.development;
-  const connection = knexConfig.connection;
-  return new Pool({
-    ...(typeof connection === 'string'
-      ? { connectionString: connection }
-      : (connection as object)),
-    max: 5,
-  });
+  return new Pool({ ...dbConnection(process.env, { forApp: true }), max: 5 });
 }
 
 /** Options for createAdminAuth from the environment (also used by scripts). */
