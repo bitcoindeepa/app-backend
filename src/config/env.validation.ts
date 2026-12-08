@@ -186,6 +186,35 @@ class EnvironmentVariables {
   @IsString()
   CORS_ORIGIN?: string;
 
+  // Database connection (knexfile.ts dbConnection/dbPool). Empty = default.
+  // Connections per process (default 15); Better Auth adds 5, startup
+  // migrations 1. Keep replicas × (max + 6) under Postgres' max_connections.
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  DB_POOL_MAX?: number;
+
+  // Per-statement limit for the app's queries, ms (default 60000, 0 = none).
+  // Migrations and the knex CLI never get it.
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  DB_STATEMENT_TIMEOUT_MS?: number;
+
+  // Ends a session left idle inside a transaction, ms (default 300000,
+  // 0 = none): a leaked transaction can't hold its locks for ever
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  DB_IDLE_IN_TRANSACTION_TIMEOUT_MS?: number;
+
+  // TLS: disable | require (no certificate check) | verify. Unset: a
+  // DATABASE_URL's own sslmode decides (none = no TLS)
+  @ValidateIf((env: EnvironmentVariables) => !!env.DB_SSL)
+  @IsIn(['disable', 'require', 'verify'])
+  DB_SSL?: string;
+
   // Auth
   @IsString()
   @IsNotEmpty()
