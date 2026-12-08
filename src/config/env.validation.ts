@@ -337,6 +337,17 @@ class EnvironmentVariables {
   @IsNotEmpty()
   ADMIN_APP_URL?: string;
 
+  // Resend (admin invites and password resets). Unset: nothing is emailed,
+  // and the dashboard shows the invite link to pass on instead.
+  @IsOptional()
+  @IsString()
+  RESEND_API_KEY?: string;
+
+  // Sender on a domain verified in Resend, e.g. BitcoinDeepa <admin@bitcoindeepa.com>
+  @IsOptional()
+  @IsString()
+  EMAIL_FROM?: string;
+
   // PayHere
   @ValidateIf(isProduction)
   @IsString()

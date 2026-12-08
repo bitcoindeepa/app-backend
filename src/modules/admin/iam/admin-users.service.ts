@@ -2,20 +2,17 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
-  Inject,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
-import type { AdminAuth } from '../auth/admin-auth.config';
-import { ADMIN_AUTH, ADMIN_ROLE } from '../auth/admin-auth.constants';
+import { ADMIN_ROLE } from '../auth/admin-auth.constants';
 import {
   type AdminAccess,
   canManageGrant,
   loadRoleGrant,
 } from './admin-access';
-import type { CreateAdminDto } from './dto/create-admin.dto';
 import { SUPER_ADMIN_ROLE_ID } from './iam.constants';
 
 export interface AdminUserView {
@@ -55,10 +52,7 @@ const DEACTIVATED_REASON = 'Deactivated by an admin';
 
 @Injectable()
 export class AdminUsersService {
-  constructor(
-    private readonly db: KnexService,
-    @Inject(ADMIN_AUTH) private readonly auth: AdminAuth,
-  ) {}
+  constructor(private readonly db: KnexService) {}
 
   private query(knex: Knex | Knex.Transaction) {
     return knex('admin_user as u')
@@ -82,30 +76,6 @@ export class AdminUsersService {
     const row = await this.query(this.db.knex).where('u.id', id).first();
     if (!row) throw new NotFoundException('Admin not found');
     return toView(row);
-  }
-
-  async create(
-    actor: AdminAccess,
-    { email, name, password, roleId }: CreateAdminDto,
-  ) {
-    await this.assertCanAssign(this.db.knex, actor, roleId);
-    const existing = await this.db
-      .knex('admin_user')
-      .whereRaw('lower(email) = ?', [email])
-      .first<{ id: string } | undefined>('id');
-    if (existing) {
-      throw new ConflictException('An admin with this email already exists');
-    }
-    // Server-side call (no headers): bypasses disableSignUp, like admin:create.
-    // The caller is already checked by AdminSessionGuard (iam write).
-    const { user } = await this.auth.api.createUser({
-      body: { email, password, name, role: ADMIN_ROLE },
-    });
-    await this.db
-      .knex('admin_user')
-      .where({ id: user.id })
-      .update({ role_id: roleId });
-    return this.get(user.id);
   }
 
   async setRole(
