@@ -293,6 +293,29 @@ class EnvironmentVariables {
   @Matches(/(^| )profile( |$)/)
   TELEGRAM_OIDC_SCOPE?: string;
 
+  // Sign in with CeyPass (the shared Ceylon Cash account). Off until
+  // CEYPASS_CLIENT_ID is set: the app's client ID from CeyPass (a public
+  // client, PKCE, no secret). Its redirect URI defaults to
+  // BASE_URL + /auth/ceypass/callback and must be the one registered there.
+  @IsOptional()
+  @IsUrl({ require_tld: false, require_protocol: true })
+  CEYPASS_URL?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  CEYPASS_CLIENT_ID?: string;
+
+  @IsOptional()
+  @IsUrl({ require_tld: false, require_protocol: true })
+  CEYPASS_REDIRECT_URI?: string;
+
+  // Defaults to 'openid contact' (contact adds the email); must keep openid
+  @IsOptional()
+  @IsString()
+  @Matches(/(^| )openid( |$)/)
+  CEYPASS_SCOPE?: string;
+
   // Express "trust proxy": hops in front of us (Railway's edge), so req.ip is
   // the real client for the login rate limits. A number of hops, or a
   // comma-separated list of proxy IPs/CIDRs. Required in production: unset,

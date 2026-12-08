@@ -164,7 +164,7 @@ describe('Settlement (e2e)', () => {
       .update({ last_retry_at: new Date(0) });
     await settlement.retryUnsettledTransactions();
     expect(ctx.bitcoinDeepa.findSettlementTransfer).toHaveBeenCalledWith(
-      Number(USER),
+      USER,
       'P1',
       expect.anything(),
     );
@@ -231,7 +231,7 @@ describe('Settlement (e2e)', () => {
       ctx.bitcoinDeepa.findSettlementTransfer.mockResolvedValueOnce(true);
       await settlement.retryUnsettledTransactions();
       expect(ctx.bitcoinDeepa.findSettlementTransfer).toHaveBeenCalledWith(
-        Number(USER),
+        USER,
         'P1',
         expect.anything(),
       );
@@ -243,7 +243,7 @@ describe('Settlement (e2e)', () => {
       await asPreviousRelease(2);
       await settlement.retryUnsettledTransactions();
       expect(ctx.bitcoinDeepa.findSettlementTransfer).toHaveBeenCalledWith(
-        Number(USER),
+        USER,
         'P1',
         expect.anything(),
       );

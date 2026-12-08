@@ -50,7 +50,7 @@ describe('P2pBotClient (bot docs/dca-backend-integration.md §5)', () => {
     await client.request(
       'POST',
       '/api/v1/p2p/send',
-      { kind: 'user', telegramId: '111' },
+      { kind: 'user', userId: '111' },
       body,
     );
 
@@ -77,7 +77,7 @@ describe('P2pBotClient (bot docs/dca-backend-integration.md §5)', () => {
   it('V2 GET signs the empty body', async () => {
     await client.request('GET', '/api/v1/p2p/me', {
       kind: 'user',
-      telegramId: '111',
+      userId: '111',
     });
     const { headers } = sent();
     const message = [
@@ -116,13 +116,37 @@ describe('P2pBotClient (bot docs/dca-backend-integration.md §5)', () => {
     expect(verifies(message, headers['X-Signature'])).toBe(true);
   });
 
-  it('refuses a non-numeric user id without calling the bot', async () => {
-    await expect(
-      client.request('GET', '/api/v1/p2p/me', {
-        kind: 'user',
-        telegramId: '1\n2',
-      }),
-    ).rejects.toThrow(/numeric/);
+  it('names a member without Telegram by their account ID', async () => {
+    const accountId = '0b7f3c1e-4a2d-4c8e-9f10-2a3b4c5d6e7f';
+    await client.request('GET', '/api/v1/p2p/me', {
+      kind: 'user',
+      userId: accountId,
+    });
+    const { headers } = sent();
+    expect(headers['X-BDB-User']).toBe(accountId);
+    const message = [
+      'BDB-P2P-ED25519-V2',
+      'GET',
+      '/api/v1/p2p/me',
+      '',
+      headers['X-Timestamp'],
+      headers['X-Nonce'],
+      accountId,
+      hex(''),
+    ].join('\n');
+    expect(verifies(message, headers['X-Signature'])).toBe(true);
+  });
+
+  it('refuses anything but a member id without calling the bot', async () => {
+    for (const userId of [
+      '1\n2',
+      'alice',
+      '0B7F3C1E-4A2D-4C8E-9F10-2A3B4C5D6E7F',
+    ]) {
+      await expect(
+        client.request('GET', '/api/v1/p2p/me', { kind: 'user', userId }),
+      ).rejects.toThrow(/member ID/);
+    }
     expect(request).not.toHaveBeenCalled();
   });
 });

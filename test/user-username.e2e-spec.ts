@@ -6,6 +6,7 @@ import {
   USER,
   OTHER_USER,
 } from './support/test-app';
+import { accountIdForTelegramId } from '../src/modules/user/member-id';
 
 describe('Usernames: claim, availability, send lookup (e2e)', () => {
   let ctx: TestContext;
@@ -93,6 +94,7 @@ describe('Usernames: claim, availability, send lookup (e2e)', () => {
       .expect(200);
     expect(found.body).toEqual({
       telegram_id: Number(OTHER_USER),
+      account_id: accountIdForTelegramId(OTHER_USER),
       username: 'nimal',
       name: 'Nimal S.',
       avatar_seed: 'seed1',
