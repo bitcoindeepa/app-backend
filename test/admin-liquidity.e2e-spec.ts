@@ -33,7 +33,7 @@ describe('Admin liquidity (e2e)', () => {
     process.env.BITCOINDEEPA_TG_ID_CEYLONCASH_MULTISIG = MULTISIG_TG_ID;
     await resetData(ctx);
     cookies = await signInAdmin(ctx);
-    ctx.bitcoinDeepa.getUserBalance.mockImplementation((id: number) =>
+    ctx.bitcoinDeepa.getUserBalance.mockImplementation((id: string) =>
       Promise.resolve(
         String(id) === DCA_TG_ID
           ? {
@@ -110,9 +110,7 @@ describe('Admin liquidity (e2e)', () => {
 
   it('shows the wallets and when the DCA wallet needs a top-up', async () => {
     const { body } = await get().expect(200);
-    expect(ctx.bitcoinDeepa.getUserBalance).toHaveBeenCalledWith(
-      Number(DCA_TG_ID),
-    );
+    expect(ctx.bitcoinDeepa.getUserBalance).toHaveBeenCalledWith(DCA_TG_ID);
     expect(body.btcLkr).toBe(21_450_000);
     expect(body.wallets).toEqual([
       expect.objectContaining({

@@ -163,7 +163,7 @@ export class AdminLiquidityService {
       };
     }
     try {
-      const b = await this.bitcoinDeepa.getUserBalance(telegramId);
+      const b = await this.bitcoinDeepa.getUserBalance(String(telegramId));
       const available = spendableSats(b);
       if (
         !b.success ||
