@@ -304,8 +304,11 @@ PORT=3000
 
 **Authentication Coverage:**
 - All endpoints requiring user context are protected with `@UseGuards(ConditionalAuthGuard)`
-- Public endpoints: Package listing, PayHere webhook, Telegram authentication
+- Public endpoints: Package listing, PayHere webhook, Telegram authentication, `GET /price`
 - Protected endpoints: User creation, subscription management, transaction history
+
+### Price (public)
+- `GET /price` - `{ btcLkr, btcUsd, usdtLkr }` from `getBtcLkrRate()` (cached), no auth, for the website's sats converter and ticker. `Cache-Control: public, max-age=30`; 503 (uncached) while either rate is down. An estimate only, never a quote
 
 ### Authentication
 - `GET /auth/telegram/start`, `GET /auth/telegram/callback` - web login (OIDC redirect), sets the session cookie
