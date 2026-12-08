@@ -38,6 +38,8 @@ import { PayHereNotificationDto } from './dto/payhere-notification.dto';
 import { errorMessage } from '../../common/error-message';
 import { computeBuyFees } from '../../common/buy-fees';
 import { transferMemo } from '../settlement/transfer-memo';
+import { stoppedSettlementsQuery } from '../settlement/review-queues';
+import { MAX_SETTLEMENT_ATTEMPTS } from '../settlement/settlement.constants';
 import { saleCollectMemo, SellStatus } from '../sell/sell.constants';
 import {
   BUY_ORDER_EXPIRY_GRACE_MINUTES,
@@ -45,6 +47,11 @@ import {
   paidOneTimeLkr,
 } from '../../common/buy-limits';
 import { NOT_IN_HISTORY_SELL_STATUSES } from '../sell/sell.constants';
+import {
+  unpaidBuyOrderView,
+  type BuyOrderView,
+  type PendingBuyOrderRow,
+} from '../buy/buy-order-view';
 import {
   toSellOrderView,
   type SellOrderRow,
@@ -159,7 +166,8 @@ export type TransactionWithPackage = Transaction & {
 
 export type HistoryItem =
   | (TransactionWithPackage & { type: 'BUY' })
-  | { type: 'SELL'; created_at: Date; sell_order: SellOrderView };
+  | { type: 'SELL'; created_at: Date; sell_order: SellOrderView }
+  | { type: 'PENDING_BUY'; created_at: Date; buy_order: BuyOrderView };
 
 export interface PaginatedTransactions {
   transactions: HistoryItem[];
@@ -169,8 +177,6 @@ export interface PaginatedTransactions {
   has_more: boolean;
 }
 
-/** Settlement attempts per payment before it waits for a human */
-export const MAX_SETTLEMENT_ATTEMPTS = 5;
 /** Longest a /send can be in flight (BITCOINDEEPA_SEND_TIMEOUT 95s) plus margin */
 const SEND_IN_FLIGHT_MS = 2 * 60_000;
 const DEPOSIT_RESET_THROTTLE_SECONDS = 30;
@@ -274,7 +280,7 @@ export class TransactionService {
     const updated = await this.knexService
       .knex('transaction')
       .where({ payhere_pay_id, settled: false })
-      .update({ retry_count: 0, last_retry_at: null });
+      .update(this.freshAttempts());
     if (!updated) {
       throw new NotFoundException(
         `No unsettled transaction with payment_id ${payhere_pay_id}`,
@@ -282,6 +288,55 @@ export class TransactionService {
     }
 
     this.logger.warn(`Settlement retries reset for ${payhere_pay_id}`);
+    return { payhere_pay_id };
+  }
+
+  /**
+   * The columns that give a payment its settlement attempts back. A row whose
+   * last attempt recorded no outcome (settlement_failure NULL with attempts
+   * used: a crash mid-send, or the previous release) restarts at 1, not 0:
+   * SettlementService.mayHaveGoneThrough reads "no outcome + retry_count > 0"
+   * as "an earlier send may have gone through", which makes the next attempt
+   * look in the bot history first and refuse to send blind when it can't. At
+   * 0 that signal would be gone and the next attempt would send straight
+   * away, possibly with a memo the bot won't dedupe against the earlier one.
+   */
+  private freshAttempts() {
+    return {
+      retry_count: this.knexService.knex.raw(
+        'CASE WHEN settlement_failure IS NULL AND retry_count > 0 THEN 1 ELSE 0 END',
+      ),
+      last_retry_at: null,
+    };
+  }
+
+  /**
+   * The dashboard's Retry: like resetRetryCount, but only for a payment whose
+   * settlement stopped (the review page's "Paid but not settled" list), so a
+   * click can't restart a payment that is held, waiting for approval in the
+   * bot, or still retrying. The reset keeps the signal that an earlier send
+   * may have gone through (freshAttempts), so the next attempt still looks in
+   * the bot history before sending, and doesn't send at all while that history
+   * can't be read. 404 unless it is stopped.
+   */
+  async retryStoppedSettlement(
+    payhere_pay_id: string,
+    by: string,
+  ): Promise<{ payhere_pay_id: string }> {
+    const updated = await stoppedSettlementsQuery(this.knexService.knex)
+      .where('transaction.payhere_pay_id', payhere_pay_id)
+      .update(this.freshAttempts());
+    if (!updated) {
+      throw new NotFoundException(
+        `Payment ${payhere_pay_id} is not a settlement that stopped (settled, held, waiting for approval or still retrying)`,
+      );
+    }
+    this.logger.warn(`Settlement retries reset for ${payhere_pay_id} by ${by}`);
+    await this.telegramLoggerService.logAlert(
+      'Settlement',
+      `Retry requested for ${payhere_pay_id} by ${by}. Settlement tries it again within a minute.`,
+      { level: 'waiting', title: 'retry requested' },
+    );
     return { payhere_pay_id };
   }
 
@@ -365,12 +420,14 @@ export class TransactionService {
    */
   async releaseHold(
     payhere_pay_id: string,
+    by?: string,
   ): Promise<{ payhere_pay_id: string; hold_reason: string }> {
     const row = await this.knexService.knex.transaction(async (trx) => {
       const held = await trx<Transaction>('transaction')
         .select('hold_reason')
         .where({ payhere_pay_id, settled: false })
         .whereNotNull('hold_reason')
+        .whereNull('refunded_at')
         .forUpdate()
         .first();
       if (!held?.hold_reason) return null;
@@ -385,11 +442,46 @@ export class TransactionService {
       );
     }
     this.logger.warn(
-      `Hold released for ${payhere_pay_id} (was: ${row.hold_reason}) - it will be settled`,
+      `Hold released for ${payhere_pay_id} (was: ${row.hold_reason})${by ? ` by ${by}` : ''} - it will be settled`,
     );
     await this.telegramLoggerService.logAlert(
       'Settlement',
-      `Hold released for one-time buy ${payhere_pay_id} (was: ${row.hold_reason}). It will be settled.`,
+      `Hold released for one-time buy ${payhere_pay_id} (was: ${row.hold_reason})${by ? ` by ${by}` : ''}. It will be settled.`,
+    );
+    return { payhere_pay_id, hold_reason: row.hold_reason };
+  }
+
+  /**
+   * Close a held one-time buy that was refunded in PayHere instead of being
+   * released: nothing else would ever mark it dealt with (PayHere's refunds
+   * don't reliably notify us). hold_reason stays, so settlement never pays
+   * it; refunded_at takes it off the review page and the reminder. One
+   * conditional update, so it can't race a release. 404 unless it is a held,
+   * unsettled SUCCESS payment not already marked.
+   */
+  async markHeldBuyRefunded(
+    payhere_pay_id: string,
+    by: string,
+  ): Promise<{ payhere_pay_id: string; hold_reason: string }> {
+    const [row] = await this.knexService
+      .knex('transaction')
+      .where({ payhere_pay_id, status: 'SUCCESS', settled: false })
+      .whereNotNull('hold_reason')
+      .whereNull('refunded_at')
+      .update({ refunded_at: this.knexService.knex.fn.now(), refunded_by: by })
+      .returning<{ hold_reason: string }[]>('hold_reason');
+    if (!row) {
+      throw new NotFoundException(
+        `No held, unsettled payment ${payhere_pay_id} waiting to be released or refunded`,
+      );
+    }
+    this.logger.warn(
+      `Held buy ${payhere_pay_id} (${row.hold_reason}) marked as refunded in PayHere by ${by}`,
+    );
+    await this.telegramLoggerService.logAlert(
+      'Settlement',
+      `Held one-time buy ${payhere_pay_id} (was: ${row.hold_reason}) marked as refunded in PayHere by ${by}. It will not be settled.`,
+      { level: 'waiting', title: 'held buy refunded' },
     );
     return { payhere_pay_id, hold_reason: row.hold_reason };
   }
@@ -405,6 +497,7 @@ export class TransactionService {
   async confirmPayHereCancel(
     payhere_sub_id: string,
     alreadyCancelled: boolean,
+    by?: string,
   ): Promise<{ payhere_sub_id: string; ended_reason: string }> {
     const plan = await this.knexService
       .knex<Subscription>('subscription')
@@ -431,15 +524,16 @@ export class TransactionService {
       }
       if (refusal) {
         throw new BadGatewayException(
-          `${refusal}. If it is already cancelled in the PayHere portal, call again with ?already_cancelled=true.`,
+          `${refusal}. If it is already cancelled in the PayHere portal, mark it as already cancelled.`,
         );
       }
     }
 
     await this.recordPayHereCancelled(payhere_sub_id);
-    const how = alreadyCancelled
-      ? 'marked as cancelled in PayHere by hand'
-      : 'cancelled at PayHere';
+    const how =
+      (alreadyCancelled
+        ? 'marked as cancelled in PayHere by hand'
+        : 'cancelled at PayHere') + (by ? ` by ${by}` : '');
     this.logger.warn(
       `Subscription ${payhere_sub_id} (${plan.ended_reason}, user ${plan.user_id}) ${how}`,
     );
@@ -1635,15 +1729,23 @@ export class TransactionService {
     }
   }
 
+  /**
+   * `includePending`: also list the member's one-time checkouts that PayHere
+   * hasn't notified us about yet and that can still be paid (`PENDING_BUY`),
+   * so a buy shows the moment the member is back from PayHere instead of when
+   * its webhook lands. Opt-in: builds that predate the item type would read
+   * it as a purchase.
+   */
   async getTransactionsByUserIdPaginated(
     user_id: string,
     page: number,
     limit: number,
+    includePending = false,
   ): Promise<PaginatedTransactions> {
     const result = await this.redisService.getOrSet(
-      CacheKeys.transaction.list(user_id, page, limit),
+      CacheKeys.transaction.list(user_id, page, limit, includePending),
       120,
-      () => this.loadTransactionsPage(user_id, page, limit),
+      () => this.loadTransactionsPage(user_id, page, limit, includePending),
     );
     return result!;
   }
@@ -1652,44 +1754,61 @@ export class TransactionService {
     user_id: string,
     page: number,
     limit: number,
+    includePending: boolean,
   ): Promise<PaginatedTransactions> {
     const knex = this.knexService.knex;
     // Purchases and sales as one list, so a page is cut across both
-    const feed = () =>
-      knex.from(
-        knex('transaction')
-          .select(
-            knex.raw("'BUY' as type"),
-            'payhere_pay_id as id',
-            'created_at',
-          )
-          .where('user_id', user_id)
-          .unionAll(
-            knex('sell_order')
-              .select(
-                knex.raw("'SELL' as type"),
-                knex.raw('id::text as id'),
-                'created_at',
-              )
-              .where('user_id', user_id)
-              .whereNotIn('status', NOT_IN_HISTORY_SELL_STATUSES),
-          )
-          .as('feed'),
-      );
+    const feed = () => {
+      const sources = knex('transaction')
+        .select(knex.raw("'BUY' as type"), 'payhere_pay_id as id', 'created_at')
+        .where('user_id', user_id)
+        .unionAll(
+          knex('sell_order')
+            .select(
+              knex.raw("'SELL' as type"),
+              knex.raw('id::text as id'),
+              'created_at',
+            )
+            .where('user_id', user_id)
+            .whereNotIn('status', NOT_IN_HISTORY_SELL_STATUSES),
+        );
+      if (includePending) {
+        // A checkout waiting for PayHere: once any payment of it is recorded,
+        // that transaction row stands for it; once it expires it drops off
+        void sources.unionAll(
+          knex('buy_order as o')
+            .select(
+              knex.raw("'PENDING_BUY' as type"),
+              knex.raw('o.order_id::text as id'),
+              'o.created_at',
+            )
+            .where('o.user_id', user_id)
+            .where('o.kind', 'ONE_TIME')
+            .where('o.expires_at', '>', knex.raw('now()'))
+            .whereNotExists((q) => {
+              void q
+                .select(knex.raw('1'))
+                .from('transaction as t')
+                .whereRaw('t.payhere_order_id = o.order_id');
+            }),
+        );
+      }
+      return knex.from(sources.as('feed'));
+    };
 
     const [countResult] = await feed().count<{ count: string }[]>('* as count');
     const totalCount = Number(countResult.count);
     const totalPages = Math.ceil(totalCount / limit);
 
     const pageRows = await feed()
-      .select<{ type: 'BUY' | 'SELL'; id: string }[]>('type', 'id')
+      .select<{ type: HistoryItem['type']; id: string }[]>('type', 'id')
       .orderBy([
         { column: 'created_at', order: 'desc' },
         { column: 'id', order: 'desc' },
       ])
       .limit(limit)
       .offset((page - 1) * limit);
-    const idsOf = (type: 'BUY' | 'SELL') =>
+    const idsOf = (type: HistoryItem['type']) =>
       pageRows.filter((r) => r.type === type).map((r) => r.id);
 
     // Joined with package info so callers get the LKR amount and plan name
@@ -1710,10 +1829,37 @@ export class TransactionService {
             .where('user_id', user_id)
             .whereIn('id', sellIds);
 
+    const pendingIds = idsOf('PENDING_BUY');
+    const pending =
+      pendingIds.length === 0
+        ? []
+        : await knex<PendingBuyOrderRow>('buy_order')
+            .select(
+              'order_id',
+              'amount',
+              'currency',
+              'created_at',
+              'expires_at',
+            )
+            .where('user_id', user_id)
+            .whereIn('order_id', pendingIds);
+
     const buyById = new Map(buys.map((b) => [b.payhere_pay_id, b]));
     const sellById = new Map(sells.map((s) => [s.id, s]));
+    const pendingById = new Map(pending.map((o) => [o.order_id, o]));
     const transactions: HistoryItem[] = [];
     for (const { type, id } of pageRows) {
+      if (type === 'PENDING_BUY') {
+        const order = pendingById.get(id);
+        if (order) {
+          transactions.push({
+            type: 'PENDING_BUY',
+            created_at: order.created_at,
+            buy_order: unpaidBuyOrderView(order),
+          });
+        }
+        continue;
+      }
       if (type === 'BUY') {
         const buy = buyById.get(id);
         if (buy) {

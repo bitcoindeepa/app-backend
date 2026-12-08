@@ -9,6 +9,7 @@ import {
   userBlockHtml,
   userLabel,
 } from './user-identity.service';
+import { TELEGRAM_TIMEOUT_MS } from '../../common/http-timeout';
 
 export interface TgMessage {
   id: number | null;
@@ -477,6 +478,7 @@ export class TelegramLoggerService {
             text,
             parse_mode: 'HTML',
           }),
+          signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
         },
       );
       if (!response.ok) {
@@ -609,6 +611,7 @@ export class TelegramLoggerService {
             ...(this.logTopicId && { message_thread_id: this.logTopicId }),
             ...payload,
           }),
+          signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
         },
       );
       const data = (await response.json().catch(() => ({}))) as {

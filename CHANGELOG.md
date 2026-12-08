@@ -6,9 +6,40 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ## [Unreleased]
 
+### New
+
+- **Sells in the admin dashboard**: `GET /admin/sells` lists every sell order (filter by status and Sri Lanka day, search by order id, member id or name) with the LKR breakdown, rate, collect state, failure reason and the payout bank (name and last 4 digits only). `GET /admin/analytics/summary` gains `sells`, `GET /admin/analytics/daily` gains `soldLkr` and `sales`, and two new endpoints feed the dashboard widgets: `GET /admin/analytics/breakdowns` (KYC funnel, active plans, sell orders by status) and `GET /admin/analytics/price` (live BTC/LKR and both sides' fees). The dashboard's Sells page and its sells, price and plan widgets need these
+- **Buyers vs price for the admin dashboard**: `GET /admin/analytics/buyers-vs-price?period=dip|24h|7d|30d|3m|1y|all&oneTimeOnly=` returns the BTC/LKR line from `exchange_rate_log` with each member's settled buys over it (grouped per member per time bucket, so long periods stay bounded), a top-buyers list and totals. Admin session only; only the handle, avatar seed and amounts leave the database. Cached 20 s in Redis. `dip` starts at the highest price of the last 7 days
+
 ### Changed
 
 - **Ops logs and alerts name members the same way everywhere**: `Telegram:` (their Telegram username, linked, no `@`), `App user:` (their Bitcoin Deepa @username) and `#UID<id>`. Alerts carry the member as a field (`userField(userId)`), the 3-hourly reminder uses the same label. A member with no stored Telegram username is looked up once with the bot's `getChat` and stored in `user.tg_username` (failures are retried after a while, not on every log). Where the ops log isn't configured (`TELEGRAM_BOT_TOKEN` or `LOG_GROUP_ID` unset, e.g. local dev and tests) only our DB is read: no `getChat` calls and nothing stored (#174)
+
+## [2.3.0] - 2026-12-04
+
+### New
+
+- **Review page in the admin dashboard** (`/admin/settlement-reviews`): everything the 3-hourly "Waiting for review" reminder lists - payments whose settlement stopped, held one-time buys, sales in `NEEDS_REVIEW` and replaced plans PayHere may still bill - with the member and the reason, plus buttons for the fixes that needed `curl` and the admin key: **Retry** a stopped settlement, **Release** a held buy, **Mark refunded** for a held buy refunded in PayHere, **Cancel at PayHere** or record a manual cancel. Actions are audited and named in the alert (`by admin:<email>`). Retry only restarts a payment whose settlement stopped (not one held, retrying or waiting for approval in the bot), and keeps the "an earlier send may have gone through" signal so the next attempt still checks the bot history first. The page lists items at once and keeps old ones (the reminder waits 30 min and drops buys after 7 days), and the reminder now links to it. `pending-count` drives a sidebar badge. The `x-admin-key` endpoints stay. `GET /buy/orders/:id` returns `refunded` (#176)
+- **Unpaid one-time checkouts show in history until their payment lands**: `GET /transaction/list?include_pending=true` also returns `PENDING_BUY` items (the `GET /buy/orders/:id` view) for unexpired checkouts with no payment recorded yet. Opt-in, so older app builds never get one. Already live on `main` as a hotfix (#186)
+
+### Fixed
+
+- **Sales pay out again**: the CeyPay off-ramp now sends the fields CeyPay requires (`floatCurrency: 'LKR'` from our LKR float, no `fxLockId`, and Travel Rule provenance), and members are registered at CeyPay with their originator record from the approved Didit decision. A member CeyPay registered before records were required is re-posted and the payout tried once more. `bun run backfill:ceypay-originators` posts records for existing members. Already live on `main` as a hotfix (#185)
+- **`GET /health` no longer reports a healthy instance as down**: it dropped the 150 MB heap/RSS and disk checks (the process sits near that at idle) and is now a readiness check of the database and Redis only, each with a 3 s timeout. **Neither health route returns internals any more**: a dependency that is down shows `"message": "unavailable"` instead of its error text, and `GET /health/simple` (liveness, still what Railway checks) returns just `{ "status": "ok" }` (#169, closes #116)
+- **Didit and Telegram calls time out** (10 s and 5 s) instead of waiting up to 300 s, so a stalled Telegram call can no longer hold up settlement or the sell crons. A Didit timeout answers 503 (#178, closes #99)
+- **`KycVerifiedGuard` always checks KYC** wherever it is applied; it no longer depends on a separate `@RequireKyc()` decorator, which is removed. Every KYC-only route already had both, so nothing was exposed (#179, closes #128)
+
+### Security
+
+- **The `analytics_readonly` role reads an allow-list only** (`package`, `subscription`, `transaction`, `buy_order`, `sell_order`, `exchange_rate_log`, `user_public`). It had been able to read every table created since it was added, including sessions, login attempts, passkeys and bank accounts. `user_public` no longer shows `kyc_session_id` or `kyc_rejection_reason` (#177, closes #90)
+
+### Upgrading
+
+- 2 migrations run on startup, both safe while 2.2.0 is still serving:
+  - `20261211000004_add_transaction_refunded_at`: nullable `refunded_at` / `refunded_by` on `transaction` (#176)
+  - `20261213000000_restrict_analytics_readonly`: revokes the analytics role's grants and grants the allow-list (#177). After deploy, `SELECT table_name FROM information_schema.role_table_grants WHERE grantee = 'analytics_readonly';` should list only those seven
+- No new env vars
+- Deploy this backend before the admin dashboard release: its review page calls `/admin/settlement-reviews`
 
 ## [2.2.0] - 2026-11-29
 
