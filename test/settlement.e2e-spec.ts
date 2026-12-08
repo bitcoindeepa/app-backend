@@ -723,7 +723,7 @@ describe('Settlement (e2e)', () => {
     const reset = (id: string) =>
       request(ctx.app.getHttpServer())
         .post(`/transaction/reset-retry-count/${id}`)
-        .set('x-admin-key', 'test-admin-key');
+        .set('x-admin-key', 'test-admin-key-0123456789');
     await reset('P-other').expect(404);
     expect(await tx()).toMatchObject({ retry_count: 5 });
 

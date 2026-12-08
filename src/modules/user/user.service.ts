@@ -9,12 +9,16 @@ import { accountIdForTelegramId, isTelegramId } from './member-id';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { KnexService } from '../knex/knex.service';
-import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../telegram-logger/telegram-logger.service';
 import { LarkService } from '../lark/lark.service';
 import { kycIssuesFrom } from '../didit/kyc-issues.util';
 import { verifiedNameFrom } from '../didit/verified-name.util';
 import { diditSessionConsoleUrl } from '../didit/console-url.util';
 import { errorMessage } from '../../common/error-message';
+import { cleanTgUsername } from '../../common/tg-username';
 import {
   DiditStatusMapping,
   KycStatus,
@@ -77,13 +81,7 @@ export interface TelegramProfile {
   tg_username?: string | null;
 }
 
-/** Telegram usernames: 4-32 of letters, digits and _ (anything else isn't stored) */
-const TG_USERNAME_PATTERN = /^[A-Za-z0-9_]{4,32}$/;
-
-export const cleanTgUsername = (value?: string | null): string | null => {
-  const name = value?.trim().replace(/^@/, '');
-  return name && TG_USERNAME_PATTERN.test(name) ? name : null;
-};
+export { cleanTgUsername };
 
 export interface ProfileDetails {
   first_name: string;
@@ -451,6 +449,13 @@ export class UserService {
   ): Promise<void> {
     try {
       const user = await this.getUserById(userId);
+      // Not stored yet for some members: the logger asks the bot (and stores it)
+      const tgUsername =
+        user?.tg_username ??
+        (await this.telegramLogger
+          .describeUsers([userId])
+          .then((found) => found.get(userId)?.telegram)
+          .catch(() => undefined));
       const diditUrl = diditSessionConsoleUrl(
         this.configService.get<string>('DIDIT_CONSOLE_PATH'),
         didit.session_id,
@@ -465,7 +470,7 @@ export class UserService {
           { label: 'Username', value: user?.username && `@${user.username}` },
           {
             label: 'Telegram',
-            value: user?.tg_username && `@${user.tg_username}`,
+            value: tgUsername && `@${tgUsername}`,
           },
           { label: 'Email', value: user?.email },
           // Without a console link, the reviewer can still search the session
@@ -494,14 +499,16 @@ export class UserService {
     try {
       const issues = kycIssuesFrom(didit.decision);
       const lines = [
-        `KYC verification declined for user #UID${userId}`,
+        'KYC verification declined',
         `Reason: ${reason ?? 'Verification declined'}`,
         ...(issues.length > 0
           ? ['Issues:', ...issues.map((issue) => `- ${issue}`)]
           : []),
         ...(didit.session_id ? [`Didit session: ${didit.session_id}`] : []),
       ];
-      await this.telegramLogger.logAlert('KYC', lines.join('\n'));
+      await this.telegramLogger.logAlert('KYC', lines.join('\n'), {
+        fields: [userField(userId)],
+      });
     } catch (error) {
       this.logger.error(
         `KYC decline alert for user ${userId} failed: ${errorMessage(error)}`,

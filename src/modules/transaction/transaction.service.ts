@@ -49,6 +49,11 @@ import {
 } from '../../common/buy-limits';
 import { NOT_IN_HISTORY_SELL_STATUSES } from '../sell/sell.constants';
 import {
+  unpaidBuyOrderView,
+  type BuyOrderView,
+  type PendingBuyOrderRow,
+} from '../buy/buy-order-view';
+import {
   toSellOrderView,
   type SellOrderRow,
   type SellOrderView,
@@ -162,7 +167,8 @@ export type TransactionWithPackage = Transaction & {
 
 export type HistoryItem =
   | (TransactionWithPackage & { type: 'BUY' })
-  | { type: 'SELL'; created_at: Date; sell_order: SellOrderView };
+  | { type: 'SELL'; created_at: Date; sell_order: SellOrderView }
+  | { type: 'PENDING_BUY'; created_at: Date; buy_order: BuyOrderView };
 
 export interface PaginatedTransactions {
   transactions: HistoryItem[];
@@ -244,6 +250,17 @@ class OneTimeOrderAsSubscriptionException extends BadRequestException {
   constructor() {
     super('order_id is a one-time checkout, not a subscription');
   }
+}
+
+/**
+ * PayHere sends payment_id 0 on a notification with no charge behind it
+ * (a recurring charge that failed, e.g. for low funds). It is never a
+ * payment: every such notification carries the same id.
+ */
+export function isNoPaymentId(payment_id: string | undefined): boolean {
+  // payment_id is optional in the DTO: a notification without one is refused
+  // by handlePayHereNotification (400), so this must not throw on it
+  return payment_id?.trim() === '0';
 }
 
 @Injectable()
@@ -620,6 +637,19 @@ export class TransactionService {
     if (!payment_id) return { action: 'process' }; // refused later as invalid
     const success = this.getPayHereStatusMapped(data.status_code) === 'SUCCESS';
 
+    // No charge was made (a failed renewal, a stopped plan): nothing to look
+    // up, and nothing is recorded as a payment. It must still reach
+    // handlePayHereNotification, which applies what it says about the plan.
+    if (isNoPaymentId(payment_id)) {
+      return success
+        ? {
+            action: 'reject',
+            reason:
+              'SUCCESS with payment_id 0 (PayHere sends 0 only when no charge was made)',
+          }
+        : { action: 'process' };
+    }
+
     const known = await this.knexService
       .knex<Transaction>('transaction')
       .select('status')
@@ -905,7 +935,13 @@ export class TransactionService {
         // PayHere saying it stopped is its confirmation that it no longer
         // bills the plan, also for a switched or duplicate plan we had
         // already turned off (that clears it from the review reminder).
-        if (subscriptionEnded) {
+        // Not from a payment_id 0 notice: no payment backs it, so nothing
+        // checks it with PayHere, and message_type / item_rec_status aren't
+        // signed, so the payer could replay their plan's signed notice with
+        // a stop added. The plan still ends here (it can only be their own:
+        // order_id is signed), but a switched or duplicate plan stays on the
+        // review page until someone confirms PayHere stopped billing it.
+        if (subscriptionEnded && !isNoPaymentId(payment_id)) {
           await trx('subscription')
             .update({ payhere_cancelled_at: trx.fn.now() })
             .where('payhere_sub_id', subscription_id)
@@ -920,16 +956,26 @@ export class TransactionService {
 
       // Set when this notification is what made the payment SUCCESS (a
       // resent SUCCESS must not re-activate a plan the user has since
-      // cancelled, or re-raise the paid-twice alert).
-      const { becameSuccess } = await this.upsertPayment(trx, {
-        payment_id,
-        status,
-        gross_amount: grossAmount,
-        bitcoinData,
-        user_id: userId,
-        link,
-        alerts,
-      });
+      // cancelled, or re-raise the paid-twice alert). payment_id 0 is a
+      // notice about the plan with no charge (checkWithPayHere refuses a
+      // SUCCESS with it): never a payment row, or every member's failed
+      // renewal would collide on the same id.
+      const { becameSuccess } = isNoPaymentId(payment_id)
+        ? { becameSuccess: false }
+        : await this.upsertPayment(trx, {
+            payment_id,
+            status,
+            gross_amount: grossAmount,
+            bitcoinData,
+            user_id: userId,
+            link,
+            alerts,
+          });
+      if (isNoPaymentId(payment_id)) {
+        this.logger.warn(
+          `PayHere ${oneTime ? `order ${order_id}` : `subscription ${subscription_id}`} (user ${userId}): ${status} with no payment (payment_id 0), not recorded as a payment${subscriptionEnded ? '; PayHere ended the plan' : ''}`,
+        );
+      }
 
       if (becameSuccess && subscription && !subscriptionEnded) {
         const activation = await this.activateIfFirstSuccess(
@@ -1724,15 +1770,23 @@ export class TransactionService {
     }
   }
 
+  /**
+   * `includePending`: also list the member's one-time checkouts that PayHere
+   * hasn't notified us about yet and that can still be paid (`PENDING_BUY`),
+   * so a buy shows the moment the member is back from PayHere instead of when
+   * its webhook lands. Opt-in: builds that predate the item type would read
+   * it as a purchase.
+   */
   async getTransactionsByUserIdPaginated(
     user_id: string,
     page: number,
     limit: number,
+    includePending = false,
   ): Promise<PaginatedTransactions> {
     const result = await this.redisService.getOrSet(
-      CacheKeys.transaction.list(user_id, page, limit),
+      CacheKeys.transaction.list(user_id, page, limit, includePending),
       120,
-      () => this.loadTransactionsPage(user_id, page, limit),
+      () => this.loadTransactionsPage(user_id, page, limit, includePending),
     );
     return result!;
   }
@@ -1741,44 +1795,61 @@ export class TransactionService {
     user_id: string,
     page: number,
     limit: number,
+    includePending: boolean,
   ): Promise<PaginatedTransactions> {
     const knex = this.knexService.knex;
     // Purchases and sales as one list, so a page is cut across both
-    const feed = () =>
-      knex.from(
-        knex('transaction')
-          .select(
-            knex.raw("'BUY' as type"),
-            'payhere_pay_id as id',
-            'created_at',
-          )
-          .where('user_id', user_id)
-          .unionAll(
-            knex('sell_order')
-              .select(
-                knex.raw("'SELL' as type"),
-                knex.raw('id::text as id'),
-                'created_at',
-              )
-              .where('user_id', user_id)
-              .whereNotIn('status', NOT_IN_HISTORY_SELL_STATUSES),
-          )
-          .as('feed'),
-      );
+    const feed = () => {
+      const sources = knex('transaction')
+        .select(knex.raw("'BUY' as type"), 'payhere_pay_id as id', 'created_at')
+        .where('user_id', user_id)
+        .unionAll(
+          knex('sell_order')
+            .select(
+              knex.raw("'SELL' as type"),
+              knex.raw('id::text as id'),
+              'created_at',
+            )
+            .where('user_id', user_id)
+            .whereNotIn('status', NOT_IN_HISTORY_SELL_STATUSES),
+        );
+      if (includePending) {
+        // A checkout waiting for PayHere: once any payment of it is recorded,
+        // that transaction row stands for it; once it expires it drops off
+        void sources.unionAll(
+          knex('buy_order as o')
+            .select(
+              knex.raw("'PENDING_BUY' as type"),
+              knex.raw('o.order_id::text as id'),
+              'o.created_at',
+            )
+            .where('o.user_id', user_id)
+            .where('o.kind', 'ONE_TIME')
+            .where('o.expires_at', '>', knex.raw('now()'))
+            .whereNotExists((q) => {
+              void q
+                .select(knex.raw('1'))
+                .from('transaction as t')
+                .whereRaw('t.payhere_order_id = o.order_id');
+            }),
+        );
+      }
+      return knex.from(sources.as('feed'));
+    };
 
     const [countResult] = await feed().count<{ count: string }[]>('* as count');
     const totalCount = Number(countResult.count);
     const totalPages = Math.ceil(totalCount / limit);
 
     const pageRows = await feed()
-      .select<{ type: 'BUY' | 'SELL'; id: string }[]>('type', 'id')
+      .select<{ type: HistoryItem['type']; id: string }[]>('type', 'id')
       .orderBy([
         { column: 'created_at', order: 'desc' },
         { column: 'id', order: 'desc' },
       ])
       .limit(limit)
       .offset((page - 1) * limit);
-    const idsOf = (type: 'BUY' | 'SELL') =>
+    const idsOf = (type: HistoryItem['type']) =>
       pageRows.filter((r) => r.type === type).map((r) => r.id);
 
     // Joined with package info so callers get the LKR amount and plan name
@@ -1799,10 +1870,37 @@ export class TransactionService {
             .where('user_id', user_id)
             .whereIn('id', sellIds);
 
+    const pendingIds = idsOf('PENDING_BUY');
+    const pending =
+      pendingIds.length === 0
+        ? []
+        : await knex<PendingBuyOrderRow>('buy_order')
+            .select(
+              'order_id',
+              'amount',
+              'currency',
+              'created_at',
+              'expires_at',
+            )
+            .where('user_id', user_id)
+            .whereIn('order_id', pendingIds);
+
     const buyById = new Map(buys.map((b) => [b.payhere_pay_id, b]));
     const sellById = new Map(sells.map((s) => [s.id, s]));
+    const pendingById = new Map(pending.map((o) => [o.order_id, o]));
     const transactions: HistoryItem[] = [];
     for (const { type, id } of pageRows) {
+      if (type === 'PENDING_BUY') {
+        const order = pendingById.get(id);
+        if (order) {
+          transactions.push({
+            type: 'PENDING_BUY',
+            created_at: order.created_at,
+            buy_order: unpaidBuyOrderView(order),
+          });
+        }
+        continue;
+      }
       if (type === 'BUY') {
         const buy = buyById.get(id);
         if (buy) {

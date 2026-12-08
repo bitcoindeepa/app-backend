@@ -103,6 +103,22 @@ describe('mcpPoolConnection', () => {
     ).toBe(false);
   });
 
+  it('follows DB_SSL when the URL has no sslmode', () => {
+    const url = 'postgresql://app:pw@db.internal:6543/bd';
+    expect(
+      mcpPoolConnection({ DATABASE_URL: url, DB_SSL: 'verify' }, true).ssl,
+    ).toEqual({ rejectUnauthorized: true });
+    expect(
+      mcpPoolConnection({ PG_HOST: 'h', DB_SSL: 'disable' }, true).ssl,
+    ).toBe(false);
+    expect(
+      mcpPoolConnection(
+        { DATABASE_URL: `${url}?sslmode=disable`, DB_SSL: 'verify' },
+        true,
+      ).ssl,
+    ).toBe(false);
+  });
+
   it('falls back to PG_* like knexfile.ts', () => {
     expect(
       mcpPoolConnection({ PG_HOST: 'h', PG_PORT: '5433', PG_DB: 'd' }, false),

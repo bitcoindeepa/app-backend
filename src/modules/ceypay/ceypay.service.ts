@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import axios, { Method } from 'axios';
 import { createHash, createHmac, createPublicKey, verify } from 'crypto';
+import type { CeyPayOriginator } from './originator';
 
 export interface CeyPayBank {
   code: number;
@@ -51,13 +52,34 @@ export interface CeyPayOfframp {
   failureReason?: string | null;
 }
 
+/**
+ * An off-ramp from our prefunded LKR float (the only float we hold), with
+ * the Travel Rule provenance CeyPay records for it.
+ */
 export interface CreateOfframpRequest {
-  fxLockId: string;
+  floatCurrency: 'LKR';
+  /** LKR sent to the bank account, at most 2 decimals */
+  amountLkr: number;
   userId: string;
   userBankId: string;
   externalRef: string;
   webhookUrl?: string;
+  fundingSource: 'PREFUNDED_FLOAT';
+  /** Where the funds came from: us, the custodian of the member's sats */
+  sourceVaspName: string;
+  unhostedWallet: false;
+  /** The member is paid to their own name-matched account */
+  beneficiaryRelationship: 'SELF';
+  purpose?: string;
 }
+
+/**
+ * CeyPay's 422 for a user it holds no originator record for (created
+ * before it required one): re-post the user, then the off-ramp.
+ */
+export const isMissingOriginator = (error: CeyPayError): boolean =>
+  error.status === 422 &&
+  /before originator identity was required/i.test(error.message);
 
 /**
  * A failed CeyPay call. `outcomeUnknown` means we got no answer (timeout,
@@ -104,9 +126,18 @@ export class CeyPayService {
     return this.request('GET', '/v1/bank/list');
   }
 
-  /** Idempotent on externalUserId. */
-  upsertUser(externalUserId: string): Promise<CeyPayUser> {
-    return this.request('POST', '/v1/aggregator/user', { externalUserId });
+  /**
+   * Idempotent on externalUserId: creates the user, or updates its
+   * originator record (the identity CeyPay retains for the Travel Rule).
+   */
+  upsertUser(
+    externalUserId: string,
+    originator: CeyPayOriginator,
+  ): Promise<CeyPayUser> {
+    return this.request('POST', '/v1/aggregator/user', {
+      externalUserId,
+      ...originator,
+    });
   }
 
   addBankAccount(

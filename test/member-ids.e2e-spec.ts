@@ -7,7 +7,7 @@ import {
   USER,
   OTHER_USER,
 } from './support/test-app';
-import * as migration from '../src/migrations/20261212000001_add_user_account_ids';
+import * as migration from '../src/migrations/20261214000001_add_user_account_ids';
 import { accountIdForTelegramId } from '../src/modules/user/member-id';
 
 /** A member who joined without Telegram: user.id is their (v4) account ID */
