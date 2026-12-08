@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { KnexService } from '../knex/knex.service';
 import { cleanTgUsername } from '../../common/tg-username';
+import { telegramIdOf } from '../user/member-id';
 import { escapeHtml } from '../../common/escape-html';
 
 /**
@@ -132,6 +133,12 @@ export class UserIdentityService {
   /** Bot API getChat for the member; stores the username when there is one */
   private async askTelegram(identity: UserIdentity): Promise<void> {
     if (!this.botToken) return;
+    // A member without Telegram (user.id is their account ID) has nothing to ask
+    const chatId = telegramIdOf(identity.id);
+    if (!chatId) {
+      identity.telegram = null;
+      return;
+    }
     let telegram: string | null | undefined;
     try {
       const response = await fetch(
@@ -139,7 +146,7 @@ export class UserIdentityService {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chat_id: identity.id }),
+          body: JSON.stringify({ chat_id: chatId }),
           signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
         },
       );

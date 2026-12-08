@@ -443,7 +443,7 @@ export class SellService {
     const account = await this.bankAccounts.getVerifiedAccount(userId);
     if (!account) throw new BadRequestException('No verified bank account');
 
-    const balance = await this.bitcoinDeepa.getUserBalance(Number(userId));
+    const balance = await this.bitcoinDeepa.getUserBalance(userId);
     const spendable = spendableSats(balance);
     if (!balance.success || spendable === undefined) {
       throw new ServiceUnavailableException(

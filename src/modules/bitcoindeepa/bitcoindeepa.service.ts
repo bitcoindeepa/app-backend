@@ -3,6 +3,12 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { KeyObject } from 'crypto';
 import axios, { AxiosResponse, Method } from 'axios';
 import {
+  botUserRef,
+  botUserSelector,
+  isMemberId,
+  telegramIdOf,
+} from '../user/member-id';
+import {
   COLLECT_SIGNING_VERSION,
   loadEd25519Key,
   SEND_SIGNING_VERSION,
@@ -91,9 +97,10 @@ export type CollectResult =
   | { kind: 'unknown'; message: string }
   | { kind: 'refused'; status: number; code: string; message: string };
 
-export interface UserBalanceRequest {
-  telegram_id: number;
-}
+/** The member: `telegram_id` for Telegram members, else `account_id` (botUserSelector) */
+export type BotUserSelector = { telegram_id: number } | { account_id: string };
+
+export type UserBalanceRequest = BotUserSelector;
 
 export interface UserBalancePot {
   name: string;
@@ -141,18 +148,21 @@ export const spendableSats = (b: UserBalanceResponse): number | undefined => {
 export const potSats = (b: UserBalanceResponse): number =>
   typeof b.pot_balance === 'number' ? b.pot_balance : 0;
 
-export interface UserTransactionsRequest {
-  telegram_id: number;
+export type UserTransactionsRequest = BotUserSelector & {
   limit: number;
   offset: number;
-}
+};
 
 export interface BotTransaction {
   id: number;
   time: string;
   direction: 'incoming' | 'outgoing';
+  /** 0 for a wallet without Telegram */
   from_id: number;
   to_id: number;
+  /** Account IDs (§1.1); "" for transfers from before them, or from older bots */
+  from_account?: string;
+  to_account?: string;
   from_user?: string;
   to_user?: string;
   type: string;
@@ -164,7 +174,9 @@ export interface BotTransaction {
 
 export interface UserTransactionsResponse {
   success: boolean;
+  /** 0 for a wallet without Telegram */
   telegram_id: number;
+  account_id?: string;
   count: number;
   limit: number;
   offset: number;
@@ -361,13 +373,18 @@ export class BitcoinDeepaService {
    */
   async transferFunds(
     amount: number | string, // settlement passes the bigint column's string
-    toTelegramId: string,
+    toUserId: string,
     memo: string,
   ): Promise<FundTransferResponse> {
+    if (!isMemberId(toUserId)) {
+      // `to` also takes usernames and invoices: never send to anything but a
+      // member's own wallet (user.id: Telegram ID or account ID)
+      return { success: false, message: 'The recipient is not a member ID' };
+    }
     const requestBody: FundTransferRequest = {
       // The bot wants a JSON number; whole sats are exact in a double
       amount: toApiNumber(amount),
-      to: toTelegramId,
+      to: botUserRef(toUserId),
       memo,
     };
 
@@ -386,7 +403,7 @@ export class BitcoinDeepaService {
           const id = BitcoinDeepaService.approvalId(data);
           if (id) {
             this.logger.warn(
-              `BitcoinDeepa transfer of ${amount} sats to user ${toTelegramId} is awaiting approval (bot transaction ${id})`,
+              `BitcoinDeepa transfer of ${amount} sats to user ${toUserId} is awaiting approval (bot transaction ${id})`,
             );
             return {
               success: false,
@@ -398,7 +415,7 @@ export class BitcoinDeepaService {
         // 202 "pending" is an invoice still routing - we never send invoices,
         // so anything else accepted-but-not-done is an unknown outcome
         this.logger.error(
-          `BitcoinDeepa transfer of ${amount} sats to user ${toTelegramId} returned 202 ${data.status ?? ''}: ${data.message ?? ''}`,
+          `BitcoinDeepa transfer of ${amount} sats to user ${toUserId} returned 202 ${data.status ?? ''}: ${data.message ?? ''}`,
         );
         return {
           success: false,
@@ -416,7 +433,7 @@ export class BitcoinDeepaService {
         );
       }
       this.logger.log(
-        `BitcoinDeepa transfer OK: ${amount} sats to user ${toTelegramId} (status ${response.status})`,
+        `BitcoinDeepa transfer OK: ${amount} sats to user ${toUserId} (status ${response.status})`,
       );
       return data;
     } catch (error: any) {
@@ -425,7 +442,7 @@ export class BitcoinDeepaService {
         'Fund transfer failed',
       );
       this.logger.error(
-        `BitcoinDeepa transfer failed: ${amount} sats to user ${toTelegramId}: ${message} (status: ${error.response?.status})`,
+        `BitcoinDeepa transfer failed: ${amount} sats to user ${toUserId}: ${message} (status: ${error.response?.status})`,
       );
       return BitcoinDeepaService.toFailedTransfer(error, message);
     }
@@ -480,14 +497,14 @@ export class BitcoinDeepaService {
    * assume either way.
    */
   async findSettlementTransfer(
-    telegramId: number,
+    userId: string,
     paymentId: string,
     sats: number | string,
   ): Promise<boolean | null> {
     const ref = `(Ref: ${paymentId})`;
     for (let page = 0; page < MEMO_LOOKUP_PAGES; page++) {
       const history = await this.getUserTransactions(
-        telegramId,
+        userId,
         MAX_HISTORY_PAGE,
         page * MAX_HISTORY_PAGE,
       );
@@ -507,31 +524,32 @@ export class BitcoinDeepaService {
 
   /**
    * Ask a user to pay the DCA wallet (POST /api/v1/collect). The payer is not
-   * in the body: their Telegram id goes in X-BDB-User and the signed text
+   * in the body: their user.id (Telegram ID, or account ID for members without
+   * Telegram) goes in X-BDB-User and the signed text
    * (BDB-COLLECT-ED25519-V1). The bot must have linked them (a login through
    * its /api/v1/init), else 403 payer_not_linked. external_id makes it
    * idempotent: asking again returns the same request (200 instead of 201).
    */
   createCollect(
-    payerTelegramId: string,
+    payerUserId: string,
     amount: number,
     memo: string,
     externalId: string,
   ): Promise<CollectResult> {
-    if (!/^[1-9][0-9]{0,19}$/.test(payerTelegramId)) {
-      // Never sign or send something that isn't a Telegram id
+    if (!isMemberId(payerUserId)) {
+      // Never sign or send something that isn't a member ID
       return Promise.resolve({
         kind: 'refused',
         status: 400,
         code: 'invalid_payer',
-        message: 'The payer is not a Telegram id',
+        message: 'The payer is not a member ID',
       });
     }
     return this.collectCall(
       'POST',
       this.collectEndpoint,
       { amount, memo, external_id: externalId },
-      payerTelegramId,
+      botUserRef(payerUserId),
     );
   }
 
@@ -555,7 +573,7 @@ export class BitcoinDeepaService {
     method: 'GET' | 'POST',
     path: string,
     body?: object,
-    payerTelegramId?: string,
+    payerRef?: string,
   ): Promise<CollectResult> {
     try {
       const response = await this.signedRequest<CollectRequest>(
@@ -563,7 +581,7 @@ export class BitcoinDeepaService {
         path,
         body,
         this.timeout,
-        payerTelegramId,
+        payerRef,
       );
       return { kind: 'ok', request: response.data };
     } catch (error: unknown) {
@@ -596,8 +614,11 @@ export class BitcoinDeepaService {
     }
   }
 
-  async getUserBalance(telegramId: number): Promise<UserBalanceResponse> {
-    const requestBody: UserBalanceRequest = { telegram_id: telegramId };
+  async getUserBalance(userId: string): Promise<UserBalanceResponse> {
+    if (!isMemberId(userId)) {
+      return { success: false, message: 'Not a member ID' };
+    }
+    const requestBody: UserBalanceRequest = botUserSelector(userId);
     // No secrets here: the signature, timestamp and nonce are added per call
     this.logger.log(
       `BitcoinDeepa balance request: POST ${this.apiUrl}${this.balanceEndpoint} wallet=${this.walletId} body=${JSON.stringify(requestBody)}`,
@@ -615,7 +636,7 @@ export class BitcoinDeepaService {
         'Balance fetch failed',
       );
       this.logger.error(
-        `BitcoinDeepa balance fetch failed for user ${telegramId}: ${message}`,
+        `BitcoinDeepa balance fetch failed for user ${userId}: ${message}`,
       );
       return { success: false, message };
     }
@@ -625,12 +646,22 @@ export class BitcoinDeepaService {
    * Fetch a user's bot transaction (sats send/receive) history via BitcoinDeepa API
    */
   async getUserTransactions(
-    telegramId: number,
+    userId: string,
     limit = 100,
     offset = 0,
   ): Promise<UserTransactionsResponse> {
+    const failed = (message: string): UserTransactionsResponse => ({
+      success: false,
+      telegram_id: Number(telegramIdOf(userId) ?? 0),
+      count: 0,
+      limit,
+      offset,
+      transactions: [],
+      message,
+    });
+    if (!isMemberId(userId)) return failed('Not a member ID');
     const requestBody: UserTransactionsRequest = {
-      telegram_id: telegramId,
+      ...botUserSelector(userId),
       limit,
       offset,
     };
@@ -647,17 +678,9 @@ export class BitcoinDeepaService {
         'Fetching transactions failed',
       );
       this.logger.error(
-        `BitcoinDeepa transactions fetch failed for user ${telegramId}: ${message} (status: ${error.response?.status})`,
+        `BitcoinDeepa transactions fetch failed for user ${userId}: ${message} (status: ${error.response?.status})`,
       );
-      return {
-        success: false,
-        telegram_id: telegramId,
-        count: 0,
-        limit,
-        offset,
-        transactions: [],
-        message,
-      };
+      return failed(message);
     }
   }
 }

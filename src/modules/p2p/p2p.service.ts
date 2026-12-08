@@ -1,3 +1,4 @@
+import { accountIdOf, telegramIdOf } from '../user/member-id';
 import {
   HttpException,
   HttpStatus,
@@ -126,8 +127,9 @@ export class P2pService {
   /**
    * Finds a member by their Bitcoin Deepa @username in our DB (not the bot,
    * and not Telegram usernames). The send then goes to their Telegram id,
-   * which is our user id. 404 recipient_not_found, 400 invalid_username /
-   * cannot_send_to_self.
+   * which is their user id. Members without Telegram can't receive yet (the
+   * send names the recipient by Telegram ID): 404 for them too. 404
+   * recipient_not_found, 400 invalid_username / cannot_send_to_self.
    */
   async resolveRecipient(
     userId: string,
@@ -141,7 +143,8 @@ export class P2pService {
       );
     }
     const user = await this.users.getUserByUsername(username);
-    if (!user) {
+    const telegramId = user ? telegramIdOf(user.id) : null;
+    if (!user || !telegramId) {
       throw new HttpException(
         {
           code: 'recipient_not_found',
@@ -159,7 +162,8 @@ export class P2pService {
     return {
       status: HttpStatus.OK,
       body: {
-        telegram_id: Number(user.id),
+        telegram_id: Number(telegramId),
+        account_id: user.account_id ?? accountIdOf(user.id),
         username,
         name: maskDisplayName(
           user.kyc_full_name ||
@@ -392,4 +396,4 @@ function unreachable(purpose: P2pPurpose): HttpException {
       );
 }
 
-const user = (telegramId: string): P2pCaller => ({ kind: 'user', telegramId });
+const user = (userId: string): P2pCaller => ({ kind: 'user', userId });

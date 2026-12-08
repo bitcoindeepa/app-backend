@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { usernameUnavailableReason } from './username';
+import { accountIdForTelegramId } from './member-id';
 import { ConfigService } from '@nestjs/config';
 import { KnexService } from '../knex/knex.service';
 import {
@@ -63,6 +64,12 @@ export interface User {
   username?: string | null;
   /** Their Telegram username as of their last login (logs only; not unique) */
   tg_username?: string | null;
+  /** The UUID the bot uses for their wallet (member-id.ts); null on rows from before it */
+  account_id?: string | null;
+  /** Telegram ID (bigint, so a string from pg); null without Telegram */
+  telegram_id?: string | null;
+  /** Their CeyPass link (`lnk_...`), from their first Sign in with CeyPass */
+  ceypass_link_id?: string | null;
 }
 
 export interface TelegramProfile {
@@ -121,6 +128,8 @@ export class UserService {
         first_name: profile.first_name,
         last_name: profile.last_name ?? null,
         tg_username: tgUsername,
+        account_id: accountIdForTelegramId(profile.id),
+        telegram_id: profile.id,
       })
       .onConflict('id')
       .merge({
@@ -140,6 +149,16 @@ export class UserService {
       .where('id', profile.id)
       .whereRaw('tg_username IS DISTINCT FROM ?', [tgUsername])
       .update({ tg_username: tgUsername });
+    // Members who signed up before these columns (or through the previous
+    // release while the migration ran) get them on their next login.
+    await this.knexService
+      .knex('user')
+      .where('id', profile.id)
+      .whereNull('account_id')
+      .update({
+        account_id: accountIdForTelegramId(profile.id),
+        telegram_id: profile.id,
+      });
   }
 
   /**
