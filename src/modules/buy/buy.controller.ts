@@ -9,7 +9,6 @@ import {
 } from '@nestjs/common';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
 import { KycVerifiedGuard } from '../auth/kyc-verified.guard';
-import { RequireKyc } from '../auth/require-kyc.decorator';
 import { CurrentUser } from '../auth/user.decorator';
 import type { JwtPayload } from '../auth/auth.service';
 import {
@@ -35,7 +34,6 @@ export class BuyController {
 
   @Post('payhere-link')
   @UseGuards(ConditionalAuthGuard, KycVerifiedGuard)
-  @RequireKyc()
   createPayHereLink(@CurrentUser() user: JwtPayload, @Body() body: BuyLinkDto) {
     return this.telegramLoggerService.trackAction(
       `🛒 One-time buy link: ${lkr(body.amount_lkr)}`,

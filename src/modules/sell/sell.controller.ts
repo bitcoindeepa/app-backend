@@ -22,7 +22,6 @@ import {
   RequirePasskeyApproval,
 } from '../passkey/passkey-approval.guard';
 import { KycVerifiedGuard } from '../auth/kyc-verified.guard';
-import { RequireKyc } from '../auth/require-kyc.decorator';
 import { CurrentUser } from '../auth/user.decorator';
 import type { JwtPayload } from '../auth/auth.service';
 import { CeyPayService } from '../ceypay/ceypay.service';
@@ -62,7 +61,6 @@ export class SellController {
     KycVerifiedGuard,
     BankVerifiedGuard,
   )
-  @RequireKyc()
   quote(@CurrentUser() user: JwtPayload, @Body() body: SellQuoteDto) {
     return this.sellService.quote(user.id, body.sats);
   }
@@ -74,7 +72,6 @@ export class SellController {
     KycVerifiedGuard,
     BankVerifiedGuard,
   )
-  @RequireKyc()
   @HttpCode(HttpStatus.OK)
   confirm(
     @CurrentUser() user: JwtPayload,
