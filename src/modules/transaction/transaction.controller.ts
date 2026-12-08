@@ -16,7 +16,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Response } from 'express';
-import { TransactionService } from './transaction.service';
+import { TransactionService, isNoPaymentId } from './transaction.service';
 import { PayHereNotificationDto } from './dto/payhere-notification.dto';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
 import { AdminKeyGuard } from '../auth/admin-key.guard';
@@ -109,13 +109,27 @@ export class TransactionController {
         body.order_id,
         body.subscription_id,
       );
-      const logMessage = await this.telegramLoggerService.logNewTransaction(
-        body.payment_id,
-        body.payhere_amount,
-        owner ?? 'unknown',
-        this.transactionService.getPayHereStatusMapped(body.status_code),
-        !body.subscription_id,
+      const status = this.transactionService.getPayHereStatusMapped(
+        body.status_code,
       );
+      const logMessage = isNoPaymentId(body.payment_id)
+        ? await this.telegramLoggerService.logChargeWithoutPayment(
+            {
+              subscriptionId: body.subscription_id || undefined,
+              orderId: body.order_id,
+            },
+            body.payhere_amount,
+            owner ?? 'unknown',
+            status,
+          )
+        : await this.telegramLoggerService.logNewTransaction(
+            // Optional in the DTO: one without it is refused (400) below
+            body.payment_id ?? '-',
+            body.payhere_amount,
+            owner ?? 'unknown',
+            status,
+            !body.subscription_id,
+          );
 
       await this.transactionService.handlePayHereNotification(body);
 

@@ -15,6 +15,10 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 - **Ops logs and alerts name members the same way everywhere**: `Telegram:` (their Telegram username, linked, no `@`), `App user:` (their Bitcoin Deepa @username) and `#UID<id>`. Alerts carry the member as a field (`userField(userId)`), the 3-hourly reminder uses the same label. A member with no stored Telegram username is looked up once with the bot's `getChat` and stored in `user.tg_username` (failures are retried after a while, not on every log). Where the ops log isn't configured (`TELEGRAM_BOT_TOKEN` or `LOG_GROUP_ID` unset, e.g. local dev and tests) only our DB is read: no `getChat` calls and nothing stored (#174)
 
+### Fixed
+
+- **Failed renewals no longer trip a "PayHere webhook" alert**: PayHere sends `payment_id=0` when no charge was made (e.g. a renewal declined for low funds). We stored that as a payment, so after the first one every other plan's `payment_id=0` notification was refused as "payment_id belongs to a different subscription", and anything it said about the plan was rolled back. Now a `payment_id=0` notification is never recorded as a payment or looked up at PayHere: it only applies what it says about the plan (a stopped plan is still marked inactive, but its unsigned stop fields don't count as PayHere confirming it stopped billing, so a switched or duplicate plan stays on the review page until someone confirms), and the ops log shows "DCA charge FAILED (no payment)". A SUCCESS with `payment_id=0` is refused. The stray production row can be deleted (`delete from transaction where payhere_pay_id = '0'`) once this is deployed
+
 ## [2.3.0] - 2026-12-04
 
 ### New
