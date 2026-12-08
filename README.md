@@ -124,14 +124,14 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 
 | Variable | What it does |
 | --- | --- |
-| `DATABASE_URL` | Postgres connection string; used before the `PG_*` values |
+| `DATABASE_URL` | Postgres connection string; used before the `PG_*` values (production: this or `PG_HOST`) |
 | `PG_HOST`, `PG_PORT`, `PG_DB`, `PG_USER`, `PG_PW` | Postgres connection as separate values |
 | `DB_POOL_MAX` | Database connections per process (15); Better Auth adds 5 and startup migrations 1 |
 | `DB_STATEMENT_TIMEOUT_MS`, `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | Limits on the app's queries (60000) and on idle open transactions (300000); 0 = none. Migrations get neither |
 | `DB_SSL` | `disable`, `require` (no certificate check) or `verify`; unset, `DATABASE_URL`'s own `sslmode` decides |
 | `RUN_MIGRATIONS_ON_STARTUP` | Migrations run every time the app starts, in every environment; `false` turns that off (e.g. a local app pointed at a shared database) |
 | `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration. It reads only `package`, `subscription`, `transaction`, `buy_order`, `sell_order`, `exchange_rate_log` and `user_public`; new tables need an explicit grant |
-| `REDIS_URL` | Redis connection string; without Redis, caching and rate limits are off |
+| `REDIS_URL` | Redis connection string; without Redis, caching, cron claims and rate limits are off (production: this or `REDIS_HOST`) |
 | `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DATABASE` | Redis as separate values |
 | `REDIS_TTL_DEFAULT` | Default cache lifetime in seconds (300) |
 
@@ -157,9 +157,9 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `ADMIN_APP_URL` | Admin dashboard origin(s), comma-separated (production) |
 | `ADMIN_COOKIE_SAME_SITE` | `none` for a dev/staging dashboard on another site; refused in production |
 | `ADMIN_DASHBOARD_URL` | Dashboard link in Telegram alerts; defaults to the first `ADMIN_APP_URL` |
-| `ADMIN_API_KEY` | `x-admin-key` for the internal transaction endpoints |
+| `ADMIN_API_KEY` | `x-admin-key` for the internal endpoints, 16+ characters (production) |
 | `ADMIN_PASSWORD` | Password for `admin:create` without the prompt |
-| `LOG_GROUP_ID`, `LOG_TOPIC_ID` | Telegram group and topic for ops logs and alerts |
+| `LOG_GROUP_ID`, `LOG_TOPIC_ID` | Telegram group (chat id; production) and topic for ops logs and alerts |
 
 **Payments and buys:**
 
@@ -168,8 +168,8 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `PAYHERE_MERCHANT_ID`, `PAYHERE_MERCHANT_SECRET` | Sign checkout links and check webhooks (production) |
 | `PAYHERE_APP_ID`, `PAYHERE_APP_SECRET` | PayHere OAuth app, used to cancel subscriptions (production) |
 | `PAYHERE_ENV` | `sandbox` or `live` |
-| `PAYHERE_RETURN_URL`, `PAYHERE_CANCEL_URL` | Where PayHere sends the member after checkout |
-| `PAYHERE_NOTIFY_URL` | Webhook URL given to PayHere: `BASE_URL/transaction/payhere-webhook` |
+| `PAYHERE_RETURN_URL`, `PAYHERE_CANCEL_URL` | Where PayHere sends the member after checkout (production; without them checkouts answer 503) |
+| `PAYHERE_NOTIFY_URL` | Webhook URL given to PayHere; defaults to `BASE_URL/transaction/payhere-webhook` |
 | `PAYHERE_FEE_BASIS_POINTS` | PayHere fee taken off each buy (100 = 1%) |
 | `BITCOINDEEPA_FEE_BASIS_POINTS` | Bitcoin Deepa fee taken off each buy |
 | `BUY_MIN_LKR`, `BUY_MAX_LKR` | One-time buy limits per buy (100 and 100,000) |
@@ -219,7 +219,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 
 | Variable | What it does |
 | --- | --- |
-| `DIDIT_API_KEY`, `DIDIT_WORKFLOW_ID` | Didit verification sessions; without them KYC is off |
+| `DIDIT_API_KEY`, `DIDIT_WORKFLOW_ID` | Didit verification sessions; without them KYC is off (production) |
 | `DIDIT_WEBHOOK_SECRET` | Checks Didit webhooks (production) |
 | `DIDIT_REDIRECT_URL` | Where Didit sends the member afterwards |
 | `DIDIT_BASE_URL` | Defaults to `https://verification.didit.me` |

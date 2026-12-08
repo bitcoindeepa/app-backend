@@ -56,6 +56,7 @@ export class SubscriptionController {
     @CurrentUser() user: JwtPayload,
     @Body() body: PayHereLinkDto,
   ): Promise<{ link: string }> {
+    this.payHereService.checkoutUrls(); // 503 before storing an order nobody can pay
     return this.telegramLoggerService.trackAction(
       body.switch ? '🛒 Plan switch checkout link' : '🛒 Plan checkout link',
       user,

@@ -7,7 +7,10 @@ import { RedisService } from '../redis/redis.service';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
 import * as dayjs from 'dayjs';
 import { errorMessage } from '../../common/error-message';
-import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../telegram-logger/telegram-logger.service';
 
 @Injectable()
 export class SubscriptionService {
@@ -186,7 +189,7 @@ export class SubscriptionService {
           title: 'cancelled at PayHere only',
           fields: [
             ['Subscription', payhere_sub_id, 'code'],
-            ['User', `#UID${subscription.user_id}`],
+            userField(subscription.user_id),
             ['Error', errorMessage(error)],
           ],
         },

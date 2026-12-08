@@ -819,7 +819,7 @@ describe('PayHere webhook (e2e)', () => {
     });
 
     describe('when PayHere keeps billing the replaced plan', () => {
-      const adminKey = { 'x-admin-key': 'test-admin-key' };
+      const adminKey = { 'x-admin-key': 'test-admin-key-0123456789' };
       beforeEach(async () => {
         ctx.payHereCancel.mockResolvedValueOnce({
           status: -1,
