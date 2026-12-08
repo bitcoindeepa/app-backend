@@ -152,6 +152,21 @@ describe('Admin members list (e2e)', () => {
     expect((await ok('?q=%25')).total).toBe(0);
   });
 
+  it('shows and searches both usernames', async () => {
+    await ctx
+      .knex('user')
+      .where('id', USER)
+      .update({ tg_username: 'Test_TG', username: 'satoshi_fan' });
+    const byTg = await ok('?q=test_tg');
+    expect(byTg.items.map((m) => m.id)).toEqual([USER]);
+    expect(byTg.items[0]).toMatchObject({
+      tgUsername: 'Test_TG',
+      username: 'satoshi_fan',
+    });
+    expect((await ok('?q=%40satoshi')).items.map((m) => m.id)).toEqual([USER]);
+    expect((await ok('?q=%40nobody_here')).total).toBe(0);
+  });
+
   it('rejects invalid parameters', async () => {
     await list('?kyc=DONE').expect(400);
     await list('?subscription=yes').expect(400);

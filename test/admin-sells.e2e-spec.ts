@@ -114,7 +114,12 @@ describe('Admin sells and sell analytics (e2e)', () => {
       amountLkr: 4240,
       btcLkrRate: 21450000,
       failureReason: null,
-      user: { id: USER, name: 'Test User' },
+      user: {
+        id: USER,
+        name: 'Test User',
+        tgUsername: null,
+        username: null,
+      },
       bank: { name: 'Bank of Ceylon', accountLast4: '5678' },
     });
     expect(JSON.stringify(body)).not.toContain('0012345678');
@@ -134,6 +139,22 @@ describe('Admin sells and sell analytics (e2e)', () => {
     expect((await get('/admin/sells?q=nobody')).body.total).toBe(0);
 
     await get('/admin/sells?status=NOPE').expect(400);
+  });
+
+  it('shows the member usernames and searches by either one', async () => {
+    await ctx
+      .knex('user')
+      .where('id', USER)
+      .update({ tg_username: 'Test_TG', username: 'satoshi_fan' });
+    const { body } = await get('/admin/sells?q=%40Test_TG').expect(200);
+    expect(body.total).toBe(3);
+    expect(body.items[0].user).toEqual({
+      id: USER,
+      name: 'Test User',
+      tgUsername: 'Test_TG',
+      username: 'satoshi_fan',
+    });
+    expect((await get('/admin/sells?q=satoshi')).body.total).toBe(3);
   });
 
   it('adds sells to the summary and the daily series', async () => {

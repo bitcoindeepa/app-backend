@@ -44,6 +44,12 @@ export enum CollectState {
   EXPIRED = 'expired',
 }
 
+/**
+ * A refund waiting this long for approval in the bot is overdue: reported once
+ * a day in Telegram and flagged on the admin review page.
+ */
+export const REFUND_APPROVAL_OVERDUE_HOURS = 25;
+
 /** Orders whose bank account must not be removed */
 export const IN_FLIGHT_SELL_STATUSES = [
   SellStatus.QUOTED,

@@ -103,3 +103,22 @@ export function plansStillBillingQuery(
     [notNewerThan('subscription.ended_at', window)],
   );
 }
+
+/**
+ * Refunds of failed sales waiting for approval in the bot (REFUNDING with the
+ * bot's transaction id). A human approves them in Telegram; until then the
+ * member's sats are with us. No age limit. The sell cron follows each one
+ * and alerts once a day when overdue (REFUND_APPROVAL_OVERDUE_HOURS), so the
+ * Telegram reminder leaves them out.
+ */
+export function refundsAwaitingApprovalQuery(
+  knex: Knex,
+  window: QueueWindow = {},
+): Knex.QueryBuilder {
+  return within(
+    knex('sell_order')
+      .where('sell_order.status', SellStatus.REFUNDING)
+      .whereNotNull('sell_order.refund_send_id'),
+    [notNewerThan('sell_order.updated_at', window)],
+  );
+}

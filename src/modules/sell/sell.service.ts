@@ -61,6 +61,7 @@ import {
   COUNTED_SELL_STATUSES,
   DEFAULT_SELL_DAILY_MAX_SATS,
   DEFAULT_SELL_MAX_SATS,
+  REFUND_APPROVAL_OVERDUE_HOURS,
   SATS_PER_BTC,
   saleCollectMemo,
   SELL_SOURCE_VASP_NAME,
@@ -98,8 +99,6 @@ const DECLINED_REASON = 'Declined by the user';
 
 /** An order read syncs with the bot at most once per this many seconds */
 const READ_SYNC_SECONDS = 3;
-/** A refund waiting this long for bot approval is reported (once a day), like settlement's */
-const REFUND_APPROVAL_OVERDUE_HOURS = 25;
 
 /**
  * "The next payout attempt is due": attempts left, and 2^n minutes have

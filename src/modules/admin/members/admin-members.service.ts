@@ -3,12 +3,21 @@ import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
-import { likeEscape, type Page, toPage } from '../common/pagination';
+import {
+  likeEscape,
+  orWhereMemberMatches,
+  type Page,
+  toPage,
+} from '../common/pagination';
 import type { ListMembersQueryDto } from './dto/list-members.dto';
 
 export interface AdminMember {
   id: string;
   name: string;
+  /** Telegram username at the last login */
+  tgUsername: string | null;
+  /** Bitcoin Deepa @username */
+  username: string | null;
   email: string | null;
   phone: string | null;
   city: string | null;
@@ -28,6 +37,8 @@ type Row = {
   id: string;
   first_name: string | null;
   last_name: string | null;
+  tg_username: string | null;
+  username: string | null;
   email: string | null;
   phone: string | null;
   city: string | null;
@@ -64,11 +75,7 @@ export class AdminMembersService {
       if (q) {
         const like = `%${likeEscape(q)}%`;
         qb.where((w) => {
-          void w
-            .where('u.id', q)
-            .orWhereRaw("concat_ws(' ', u.first_name, u.last_name) ilike ?", [
-              like,
-            ])
+          void orWhereMemberMatches(w, q)
             .orWhereILike('u.email', like)
             .orWhereILike('u.phone', like);
         });
@@ -83,6 +90,8 @@ export class AdminMembersService {
           'u.id',
           'u.first_name',
           'u.last_name',
+          'u.tg_username',
+          'u.username',
           'u.email',
           'u.phone',
           'u.city',
@@ -127,6 +136,8 @@ export class AdminMembersService {
     const items = rows.map((row) => ({
       id: row.id,
       name: [row.first_name, row.last_name].filter(Boolean).join(' '),
+      tgUsername: row.tg_username,
+      username: row.username,
       email: row.email,
       phone: row.phone,
       city: row.city,
