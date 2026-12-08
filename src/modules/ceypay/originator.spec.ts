@@ -88,7 +88,7 @@ describe('originatorFromDecision', () => {
     [
       'no ID result',
       { status: 'Approved', id_verifications: [] },
-      /no approved ID/,
+      /no ID result/,
     ],
     [
       'a document CeyPay does not take',
@@ -106,6 +106,42 @@ describe('originatorFromDecision', () => {
       OriginatorUnavailableError,
     );
     expect(() => originatorFromDecision(d, 's', profile)).toThrow(message);
+  });
+
+  it.each(['In Review', 'Declined'])(
+    'takes an ID check left %s when a reviewer approved the session',
+    (status) => {
+      const record = originatorFromDecision(
+        decision({ status }),
+        'sess-1',
+        profile,
+      );
+      expect(record.fullName).toBe('Nimal Perera');
+      expect(record.idNumber).toBe('199012345678');
+    },
+  );
+
+  it('prefers the ID check Didit approved itself', () => {
+    const d = {
+      status: 'Approved',
+      id_verifications: [
+        id({ status: 'Declined', full_name: 'Someone Else' }),
+        id(),
+      ],
+    };
+    expect(originatorFromDecision(d, 's', profile).fullName).toBe(
+      'Nimal Perera',
+    );
+  });
+
+  it('still refuses a reviewed ID check missing what CeyPay needs', () => {
+    expect(() =>
+      originatorFromDecision(
+        decision({ status: 'In Review', date_of_birth: null }),
+        's',
+        profile,
+      ),
+    ).toThrow(/date of birth/);
   });
 
   it('refuses a session Didit does not know', () => {

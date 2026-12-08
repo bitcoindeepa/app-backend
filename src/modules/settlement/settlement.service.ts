@@ -11,6 +11,7 @@ import {
   TelegramLoggerService,
   type AlertField,
   type AlertLevel,
+  userField,
 } from '../telegram-logger/telegram-logger.service';
 import { PayHereService, payHereErrorDetail } from '../payhere/payhere.service';
 import { RedisService } from '../redis/redis.service';
@@ -44,7 +45,7 @@ const paymentFields = (
   ['Payment', paymentId, 'code'],
   // whole sats: exact as a double
   ['Sats', toApiNumber(sats).toLocaleString('en-US')],
-  ['User', `#UID${userId ?? '?'}`],
+  userField(userId),
 ];
 
 /** A send held for approval in the bot, as alert fields */

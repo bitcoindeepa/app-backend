@@ -121,7 +121,15 @@ function alpha2(code: unknown): string | null {
   return ALPHA3_TO_ALPHA2[c] ?? null;
 }
 
-/** The first ID result Didit approved (V3 `id_verifications[]`, V2 `id_verification`). */
+/**
+ * The ID result of an approved session (V3 `id_verifications[]`, V2
+ * `id_verification`): one Didit approved itself if there is one, else the
+ * first. A session a reviewer approved after manual review is `Approved`
+ * as a whole while its ID check keeps the status that sent it to review
+ * (`In Review`, `Declined`), so the session's decision is what counts here.
+ * The caller only gets here for an `Approved` session, and the fields
+ * CeyPay needs are still required.
+ */
 function approvedId(decision: Record<string, unknown>): IdVerification | null {
   const list = Array.isArray(decision.id_verifications)
     ? (decision.id_verifications as unknown[])
@@ -132,7 +140,9 @@ function approvedId(decision: Record<string, unknown>): IdVerification | null {
   return (
     candidates.find(
       (id) => id.status === undefined || id.status === 'Approved',
-    ) ?? null
+    ) ??
+    candidates[0] ??
+    null
   );
 }
 
@@ -195,9 +205,7 @@ export function originatorFromDecision(
   }
   const id = approvedId(decision);
   if (!id) {
-    throw new OriginatorUnavailableError(
-      'the Didit session has no approved ID result',
-    );
+    throw new OriginatorUnavailableError('the Didit session has no ID result');
   }
 
   const fullName =
