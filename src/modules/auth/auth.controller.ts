@@ -183,6 +183,15 @@ export class AuthController {
 
   // ---- Web: Sign in with CeyPass (the shared Ceylon Cash account) ----
 
+  /**
+   * Whether Sign in with CeyPass is on (`CEYPASS_CLIENT_ID` set), so the app
+   * shows its buttons only then. Public: it says nothing about anyone.
+   */
+  @Get('ceypass')
+  ceypassStatus(): { enabled: boolean } {
+    return { enabled: this.ceypass.isConfigured() };
+  }
+
   /** Sends the browser to CeyPass to sign in */
   @Get('ceypass/start')
   async ceypassStart(

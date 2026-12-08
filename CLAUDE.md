@@ -317,6 +317,7 @@ PORT=3000
 - `GET /auth/telegram/start`, `GET /auth/telegram/callback` - web login (OIDC redirect), sets the session cookie
 - `POST /auth/passkey/options`, `POST /auth/passkey/login { attempt_id, response }` - web sign-in with a passkey (sets the session cookie; 400 `challenge_expired` / `passkey_not_verified`, 503 `passkey_unavailable` without `APP_URL`)
 - `POST /auth/telegram/miniapp` - Mini App login: initData → session token. Both logins auto-register/refresh a minimal user row (`id`, `first_name`, `last_name`) and link the bot wallet
+- `GET /auth/ceypass` - `{ enabled }`: whether Sign in with CeyPass is on (`CEYPASS_CLIENT_ID` set); public, the app shows its buttons only then
 - `GET /auth/ceypass/start?return_to=`, `GET /auth/ceypass/callback` - Sign in with CeyPass (OIDC redirect), sets the session cookie
 - `POST /auth/ceypass/connect { return_to }` → `{ url }` - connect CeyPass to the signed-in member (unlocked web session); `DELETE /auth/ceypass` - disconnect it and end the other sessions (409 `ceypass_only_sign_in` without Telegram); `POST /auth/ceypass/admin-disconnect/:userId` - support does it (`x-admin-key`)
 - `GET /auth/me` - current user (`id`, `telegram_id` = the same member id under its old name, `account_id`, `username`) and session kind (authenticated)
