@@ -156,6 +156,7 @@ type RefundRow = MemberColumns & {
   refund_send_id: string;
   failure_reason: string | null;
   updated_at: Date;
+  is_overdue: boolean;
 };
 type PlanRow = MemberColumns & {
   payhere_sub_id: string;
@@ -167,7 +168,10 @@ type PlanRow = MemberColumns & {
 /**
  * The review page: the same queues as the 3-hourly Telegram reminder
  * (settlement/review-queues.ts), without its age window, so a new item shows
- * at once and an old one never silently drops off.
+ * at once and an old one never silently drops off. Plus refunds awaiting bot
+ * approval, which only the dashboard lists (the sell cron alerts on them
+ * instead of the reminder), so the badge can count them while the reminder
+ * reports nothing.
  */
 @Injectable()
 export class AdminSettlementReviewsService {
@@ -327,6 +331,10 @@ export class AdminSettlementReviewsService {
         'sell_order.refund_send_id',
         'sell_order.failure_reason',
         'sell_order.updated_at',
+        // Postgres' clock, like the overdue count below
+        this.knexService.knex.raw(
+          `sell_order.updated_at <= ${overdueSince} as is_overdue`,
+        ),
       )
       .orderBy('sell_order.updated_at', 'asc')
       .limit(LISTED)) as RefundRow[];
@@ -334,7 +342,6 @@ export class AdminSettlementReviewsService {
       this.count(query()),
       this.count(query().whereRaw(`sell_order.updated_at <= ${overdueSince}`)),
     ]);
-    const overdueMs = REFUND_APPROVAL_OVERDUE_HOURS * 60 * 60_000;
     return {
       total,
       overdue,
@@ -348,7 +355,7 @@ export class AdminSettlementReviewsService {
         failureReason: row.failure_reason,
         // The order's updated_at isn't touched while the refund waits
         waitingSince: row.updated_at.toISOString(),
-        overdue: Date.now() - row.updated_at.getTime() >= overdueMs,
+        overdue: row.is_overdue,
       })),
     };
   }

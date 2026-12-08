@@ -5,7 +5,8 @@ import { MAX_SETTLEMENT_ATTEMPTS } from './settlement.constants';
 /**
  * What waits for a human, as one query per queue. Shared by the 3-hourly
  * reminder (Telegram) and the admin dashboard's review page, so the two never
- * disagree about what is waiting.
+ * disagree about what is waiting. Exception: refunds awaiting bot approval
+ * are dashboard-only (the sell cron alerts on them, not the reminder).
  *
  * The window is the reminder's: it leaves out items alerted moments ago
  * (`minAgeMinutes`) and stopped or held buys older than `maxAgeDays`. The

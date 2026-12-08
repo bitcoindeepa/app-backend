@@ -73,13 +73,17 @@ export function orWhereMemberMatches(
   alias = 'u',
 ): Knex.QueryBuilder {
   const like = `%${likeEscape(q)}%`;
-  const handle = `%${likeEscape(q.replace(/^@/, ''))}%`;
-  return w
+  void w
     .orWhere(`${alias}.id`, q)
     .orWhereRaw(
       `concat_ws(' ', ${alias}.first_name, ${alias}.last_name) ilike ?`,
       [like],
-    )
+    );
+  // A bare "@" leaves nothing to match: '%%' would match every username
+  const bare = q.replace(/^@/, '');
+  if (!bare) return w;
+  const handle = `%${likeEscape(bare)}%`;
+  return w
     .orWhereILike(`${alias}.tg_username`, handle)
     .orWhereILike(`${alias}.username`, handle);
 }

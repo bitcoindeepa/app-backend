@@ -158,6 +158,8 @@ describe('Admin transactions list (e2e)', () => {
       username: 'satoshi_fan',
     });
     expect((await ok('?q=TEST_tg')).total).toBe(12);
+    // A bare @ matches no username (not every one)
+    expect((await ok('?q=%40')).total).toBe(0);
   });
 
   it('rejects invalid parameters', async () => {
