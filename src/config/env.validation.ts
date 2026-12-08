@@ -39,6 +39,31 @@ class IsEd25519PrivateKeyPem implements ValidatorConstraintInterface {
   }
 }
 
+/** A URL with one of these schemes, parsed the way the app parses it (`new URL`) */
+@ValidatorConstraint({ name: 'isConnectionUrl' })
+class IsConnectionUrl implements ValidatorConstraintInterface {
+  validate(value: unknown, args: ValidationArguments): boolean {
+    if (typeof value !== 'string' || !value) return false;
+    try {
+      const url = new URL(value);
+      return (
+        (args.constraints as string[]).includes(url.protocol) && !!url.hostname
+      );
+    } catch {
+      return false;
+    }
+  }
+  defaultMessage(args: ValidationArguments): string {
+    const schemes = (args.constraints as string[]).map((s) => `${s}//`);
+    return `${args.property} must be a ${schemes.join(' or ')} URL`;
+  }
+}
+
+/** Set (an empty value, as in .env.template, counts as unset) */
+const whenSet =
+  (name: keyof EnvironmentVariables) => (env: EnvironmentVariables) =>
+    !!env[name];
+
 /** Set, or required because it's production */
 const presentOrProduction =
   (name: keyof EnvironmentVariables) => (env: EnvironmentVariables) =>
@@ -95,6 +120,72 @@ class EnvironmentVariables {
   @Max(65535)
   PORT?: number;
 
+  // Database (knexfile.ts): DATABASE_URL, or the PG_* set. Migrations run
+  // before this validation (main.ts), so a missing database still fails
+  // there first; this catches it with RUN_MIGRATIONS_ON_STARTUP=false.
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      !!env.DATABASE_URL || (isProduction(env) && !env.PG_HOST),
+  )
+  @Validate(IsConnectionUrl, ['postgres:', 'postgresql:'])
+  DATABASE_URL?: string;
+
+  @ValidateIf(whenSet('PG_HOST'))
+  @IsString()
+  PG_HOST?: string;
+
+  // Converted to a number before this runs: '' becomes 0 (unset), 'abc' NaN
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      env.PG_PORT !== undefined && env.PG_PORT !== 0,
+  )
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  PG_PORT?: number;
+
+  // Anything but 'false' runs pending migrations on start (run-migrations.ts)
+  @ValidateIf(whenSet('RUN_MIGRATIONS_ON_STARTUP'))
+  @Matches(/^\s*(true|false)\s*$/i)
+  RUN_MIGRATIONS_ON_STARTUP?: string;
+
+  // Redis: REDIS_URL, or REDIS_HOST (+ REDIS_PORT...). Required in
+  // production: without it caching, the once-across-instances cron claims and
+  // the login rate limits all turn off (fail open).
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      !!env.REDIS_URL || (isProduction(env) && !env.REDIS_HOST),
+  )
+  @Validate(IsConnectionUrl, ['redis:', 'rediss:'])
+  REDIS_URL?: string;
+
+  @ValidateIf(whenSet('REDIS_HOST'))
+  @IsString()
+  REDIS_HOST?: string;
+
+  // Telegram ops log. Required in production: without the group every alert
+  // that needs a human is only in the app log.
+  @ValidateIf(presentOrProduction('LOG_GROUP_ID'))
+  @Matches(/^-?\d+$/, { message: 'LOG_GROUP_ID must be a Telegram chat id' })
+  LOG_GROUP_ID?: string;
+
+  @ValidateIf(whenSet('LOG_TOPIC_ID'))
+  @Matches(/^\d+$/, { message: 'LOG_TOPIC_ID must be a topic id' })
+  LOG_TOPIC_ID?: string;
+
+  @ValidateIf(whenSet('ALERT_TOPIC_ID'))
+  @Matches(/^\d+$/, { message: 'ALERT_TOPIC_ID must be a topic id' })
+  ALERT_TOPIC_ID?: string;
+
+  @ValidateIf(whenSet('LOG_FORMAT'))
+  @IsIn(['json', 'pretty'])
+  LOG_FORMAT?: string;
+
+  // Origin(s) that get CORS without credentials (default *)
+  @ValidateIf(whenSet('CORS_ORIGIN'))
+  @IsString()
+  CORS_ORIGIN?: string;
+
   // Auth
   @IsString()
   @IsNotEmpty()
@@ -105,6 +196,20 @@ class EnvironmentVariables {
   @IsIn(['true', 'false'])
   @Validate(NotFalseInProduction)
   ENABLE_AUTH?: string;
+
+  // The mock user's id with ENABLE_AUTH=false. Never read in production
+  // (ENABLE_AUTH=false is refused there), so it needs no production rule.
+  @ValidateIf(whenSet('MOCK_TG_ID'))
+  @IsString()
+  MOCK_TG_ID?: string;
+
+  // x-admin-key for the internal endpoints (release-hold, reset-retry-count,
+  // payhere-cancel, passkey admin-reset). Unset closes them, so required in
+  // production: nobody should find out during an incident.
+  @ValidateIf(presentOrProduction('ADMIN_API_KEY'))
+  @IsString()
+  @MinLength(16)
+  ADMIN_API_KEY?: string;
 
   // Legacy 7-day JWT logins (POST /auth/telegram, /auth/telegram-oidc).
   // 'false' once the session-based app is live: they answer 410 and mint
@@ -230,6 +335,39 @@ class EnvironmentVariables {
   @IsIn(['sandbox', 'live'])
   PAYHERE_ENV?: string;
 
+  // Where PayHere sends the payer back after paying / cancelling. Required in
+  // production: unset, the checkout link carried the text "undefined".
+  @ValidateIf(presentOrProduction('PAYHERE_RETURN_URL'))
+  @IsUrl({ require_tld: false, require_protocol: true })
+  PAYHERE_RETURN_URL?: string;
+
+  @ValidateIf(presentOrProduction('PAYHERE_CANCEL_URL'))
+  @IsUrl({ require_tld: false, require_protocol: true })
+  PAYHERE_CANCEL_URL?: string;
+
+  // Where PayHere posts payment results. Defaults to BASE_URL +
+  // /transaction/payhere-webhook (BASE_URL is required in production)
+  @ValidateIf(whenSet('PAYHERE_NOTIFY_URL'))
+  @IsUrl({ require_tld: false, require_protocol: true })
+  PAYHERE_NOTIFY_URL?: string;
+
+  // Didit KYC: without the key and workflow, KYC answers 503 (and every
+  // buy, plan and sale needs KYC), so both are required in production
+  @ValidateIf(presentOrProduction('DIDIT_API_KEY'))
+  @IsString()
+  @IsNotEmpty()
+  DIDIT_API_KEY?: string;
+
+  @ValidateIf(presentOrProduction('DIDIT_WORKFLOW_ID'))
+  @IsString()
+  @IsNotEmpty()
+  DIDIT_WORKFLOW_ID?: string;
+
+  // Where Didit sends the member after verifying
+  @ValidateIf(whenSet('DIDIT_REDIRECT_URL'))
+  @IsUrl({ require_tld: false, require_protocol: true })
+  DIDIT_REDIRECT_URL?: string;
+
   // Didit - unsigned KYC webhooks must never be accepted in production
   @ValidateIf(isProduction)
   @IsString()
@@ -268,6 +406,11 @@ class EnvironmentVariables {
   @Min(0)
   @Max(10000)
   BITCOINDEEPA_FEE_BASIS_POINTS?: number;
+
+  // CoinMarketCap: the wallet's 24h change only (display); unset = 0
+  @ValidateIf(whenSet('COINMARKETCAP_API_KEY'))
+  @IsString()
+  COINMARKETCAP_API_KEY?: string;
 
   // CoinMarketCap 24h change cache (display only), seconds
   @IsOptional()

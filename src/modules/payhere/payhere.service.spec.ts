@@ -4,7 +4,9 @@ import {
   PayHereService,
   IGetLinkParams,
   payHereErrorDetail,
+  resolveCheckoutUrls,
 } from './payhere.service';
+import { ServiceUnavailableException } from '@nestjs/common';
 
 const md5 = (s: string) =>
   createHash('md5').update(s).digest('hex').toUpperCase();
@@ -42,6 +44,10 @@ describe('PayHereService', () => {
     process.env.PAYHERE_MERCHANT_SECRET = 'merchant-secret';
     process.env.PAYHERE_APP_ID = 'app-id';
     process.env.PAYHERE_APP_SECRET = 'app-secret';
+    process.env.PAYHERE_RETURN_URL = 'https://app.example.com/dashboard';
+    process.env.PAYHERE_CANCEL_URL = 'https://app.example.com/plans';
+    process.env.PAYHERE_NOTIFY_URL =
+      'https://api.example.com/transaction/payhere-webhook';
     post.mockReset();
     get.mockReset();
   });
@@ -78,6 +84,52 @@ describe('PayHereService', () => {
       expect(service.getLink(linkParams)).toMatch(
         /^https:\/\/www\.payhere\.lk\/pay\/checkout\?/,
       );
+    });
+  });
+
+  describe('checkout URLs (#88)', () => {
+    it('puts the configured URLs on the link', () => {
+      const q = new URL(service.getLink(linkParams)).searchParams;
+      expect(q.get('notify_url')).toBe(
+        'https://api.example.com/transaction/payhere-webhook',
+      );
+      expect(q.get('return_url')).toMatch(
+        /^https:\/\/app\.example\.com\/dashboard/,
+      );
+      expect(q.get('cancel_url')).toMatch(
+        /^https:\/\/app\.example\.com\/plans/,
+      );
+    });
+
+    it('defaults notify_url to BASE_URL + /transaction/payhere-webhook', () => {
+      expect(
+        resolveCheckoutUrls({
+          PAYHERE_RETURN_URL: 'https://app.example.com/r',
+          PAYHERE_CANCEL_URL: 'https://app.example.com/c',
+          BASE_URL: 'https://api.example.com/',
+        }),
+      ).toMatchObject({
+        notify_url: 'https://api.example.com/transaction/payhere-webhook',
+      });
+    });
+
+    it('refuses to build a link (503) instead of sending "undefined"', () => {
+      for (const missing of [
+        'PAYHERE_RETURN_URL',
+        'PAYHERE_CANCEL_URL',
+        'PAYHERE_NOTIFY_URL',
+      ]) {
+        const saved = process.env[missing];
+        delete process.env[missing];
+        delete process.env.BASE_URL;
+        try {
+          expect(() => service.getLink(linkParams)).toThrow(
+            ServiceUnavailableException,
+          );
+        } finally {
+          process.env[missing] = saved;
+        }
+      }
     });
   });
 
