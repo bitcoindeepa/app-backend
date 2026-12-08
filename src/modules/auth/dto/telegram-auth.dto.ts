@@ -45,3 +45,11 @@ export class PasskeyLoginDto {
   @IsObject()
   response!: AuthenticationResponseJSON;
 }
+
+/** POST /auth/ceypass/connect: where CeyPass sends the member back to (a same-app path) */
+export class CeyPassConnectDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  return_to?: string;
+}
