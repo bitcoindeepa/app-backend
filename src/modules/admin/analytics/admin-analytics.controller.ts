@@ -1,12 +1,21 @@
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { AdminSessionGuard } from '../auth/admin-session.guard';
 import { AdminAnalyticsService } from './admin-analytics.service';
-import { DailyAnalyticsQueryDto } from './dto/analytics-query.dto';
+import { AdminBuyersService } from './admin-buyers.service';
+import { AdminPriceService } from './admin-price.service';
+import {
+  BuyersVsPriceQueryDto,
+  DailyAnalyticsQueryDto,
+} from './dto/analytics-query.dto';
 
 @Controller('admin/analytics')
 @UseGuards(AdminSessionGuard)
 export class AdminAnalyticsController {
-  constructor(private readonly analytics: AdminAnalyticsService) {}
+  constructor(
+    private readonly analytics: AdminAnalyticsService,
+    private readonly buyers: AdminBuyersService,
+    private readonly prices: AdminPriceService,
+  ) {}
 
   @Get('summary')
   summary() {
@@ -16,5 +25,22 @@ export class AdminAnalyticsController {
   @Get('daily')
   daily(@Query() { days }: DailyAnalyticsQueryDto) {
     return this.analytics.daily(days);
+  }
+
+  /** KYC funnel, active plans and sell orders by status */
+  @Get('breakdowns')
+  breakdowns(@Query() { days }: DailyAnalyticsQueryDto) {
+    return this.analytics.breakdowns(days);
+  }
+
+  /** Live BTC/LKR and the buy and sell fees */
+  @Get('price')
+  price() {
+    return this.prices.price();
+  }
+
+  @Get('buyers-vs-price')
+  buyersVsPrice(@Query() { period, oneTimeOnly }: BuyersVsPriceQueryDto) {
+    return this.buyers.buyersVsPrice(period, oneTimeOnly);
   }
 }

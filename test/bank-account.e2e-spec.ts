@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import * as request from 'supertest';
 import {
+  approvedDecision,
   createTestApp,
   OTHER_USER,
   resetData,
@@ -14,7 +15,10 @@ import {
   asUser,
   submitBankAccount,
 } from './support/bank-account-helpers';
-import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../src/modules/telegram-logger/telegram-logger.service';
 
 describe('Bank account verification (e2e)', () => {
   let ctx: TestContext;
@@ -75,6 +79,7 @@ describe('Bank account verification (e2e)', () => {
       expect(alert).toHaveBeenCalledWith(
         'Bank review',
         expect.stringContaining(`${ADMIN_ORIGIN}/bank-reviews`),
+        { fields: [userField(USER)] },
       );
       alert.mockRestore();
       const row = await account(id);
@@ -262,6 +267,26 @@ describe('Bank account verification (e2e)', () => {
       expect(ctx.ceyPay.upsertUser).not.toHaveBeenCalled();
     });
 
+    it("leaves the account pending when the member's ID can't give CeyPay an originator record", async () => {
+      const id = await submitBankAccount(ctx, USER);
+      ctx.didit.getDecision.mockResolvedValueOnce({
+        status: 'Approved',
+        id_verifications: [
+          {
+            ...approvedDecision().id_verifications[0],
+            document_type: "Driver's License",
+            issuing_state: 'GBR',
+          },
+        ],
+      });
+      const res = await asAdmin(ctx, cookies)
+        .post(`/admin/bank-reviews/${id}/approve`)
+        .expect(422);
+      expect(res.body.message).toContain('NIC or passport');
+      expect((await account(id)).status).toBe('PENDING_REVIEW');
+      expect(ctx.ceyPay.upsertUser).not.toHaveBeenCalled();
+    });
+
     it('needs an admin session', async () => {
       const id = await submitBankAccount(ctx, USER);
       await request(ctx.app.getHttpServer())
@@ -315,7 +340,20 @@ describe('Bank account verification (e2e)', () => {
         .post(`/admin/bank-reviews/${id}/approve`)
         .expect(200, { id, status: 'VERIFIED' });
 
-      expect(ctx.ceyPay.upsertUser).toHaveBeenCalledWith(USER);
+      // Posted with the originator record from the approved Didit ID; the
+      // ID has no address, so the profile's is used
+      expect(ctx.didit.getDecision).toHaveBeenCalledWith('sess-approved');
+      expect(ctx.ceyPay.upsertUser).toHaveBeenCalledWith(USER, {
+        customerType: 'INDIVIDUAL',
+        fullName: 'Test User',
+        dateOfBirth: '1990-01-15',
+        idType: 'NIC',
+        idNumber: '199012345678',
+        nationality: 'LK',
+        address: 'No.1, Galle Road, Colombo, Sri Lanka',
+        cddStatus: 'VERIFIED',
+        cddReference: 'sess-approved',
+      });
       expect(ctx.ceyPay.addBankAccount).toHaveBeenCalledWith(
         expect.any(String),
         {
