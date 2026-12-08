@@ -436,8 +436,9 @@ export class AuthController {
    * Check the passkey and start a web session (cookie), like the Telegram
    * web login. The session starts unlocked: the member just used their
    * passkey. No Telegram credential here, so the bot wallet link isn't
-   * renewed (it lasts a year from the last Telegram login; when it has run
-   * out, wallet calls answer 403 relogin_required).
+   * needed: the bot names the member by X-BDB-User with no expiry. (A
+   * member without a bot wallet yet gets 403 relogin_required from wallet
+   * calls, or their app wallet made on the spot.)
    */
   @Post('passkey/login')
   @HttpCode(HttpStatus.OK)

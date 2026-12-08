@@ -260,6 +260,74 @@ describe('P2pService', () => {
     expect(telegramLogger.logAlert).not.toHaveBeenCalled();
   });
 
+  describe('the bot has no wallet for the member (403 sender_not_found)', () => {
+    const noWallet = {
+      status: 403,
+      body: { code: 'sender_not_found', message: 'No wallet.' },
+    };
+    const appMember = '0b6f2a9e-4c1d-4e8a-9f3b-2d7c5e1a8b40';
+    const sendAsApp = () =>
+      service.send(appMember, {
+        to_telegram_id: 7,
+        amount: 100,
+        idempotency_key: 'key-12345',
+      });
+
+    it('a Telegram member logs in again (403 relogin_required), nothing retried', async () => {
+      bot.request.mockResolvedValue(noWallet);
+      expect(await errorOf(send())).toMatchObject({
+        status: 403,
+        body: { code: 'relogin_required' },
+      });
+      expect(bot.request).toHaveBeenCalledTimes(1);
+      expect(telegramLogger.logAlert).not.toHaveBeenCalled();
+    });
+
+    it('a member without Telegram gets the wallet made, then the call goes once more with the same body', async () => {
+      bot.request
+        .mockResolvedValueOnce(noWallet)
+        .mockResolvedValueOnce({ status: 201, body: { created: true } })
+        .mockResolvedValueOnce({
+          status: 200,
+          body: { id: 'p2p-1', status: 'completed', amount: 100 },
+        });
+      const res = await sendAsApp();
+      expect(res.body).toMatchObject({ id: 'p2p-1', status: 'completed' });
+      const calls = bot.request.mock.calls;
+      expect(calls.map((c) => c[1])).toEqual([
+        '/api/v1/p2p/send',
+        '/api/v1/wallet',
+        '/api/v1/p2p/send',
+      ]);
+      expect(calls[2][2]).toEqual({ kind: 'user', userId: appMember });
+      expect(calls[2][3]).toEqual(calls[0][3]);
+    });
+
+    it("when the wallet still can't be found after making it, 403 relogin_required (no loop)", async () => {
+      bot.request
+        .mockResolvedValueOnce(noWallet)
+        .mockResolvedValueOnce({ status: 200, body: { created: false } })
+        .mockResolvedValueOnce(noWallet);
+      expect(await errorOf(sendAsApp())).toMatchObject({
+        status: 403,
+        body: { code: 'relogin_required' },
+      });
+      expect(bot.request).toHaveBeenCalledTimes(3);
+    });
+
+    it("when the bot won't make it (app wallets off, rate limited), 503 wallet_unavailable and nothing retried", async () => {
+      bot.request.mockResolvedValueOnce(noWallet).mockResolvedValueOnce({
+        status: 404,
+        body: { code: 'not_found', message: 'Not found' },
+      });
+      expect(await errorOf(sendAsApp())).toMatchObject({
+        status: 503,
+        body: { code: 'wallet_unavailable' },
+      });
+      expect(bot.request).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('a 401 on an X-BDB-User call is our bug: 502 p2p_unavailable + alert', async () => {
     bot.request.mockResolvedValue({
       status: 401,

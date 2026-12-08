@@ -13,8 +13,8 @@ import {
 /**
  * Who a P2P call is for (bot `docs/dca-backend-integration.md` §5):
  * - a Telegram credential, forwarded unchanged: only for the login call
- *   (POST /api/v1/init), which links the user to us for a year
- * - a linked user, named by our own session (X-BDB-User): every other call
+ *   (POST /api/v1/init), which makes the user's wallet if needed
+ * - a user with a wallet, named by our own session (X-BDB-User): every other call
  */
 export type P2pCaller =
   | { kind: 'initData'; value: string }

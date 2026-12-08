@@ -120,6 +120,19 @@ describe('P2P sends (e2e)', () => {
     expect(res.body.code).toBe('relogin_required');
   });
 
+  it('a user the bot has no wallet for (403 sender_not_found) gets 403 relogin_required', async () => {
+    ctx.p2pBot.request.mockResolvedValue({
+      status: 403,
+      body: { code: 'sender_not_found', message: 'No wallet.' },
+    });
+    const res = await http()
+      .post('/p2p/send')
+      .set(auth())
+      .send(sendBody)
+      .expect(403);
+    expect(res.body.code).toBe('relogin_required');
+  });
+
   it("passes the bot's 4xx through, and maps an unanswered send to 502 outcome_unknown", async () => {
     ctx.p2pBot.request.mockResolvedValueOnce({
       status: 404,
