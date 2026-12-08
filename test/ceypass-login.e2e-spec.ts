@@ -420,23 +420,41 @@ describe('Sign in with CeyPass (e2e)', () => {
     );
   });
 
-  it('uses an attempt once, and only with its own state', async () => {
+  it('keeps the attempt only in a sealed cookie, checked on the way back', async () => {
     mockCeyPass(idToken());
     const start = await http().get('/auth/ceypass/start').expect(302);
     const attempt = cookieFrom(start, 'ceypass_attempt')!;
-    const state = new URL(start.headers.location).searchParams.get('state');
-    const bad = await http()
-      .get('/auth/ceypass/callback')
-      .query({ code: 'c', state: 'wrong' })
-      .set('Cookie', attempt)
-      .expect(302);
+    const state = new URL(start.headers.location).searchParams.get('state')!;
+    // Sealed: neither the state nor the PKCE verifier can be read from it
+    expect(attempt).not.toContain(state);
+
+    const back = (query: Record<string, string>, cookie: string) =>
+      http().get('/auth/ceypass/callback').query(query).set('Cookie', cookie);
+
+    const bad = await back({ code: 'c', state: 'wrong' }, attempt).expect(302);
     expect(bad.headers.location).toBe(`${APP}/?login_error=bad_state`);
-    const again = await http()
-      .get('/auth/ceypass/callback')
-      .query({ code: 'c', state })
-      .set('Cookie', attempt)
-      .expect(302);
-    expect(again.headers.location).toBe(`${APP}/?login_error=attempt_expired`);
+    // The callback always clears the cookie
+    expect(cookieFrom(bad, 'ceypass_attempt')).toBe('ceypass_attempt=');
+
+    // An altered cookie, or none, is no attempt
+    const [name, value] = attempt.split('=');
+    const flipped = `${value.slice(0, -2)}${value.endsWith('AA') ? 'BB' : 'AA'}`;
+    for (const cookie of [`${name}=${flipped}`, '']) {
+      const res = await back({ code: 'c', state }, cookie).expect(302);
+      expect(res.headers.location).toBe(`${APP}/?login_error=attempt_expired`);
+    }
+
+    // Nor is one past its 10 minutes
+    const now = Date.now();
+    const later = jest
+      .spyOn(Date, 'now')
+      .mockReturnValue(now + 10 * 60 * 1000 + 1);
+    const late = await back({ code: 'c', state }, attempt).expect(302);
+    later.mockRestore();
+    expect(late.headers.location).toBe(`${APP}/?login_error=attempt_expired`);
+    expect(await ctx.knex('user').whereNotNull('ceypass_link_id')).toHaveLength(
+      0,
+    );
   });
 
   it('is off without a client ID', async () => {

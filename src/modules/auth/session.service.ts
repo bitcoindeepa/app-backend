@@ -312,9 +312,6 @@ export class SessionService {
         .del()) +
       (await this.knex('passkey_login_attempt')
         .where('expires_at', '<', now)
-        .del()) +
-      (await this.knex('ceypass_login_attempt')
-        .where('expires_at', '<', now)
         .del());
     return { sessions, attempts };
   }

@@ -1,7 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { createHash, randomBytes, timingSafeEqual } from 'crypto';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  hkdfSync,
+  randomBytes,
+  timingSafeEqual,
+} from 'crypto';
 import type { JSONWebKeySet, JWTPayload, JWTVerifyGetKey } from 'jose';
-import { KnexService } from '../knex/knex.service';
 import { errorMessage } from '../../common/error-message';
 import { importEsm } from '../../common/import-esm';
 import { appOrigins } from './cookies';
@@ -60,7 +66,8 @@ export function withQueryParam(
 }
 
 export interface CeyPassLoginStart {
-  attemptId: string;
+  /** The sealed attempt, for the attempt cookie (it holds no other copy) */
+  attempt: string;
   url: string;
 }
 
@@ -71,36 +78,113 @@ export interface CeyPassLoginResult {
   linkUserId: string | null;
 }
 
-interface AttemptRow {
-  id: string;
-  state_hash: Buffer;
-  code_verifier: string;
-  return_to: string;
-  link_user_id: string | null;
-  expires_at: Date;
+/** A sign-in in progress, kept only in the browser's attempt cookie */
+interface Attempt {
+  state: string;
+  codeVerifier: string;
+  returnTo: string;
+  linkUserId: string | null;
+  /** ms since the epoch */
+  expiresAt: number;
 }
 
 const sha256 = (value: string): Buffer =>
   createHash('sha256').update(value).digest();
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Bound into every sealed attempt, so nothing else we seal opens as one */
+const ATTEMPT_AAD = Buffer.from('ceypass_attempt.v1');
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
 
 /**
  * Sign in with CeyPass (pass.ceylon.cash, the shared Ceylon Cash account):
  * the OIDC authorization code flow with PKCE, as a public client (no
- * secret). Same shape as Log In with Telegram: start saves a single-use
- * attempt and sends the browser to CeyPass's consent page; the callback
- * deletes the attempt before anything else, checks it, exchanges the code
- * server-side and verifies the ID token (CeyPass's JWKS, issuer, audience =
- * our client ID). The member is the token's `link_id`, never `sub`.
- * CeyPass's tokens are never kept.
+ * secret). Start seals the attempt (state, PKCE verifier, return path, the
+ * member connecting, expiry) with AES-256-GCM into the attempt cookie and
+ * sends the browser to CeyPass's consent page; nothing is stored here. The
+ * callback opens the cookie (the controller clears it), checks expiry and
+ * state, exchanges the code server-side and verifies the ID token (CeyPass's
+ * JWKS, issuer, audience = our client ID). A replayed cookie gets nowhere:
+ * CeyPass's codes are single use and bound to the verifier. The member is the
+ * token's `link_id`, never `sub`. CeyPass's tokens are never kept.
  */
 @Injectable()
 export class CeyPassOidcService {
   private readonly logger = new Logger(CeyPassOidcService.name);
   private jwks: { keys: JWTVerifyGetKey; fetchedAt: number } | null = null;
+  private sealKey: Buffer | null = null;
 
-  constructor(private readonly knexService: KnexService) {}
+  /**
+   * The attempt cookie's key: HKDF of BETTER_AUTH_SECRET (required in
+   * production, the same on every instance). Without it (development) a key
+   * per process, so a restart only drops sign-ins in progress.
+   */
+  private key(): Buffer {
+    if (!this.sealKey) {
+      const secret = process.env.BETTER_AUTH_SECRET;
+      this.sealKey = secret
+        ? Buffer.from(
+            hkdfSync(
+              'sha256',
+              secret,
+              Buffer.alloc(0),
+              'bitcoindeepa ceypass attempt cookie v1',
+              32,
+            ),
+          )
+        : randomBytes(32);
+    }
+    return this.sealKey;
+  }
+
+  private seal(attempt: Attempt): string {
+    const iv = randomBytes(IV_BYTES);
+    const cipher = createCipheriv('aes-256-gcm', this.key(), iv);
+    cipher.setAAD(ATTEMPT_AAD);
+    const body = Buffer.concat([
+      cipher.update(JSON.stringify(attempt), 'utf8'),
+      cipher.final(),
+    ]);
+    return Buffer.concat([iv, body, cipher.getAuthTag()]).toString('base64url');
+  }
+
+  /** The attempt, or null for a missing, altered or foreign cookie */
+  private open(sealed: string | undefined): Attempt | null {
+    if (!sealed) return null;
+    try {
+      const raw = Buffer.from(sealed, 'base64url');
+      if (raw.length <= IV_BYTES + TAG_BYTES) return null;
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        this.key(),
+        raw.subarray(0, IV_BYTES),
+      );
+      decipher.setAAD(ATTEMPT_AAD);
+      decipher.setAuthTag(raw.subarray(raw.length - TAG_BYTES));
+      const json = Buffer.concat([
+        decipher.update(raw.subarray(IV_BYTES, raw.length - TAG_BYTES)),
+        decipher.final(),
+      ]).toString('utf8');
+      const value = JSON.parse(json) as Partial<Attempt>;
+      if (
+        typeof value.state !== 'string' ||
+        typeof value.codeVerifier !== 'string' ||
+        typeof value.returnTo !== 'string' ||
+        typeof value.expiresAt !== 'number' ||
+        (value.linkUserId !== null && typeof value.linkUserId !== 'string')
+      ) {
+        return null;
+      }
+      return value as Attempt;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Forget the derived key (tests that change BETTER_AUTH_SECRET) */
+  resetSealKey(): void {
+    this.sealKey = null;
+  }
 
   /** CeyPass's origin (CEYPASS_URL, default https://pass.ceylon.cash) */
   baseUrl(): string {
@@ -129,10 +213,10 @@ export class CeyPassOidcService {
     return base ? `${base}/auth/ceypass/callback` : undefined;
   }
 
-  async start(params: {
+  start(params: {
     returnTo: unknown;
     linkUserId?: string | null;
-  }): Promise<CeyPassLoginStart> {
+  }): CeyPassLoginStart {
     if (!this.isConfigured()) throw new LoginError('not_configured');
     const state = randomBytes(32).toString('base64url');
     const codeVerifier = randomBytes(48).toString('base64url');
@@ -140,16 +224,13 @@ export class CeyPassOidcService {
       .update(codeVerifier)
       .digest('base64url');
 
-    const [row] = await this.knexService
-      .knex('ceypass_login_attempt')
-      .insert({
-        state_hash: sha256(state),
-        code_verifier: codeVerifier,
-        return_to: safeReturnTo(params.returnTo),
-        link_user_id: params.linkUserId ?? null,
-        expires_at: new Date(Date.now() + LOGIN_ATTEMPT_TTL_MS),
-      })
-      .returning<{ id: string }[]>('id');
+    const attempt = this.seal({
+      state,
+      codeVerifier,
+      returnTo: safeReturnTo(params.returnTo),
+      linkUserId: params.linkUserId ?? null,
+      expiresAt: Date.now() + LOGIN_ATTEMPT_TTL_MS,
+    });
 
     const url = new URL(`${this.baseUrl()}/api/auth/oauth2/authorize`);
     url.searchParams.set('client_id', this.clientId as string);
@@ -159,25 +240,25 @@ export class CeyPassOidcService {
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
-    return { attemptId: row.id, url: url.toString() };
+    return { attempt, url: url.toString() };
   }
 
   async callback(params: {
-    attemptId: string | undefined;
+    attempt: string | undefined;
     code: unknown;
     state: unknown;
     error: unknown;
   }): Promise<CeyPassLoginResult> {
     if (!this.isConfigured()) throw new LoginError('not_configured');
-    const attempt = await this.takeAttempt(params.attemptId);
+    const attempt = this.open(params.attempt);
     try {
       return await this.finish(attempt, params);
     } catch (error) {
       // A connect goes back to where it started, whatever went wrong
-      if (attempt?.link_user_id) {
+      if (attempt?.linkUserId) {
         throw new CeyPassConnectError(
           error instanceof LoginError ? error.code : 'exchange_failed',
-          attempt.return_to,
+          attempt.returnTo,
         );
       }
       throw error;
@@ -185,16 +266,16 @@ export class CeyPassOidcService {
   }
 
   private async finish(
-    attempt: AttemptRow | null,
+    attempt: Attempt | null,
     params: { code: unknown; state: unknown; error: unknown },
   ): Promise<CeyPassLoginResult> {
     if (params.error) throw new LoginError('cancelled');
-    if (!attempt || new Date(attempt.expires_at).getTime() <= Date.now()) {
+    if (!attempt || attempt.expiresAt <= Date.now()) {
       throw new LoginError('attempt_expired');
     }
     if (
       typeof params.state !== 'string' ||
-      !timingSafeEqual(sha256(params.state), Buffer.from(attempt.state_hash))
+      !timingSafeEqual(sha256(params.state), sha256(attempt.state))
     ) {
       throw new LoginError('bad_state');
     }
@@ -202,12 +283,12 @@ export class CeyPassOidcService {
       throw new LoginError('exchange_failed');
     }
 
-    const idToken = await this.exchangeCode(params.code, attempt.code_verifier);
+    const idToken = await this.exchangeCode(params.code, attempt.codeVerifier);
     const claims = await this.verifyIdToken(idToken);
     return {
       claims,
-      returnTo: attempt.return_to,
-      linkUserId: attempt.link_user_id,
+      returnTo: attempt.returnTo,
+      linkUserId: attempt.linkUserId,
     };
   }
 
@@ -283,19 +364,6 @@ export class CeyPassOidcService {
   /** Forget the cached keys (tests, or after a rotation) */
   resetKeys(): void {
     this.jwks = null;
-  }
-
-  /** Delete-and-return: an attempt can be used at most once */
-  private async takeAttempt(
-    attemptId: string | undefined,
-  ): Promise<AttemptRow | null> {
-    if (!attemptId || !UUID.test(attemptId)) return null;
-    const [row] = await this.knexService
-      .knex('ceypass_login_attempt')
-      .where({ id: attemptId })
-      .del()
-      .returning<AttemptRow[]>('*');
-    return row ?? null;
   }
 
   private async exchangeCode(

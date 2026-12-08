@@ -192,10 +192,10 @@ export class AuthController {
   ): Promise<void> {
     try {
       await this.rateLimiter.hit('start', clientIp(req));
-      const { attemptId, url } = await this.ceypass.start({ returnTo });
+      const { attempt, url } = this.ceypass.start({ returnTo });
       res.cookie(
         ceypassAttemptCookieName(),
-        attemptId,
+        attempt,
         cookieOptions(LOGIN_ATTEMPT_TTL_MS),
       );
       res.redirect(HttpStatus.FOUND, url);
@@ -247,13 +247,13 @@ export class AuthController {
         message: "CeyPass isn't available right now.",
       });
     }
-    const { attemptId, url } = await this.ceypass.start({
+    const { attempt, url } = this.ceypass.start({
       returnTo: body.return_to,
       linkUserId: user.id,
     });
     res.cookie(
       ceypassAttemptCookieName(),
-      attemptId,
+      attempt,
       cookieOptions(LOGIN_ATTEMPT_TTL_MS),
     );
     return { url };
@@ -340,12 +340,12 @@ export class AuthController {
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
-    const attemptId = readCookie(req, ceypassAttemptCookieName());
+    const attempt = readCookie(req, ceypassAttemptCookieName());
     res.clearCookie(ceypassAttemptCookieName(), cookieOptions());
     try {
       await this.rateLimiter.hit('callback', clientIp(req));
       const login = await this.ceypass.callback({
-        attemptId,
+        attempt,
         code,
         state,
         error,
