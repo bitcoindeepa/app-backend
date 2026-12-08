@@ -228,6 +228,8 @@ describe('TelegramLoggerService routine logs', () => {
       '💳 <b>New one-time buy</b> #BUY\n' +
         'Payment: #TRX320049\n' +
         'Amount: Rs. 25,000 · SUCCESS\n' +
+        'Telegram: unknown\n' +
+        'App user: not set\n' +
         'User ID: <b>#UID42</b>',
     );
   });
@@ -565,5 +567,46 @@ describe('TelegramLoggerService log group limits', () => {
       'TELEGRAM_BOT_TOKEN or LOG_GROUP_ID not configured: Telegram ops logs are off',
     );
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('TelegramLoggerService timeouts (#99)', () => {
+  const fetchMock = jest.fn();
+
+  beforeEach(() => {
+    process.env.TELEGRAM_BOT_TOKEN = '123:abc';
+    process.env.LOG_GROUP_ID = '-100';
+    fetchMock.mockReset();
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  const signalOf = (i: number) =>
+    (fetchMock.mock.calls[i] as [string, RequestInit])[1].signal;
+
+  it('gives log group posts and direct messages a timeout signal', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ result: { message_id: 1 } }),
+    });
+    const service = new TelegramLoggerService();
+    await service.logGenericAction('Buy', { id: '42' });
+    await service.notifyUser('42', 'hi');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(signalOf(0)).toBeInstanceOf(AbortSignal);
+    expect(signalOf(1)).toBeInstanceOf(AbortSignal);
+  });
+
+  it('gives up without throwing when Telegram does not answer', async () => {
+    fetchMock.mockRejectedValue(
+      new DOMException(
+        'The operation was aborted due to timeout',
+        'TimeoutError',
+      ),
+    );
+    const service = new TelegramLoggerService();
+    await expect(
+      service.logGenericAction('Buy', { id: '42' }),
+    ).resolves.toBeNull();
+    await expect(service.notifyUser('42', 'hi')).resolves.toBe(false);
   });
 });

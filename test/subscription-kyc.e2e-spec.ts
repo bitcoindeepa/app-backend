@@ -162,7 +162,7 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
       await http().post(url).expect(403);
       await http().post(url).set('x-admin-key', 'wrong').expect(403);
       // past the guard: unknown payment
-      await http().post(url).set('x-admin-key', 'test-admin-key').expect(404);
+      await http().post(url).set('x-admin-key', 'test-admin-key-0123456789').expect(404);
     });
   });
 

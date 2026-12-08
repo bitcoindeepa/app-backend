@@ -18,7 +18,10 @@ import {
 import { SellSettlementService } from '../src/modules/sell/sell-settlement.service';
 import { SellService } from '../src/modules/sell/sell.service';
 import { CeyPayError } from '../src/modules/ceypay/ceypay.service';
-import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../src/modules/telegram-logger/telegram-logger.service';
 import { RedisService } from '../src/modules/redis/redis.service';
 import { CacheKeys } from '../src/modules/redis/utils/cache-keys.util';
 
@@ -188,11 +191,21 @@ describe('Sell flow (e2e)', () => {
       const user = await ctx.knex('user').where({ id: USER }).first();
       expect(ctx.ceyPay.createOfframp).toHaveBeenCalledWith(
         expect.objectContaining({
+          // From the LKR float, for exactly the LKR promised, no FX lock
+          floatCurrency: 'LKR',
+          amountLkr: AMOUNT_LKR,
           userId: user.ceypay_user_id,
           userBankId: bank.ceypay_user_bank_id,
           externalRef: q.id,
           webhookUrl: 'https://example.test/sell/ceypay-webhook',
+          fundingSource: 'PREFUNDED_FLOAT',
+          sourceVaspName: 'Bitcoin Deepa',
+          unhostedWallet: false,
+          beneficiaryRelationship: 'SELF',
         }),
+      );
+      expect(ctx.ceyPay.createOfframp.mock.calls[0][0]).not.toHaveProperty(
+        'fxLockId',
       );
 
       const row = await order(q.id);
@@ -323,6 +336,7 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining(`memo sell:${a.id}`),
+        { fields: [userField(USER)] },
       );
 
       // a fresh one is left alone
@@ -349,6 +363,7 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining('collect request col-stuck'),
+        { fields: [userField(USER)] },
       );
     });
 
@@ -652,6 +667,7 @@ describe('Sell flow (e2e)', () => {
         expect(logAlert).toHaveBeenCalledWith(
           'Sell',
           expect.stringContaining('col-test-1'),
+          { fields: [userField(USER)] },
         );
       });
 
@@ -764,6 +780,53 @@ describe('Sell flow (e2e)', () => {
       );
     });
 
+    it('a member CeyPay holds no originator record for is posted, then paid', async () => {
+      ctx.ceyPay.createOfframp.mockRejectedValueOnce(
+        new CeyPayError(
+          'CeyPay payout failed: This user was created before originator identity was required. Re-submit it (HTTP 422)',
+          422,
+          false,
+        ),
+      );
+      const q = await quote();
+      ctx.ceyPay.upsertUser.mockClear();
+      const res = await asUser(ctx, USER)
+        .post(`/sell/orders/${q.id}/confirm`)
+        .expect(200);
+      expect(res.body.status).toBe('PAYOUT_PENDING');
+      expect(ctx.ceyPay.upsertUser).toHaveBeenCalledWith(
+        USER,
+        expect.objectContaining({ idType: 'NIC', cddStatus: 'VERIFIED' }),
+      );
+      expect(ctx.ceyPay.createOfframp).toHaveBeenCalledTimes(2);
+      expect(ctx.bitcoinDeepa.transferFunds).not.toHaveBeenCalled();
+    });
+
+    it("refunds when CeyPay needs an originator record the member's KYC can't give", async () => {
+      ctx.ceyPay.createOfframp.mockRejectedValueOnce(
+        new CeyPayError(
+          'CeyPay payout failed: This user was created before originator identity was required. (HTTP 422)',
+          422,
+          false,
+        ),
+      );
+      const q = await quote();
+      ctx.didit.getDecision.mockResolvedValueOnce({
+        status: 'Approved',
+        id_verifications: [{ status: 'Approved', document_type: 'Other' }],
+      });
+      const res = await asUser(ctx, USER)
+        .post(`/sell/orders/${q.id}/confirm`)
+        .expect(200);
+      expect(res.body.status).toBe('REFUNDED');
+      expect(ctx.ceyPay.createOfframp).toHaveBeenCalledTimes(1);
+      expect(logAlert).toHaveBeenCalledWith(
+        'Sell',
+        expect.stringContaining('originator record'),
+        expect.anything(),
+      );
+    });
+
     it('CeyPay unreachable: keeps the sats collected and the cron retries', async () => {
       ctx.ceyPay.createOfframp.mockRejectedValueOnce(
         new CeyPayError('timeout', undefined, true),
@@ -859,6 +922,7 @@ describe('Sell flow (e2e)', () => {
             expect.stringContaining(
               `were NOT refunded: check CeyPay for externalRef ${q.id}`,
             ),
+            { fields: [userField(USER)] },
           );
         },
       );
@@ -952,11 +1016,13 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining(`check CeyPay for externalRef ${stuck.id}`),
+        { fields: [userField(USER)] },
       );
-      expect(logAlert).not.toHaveBeenCalledWith(
-        'Sell',
-        expect.stringContaining(running.id),
-      );
+      expect(
+        (logAlert.mock.calls as [string, string][]).filter(([, text]) =>
+          text.includes(running.id),
+        ),
+      ).toEqual([]);
       expect((await order(running.id)).status).toBe('SATS_COLLECTED');
       expect((await order(waiting.id)).status).toBe('SATS_COLLECTED');
     });
@@ -1130,6 +1196,7 @@ describe('Sell flow (e2e)', () => {
       expect(logAlert).toHaveBeenCalledWith(
         'Sell',
         expect.stringContaining(`sell-refund:${q.id}`),
+        { fields: [userField(USER)] },
       );
     });
 

@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   ServiceUnavailableException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import type { Knex } from 'knex';
@@ -19,10 +20,15 @@ import {
   ceyPayTimeoutMs,
 } from '../ceypay/ceypay.service';
 import { R2StorageService } from '../storage/r2-storage.service';
-import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../telegram-logger/telegram-logger.service';
 import { type User, UserService } from '../user/user.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
 import { DiditService } from '../didit/didit.service';
+import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
+import { OriginatorUnavailableError } from '../ceypay/originator';
 import { errorMessage } from '../../common/error-message';
 import { escapeHtml } from '../../common/escape-html';
 // Only the status list: an account can't be removed under a sale in flight
@@ -157,6 +163,7 @@ export class BankAccountService {
     private readonly userService: UserService,
     private readonly telegramLogger: TelegramLoggerService,
     private readonly diditService: DiditService,
+    private readonly originator: CeyPayOriginatorService,
   ) {}
 
   /**
@@ -324,11 +331,12 @@ export class BankAccountService {
       'Bank review',
       // plain text: logAlert escapes it
       `New bank account to review\n` +
-        `User: #UID${userId} (${kycName})\n` +
+        `Name on ID: ${kycName}\n` +
         `Account name: ${dto.accountName}\n` +
         `Bank: ${bank.name}\n` +
         `Name match: ${Math.round(score * 100)}%` +
         (reviewLink ? `\n${reviewLink}` : ''),
+      { fields: [userField(userId)] },
     );
 
     return toUserView(row);
@@ -427,10 +435,13 @@ export class BankAccountService {
 
     let ceypayBank: CeyPayBankAccount;
     try {
+      // Posted on every approve, with the identity Didit verified: CeyPay keeps
+      // it as the member's originator record (Travel Rule), and a re-post
+      // refreshes it. Idempotent on our user id, so it's the same CeyPay user
+      const posted = await this.originator.post(user.id);
       let ceypayUserId = user.ceypay_user_id;
       if (!ceypayUserId) {
-        // Idempotent on our user id, so a retry gets the same CeyPay user
-        ceypayUserId = (await this.ceyPayService.upsertUser(user.id)).userId;
+        ceypayUserId = posted.userId;
         // Bounded, so a wait on the member's row can't outlast the claim (the
         // only DB write between the claim and the CeyPay calls)
         await this.knex.transaction(async (trx) => {
@@ -473,6 +484,11 @@ export class BankAccountService {
       this.logger.error(
         `Registering bank account ${id} with CeyPay failed: ${errorMessage(error)}`,
       );
+      if (error instanceof OriginatorUnavailableError) {
+        throw new UnprocessableEntityException(
+          `Could not register the member with CeyPay: ${error.message}`,
+        );
+      }
       throw new BadGatewayException(
         `Could not register the account with CeyPay: ${errorMessage(error)}`,
       );

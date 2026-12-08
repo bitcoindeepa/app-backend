@@ -7,6 +7,7 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { sellBankChargeLkr, sellFeeBasisPoints } from '../../common/sell-fees';
 import {
   LKR_DP,
   ROUND_DOWN,
@@ -42,8 +43,15 @@ import {
   CeyPayError,
   CeyPayOfframp,
   CeyPayService,
+  type CreateOfframpRequest,
+  isMissingOriginator,
 } from '../ceypay/ceypay.service';
-import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
+import { OriginatorUnavailableError } from '../ceypay/originator';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../telegram-logger/telegram-logger.service';
 import {
   BankAccountService,
   maskAccountNumber,
@@ -55,6 +63,7 @@ import {
   DEFAULT_SELL_MAX_SATS,
   SATS_PER_BTC,
   saleCollectMemo,
+  SELL_SOURCE_VASP_NAME,
   SellStatus,
 } from './sell.constants';
 
@@ -331,6 +340,7 @@ export class SellService {
     private readonly bankAccounts: BankAccountService,
     private readonly telegramLogger: TelegramLoggerService,
     private readonly p2p: P2pService,
+    private readonly originator: CeyPayOriginatorService,
   ) {}
 
   private get knex(): Knex {
@@ -338,13 +348,12 @@ export class SellService {
   }
 
   private static feeBasisPoints(): number {
-    return parseInt(process.env.BITCOINDEEPA_SELL_FEE_BASIS_POINTS || '0', 10);
+    return sellFeeBasisPoints();
   }
 
   /** Flat LKR bank transfer charge per sale (default 30; 0 must be explicit) */
   private static bankChargeLkr(): number {
-    const raw = process.env.SELL_BANK_CHARGE_LKR;
-    return raw === undefined || raw.trim() === '' ? 30 : Number(raw);
+    return sellBankChargeLkr();
   }
 
   private static quoteTtlSeconds(): number {
@@ -678,7 +687,8 @@ export class SellService {
     if (parked) {
       await this.telegramLogger.logAlert(
         'Sell',
-        `Sell order ${order.id} (${order.sats} sats from #UID${order.user_id}): ${alert}. Check the request in the bot before doing anything.`,
+        `Sell order ${order.id} (${order.sats} sats): ${alert}. Check the request in the bot before doing anything.`,
+        { fields: [userField(order.user_id)] },
       );
     }
   }
@@ -937,14 +947,54 @@ export class SellService {
           ceypay_rate_usdt_lkr: String(quote.rateUsdtLkr),
           updated_at: this.knex.fn.now(),
         });
-      offramp = await this.ceyPay.createOfframp({
-        fxLockId: quote.fxLockId,
+      // From our LKR float, for exactly the LKR we promised. The quote above
+      // is bookkeeping (and marks the attempt, see payoutMayExist); CeyPay
+      // refuses an fxLockId on an LKR-float off-ramp
+      const request: CreateOfframpRequest = {
+        floatCurrency: 'LKR',
+        // A JS number for the API: 2-dp LKR, which a double holds exactly
+        amountLkr: toApiNumber(lkr(order.amount_lkr, ROUND_DOWN)),
         userId: account.ceypay_user_id,
         userBankId: account.ceypay_user_bank_id,
         externalRef: order.id,
         webhookUrl: ceyPayWebhookUrl(),
-      });
+        // Travel Rule provenance: the sats came from the member's wallet with
+        // us, and the LKR goes to their own (name-matched) account
+        fundingSource: 'PREFUNDED_FLOAT',
+        sourceVaspName: SELL_SOURCE_VASP_NAME,
+        unhostedWallet: false,
+        beneficiaryRelationship: 'SELF',
+        purpose: 'Sale of bitcoin',
+      };
+      try {
+        offramp = await this.ceyPay.createOfframp(request);
+      } catch (error) {
+        const err = CeyPayService.toError(error, 'payout');
+        // A member CeyPay registered before it required an originator record
+        // (it refuses before creating anything): post theirs, then once more
+        if (!isMissingOriginator(err)) throw err;
+        this.logger.warn(
+          `Sell ${id}: CeyPay has no originator record for member ${order.user_id}; posting it`,
+        );
+        await this.originator.post(order.user_id);
+        offramp = await this.ceyPay.createOfframp(request);
+      }
     } catch (error) {
+      if (error instanceof OriginatorUnavailableError) {
+        // Nothing was created for this request; earlier attempts are
+        // covered by payoutMayExist
+        await this.telegramLogger.logAlert(
+          'Sell',
+          `Sell order ${id}: CeyPay needs the member's originator record and their KYC can't supply it (${error.message}).`,
+          { level: 'stopped', fields: [userField(order.user_id)] },
+        );
+        await this.failPayout(
+          order,
+          `Originator record: ${error.message}`,
+          payoutMayExist,
+        );
+        return;
+      }
       const err =
         error instanceof CeyPayError
           ? error
@@ -970,7 +1020,8 @@ export class SellService {
       if (err.status === 422) {
         await this.telegramLogger.logAlert(
           'Sell',
-          `CeyPay rejected a ${order.amount_lkr} LKR payout (sell ${id}): ${err.message}. Top up the CeyPay float.`,
+          `CeyPay rejected a ${order.amount_lkr} LKR payout (sell ${id}): ${err.message}. ` +
+            'If it names the balance, top up the CeyPay LKR float; if it names CDD, the sale needs a verified customer and source of funds.',
         );
       }
       await this.failPayout(order, err.message, payoutMayExist);
@@ -1100,7 +1151,8 @@ export class SellService {
     await this.telegramLogger.logAlert(
       'Sell',
       `Sell order ${order.id}: the payout was refused (${reason}), but an earlier attempt got no answer from CeyPay and may have created it. ` +
-        `${order.sats} sats of #UID${order.user_id} are collected and were NOT refunded: check CeyPay for externalRef ${order.id} before refunding.`,
+        `${order.sats} sats are collected and were NOT refunded: check CeyPay for externalRef ${order.id} before refunding.`,
+      { fields: [userField(order.user_id)] },
     );
   }
 
@@ -1151,18 +1203,26 @@ export class SellService {
         );
         await this.telegramLogger.logAlert(
           'Sell',
-          `Sell order ${order.id}: the refund of ${order.sats} sats to #UID${order.user_id} is waiting for approval in the bot ` +
+          `Sell order ${order.id}: the refund of ${order.sats} sats is waiting for approval in the bot ` +
             `(transaction ${approvalId}), but the order is no longer REFUNDING, so nothing follows it. ` +
             `Check the order and the bot ledger for memo sell-refund:${order.id} before approving.`,
-          { level: 'stopped', title: 'refund approval not followed' },
+          {
+            level: 'stopped',
+            title: 'refund approval not followed',
+            fields: [userField(order.user_id)],
+          },
         );
         return true;
       }
       await this.telegramLogger.logAlert(
         'Sell',
-        `Sell order ${order.id}: payout failed (${reason}); the refund of ${order.sats} sats to #UID${order.user_id} ` +
+        `Sell order ${order.id}: payout failed (${reason}); the refund of ${order.sats} sats ` +
           `is waiting for approval in the bot (transaction ${approvalId}). Approve it there: the order follows it and completes the refund.`,
-        { level: 'waiting', title: 'refund waiting for bot approval' },
+        {
+          level: 'waiting',
+          title: 'refund waiting for bot approval',
+          fields: [userField(order.user_id)],
+        },
       );
       return true;
     }
@@ -1175,9 +1235,10 @@ export class SellService {
     });
     await this.telegramLogger.logAlert(
       'Sell',
-      `Sell order ${order.id}: payout failed (${reason}) and refunding ${order.sats} sats to #UID${order.user_id} ` +
+      `Sell order ${order.id}: payout failed (${reason}) and refunding ${order.sats} sats ` +
         `${unknown ? 'timed out' : `failed: ${result.message}`}. ` +
         `Check the bot ledger for memo sell-refund:${order.id}.`,
+      { fields: [userField(order.user_id)] },
     );
     return true;
   }
@@ -1241,9 +1302,13 @@ export class SellService {
     if (!parked) return;
     await this.telegramLogger.logAlert(
       'Sell',
-      `Sell order ${row.id}: the refund of ${row.sats} sats to #UID${row.user_id} (bot transaction ${sendId}) was ${outcome}. ` +
+      `Sell order ${row.id}: the refund of ${row.sats} sats (bot transaction ${sendId}) was ${outcome}. ` +
         `The member's sats are still with us: check the bot ledger for memo sell-refund:${row.id}, then return them.`,
-      { level: 'stopped', title: `refund approval ${outcome}` },
+      {
+        level: 'stopped',
+        title: `refund approval ${outcome}`,
+        fields: [userField(row.user_id)],
+      },
     );
   }
 
@@ -1259,9 +1324,13 @@ export class SellService {
       await this.telegramLogger
         .logAlert(
           'Sell',
-          `Sell order ${row.id}: the refund of ${row.sats} sats to #UID${row.user_id} has waited over ${REFUND_APPROVAL_OVERDUE_HOURS}h ` +
+          `Sell order ${row.id}: the refund of ${row.sats} sats has waited over ${REFUND_APPROVAL_OVERDUE_HOURS}h ` +
             `for approval in the bot (transaction ${row.refund_send_id}). Check it there. Reported once a day.`,
-          { level: 'waiting', title: 'refund approval not final' },
+          {
+            level: 'waiting',
+            title: 'refund approval not final',
+            fields: [userField(row.user_id)],
+          },
         )
         .catch(() => undefined);
     }
@@ -1368,8 +1437,9 @@ export class SellService {
         count++;
         await this.telegramLogger.logAlert(
           'Sell',
-          `Sell order ${row.id} (${row.sats} sats, #UID${row.user_id}) was stuck in ${status}. ` +
+          `Sell order ${row.id} (${row.sats} sats) was stuck in ${status}. ` +
             `Check the bot for ${lookFor(row)} to see whether it went through.`,
+          { fields: [userField(row.user_id)] },
         );
       }
     }
@@ -1395,8 +1465,9 @@ export class SellService {
       count++;
       await this.telegramLogger.logAlert(
         'Sell',
-        `Sell order ${row.id} (${row.sats} sats, #UID${row.user_id}) used all ${row.retry_count} payout attempts and was left in SATS_COLLECTED. ` +
+        `Sell order ${row.id} (${row.sats} sats) used all ${row.retry_count} payout attempts and was left in SATS_COLLECTED. ` +
           `Sats are collected; check CeyPay for externalRef ${row.id} before paying out or refunding.`,
+        { fields: [userField(row.user_id)] },
       );
     }
     return count;
