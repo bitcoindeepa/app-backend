@@ -2,9 +2,11 @@ import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import { toApiNumberOrNull } from '../../../common/money';
+import { REFUND_APPROVAL_OVERDUE_HOURS } from '../../sell/sell.constants';
 import {
   heldBuysQuery,
   plansStillBillingQuery,
+  refundsAwaitingApprovalQuery,
   salesInReviewQuery,
   stoppedSettlementsQuery,
 } from '../../settlement/review-queues';
@@ -16,7 +18,10 @@ const LISTED = 100;
 interface Member {
   id: string;
   name: string;
+  /** Telegram username at the last login */
   tgUsername: string | null;
+  /** Bitcoin Deepa @username */
+  username: string | null;
 }
 
 export interface StoppedSettlement {
@@ -52,6 +57,21 @@ export interface SaleInReview {
   updatedAt: string;
 }
 
+export interface RefundAwaitingApproval {
+  orderId: string;
+  member: Member | null;
+  satoshis: number | null;
+  amountLkr: number | null;
+  /** The bot transaction to approve in Telegram */
+  botTransactionId: string;
+  /** Why the payout failed */
+  failureReason: string | null;
+  /** When the refund started waiting */
+  waitingSince: string;
+  /** Waited over REFUND_APPROVAL_OVERDUE_HOURS */
+  overdue: boolean;
+}
+
 export interface PlanStillBilling {
   subscriptionId: string;
   member: Member | null;
@@ -71,6 +91,11 @@ export interface SettlementReviews {
   stoppedSettlements: Queue<StoppedSettlement>;
   heldBuys: Queue<HeldBuy>;
   salesInReview: Queue<SaleInReview>;
+  refundsAwaitingApproval: Queue<RefundAwaitingApproval> & {
+    /** How many have waited over overdueAfterHours */
+    overdue: number;
+    overdueAfterHours: number;
+  };
   plansStillBilling: Queue<PlanStillBilling>;
 }
 
@@ -79,6 +104,7 @@ type MemberColumns = {
   first_name: string | null;
   last_name: string | null;
   tg_username: string | null;
+  username: string | null;
 };
 
 const memberOf = (row: MemberColumns): Member | null =>
@@ -89,8 +115,13 @@ const memberOf = (row: MemberColumns): Member | null =>
           [row.first_name, row.last_name].filter(Boolean).join(' ') ||
           row.user_id,
         tgUsername: row.tg_username,
+        username: row.username,
       }
     : null;
+
+/** SQL for "this many hours ago" (a whole number: never user input) */
+const knexInterval = (hours: number) =>
+  `now() - interval '${Math.floor(hours)} hours'`;
 
 const iso = (value: Date | null) => (value ? value.toISOString() : null);
 
@@ -118,6 +149,15 @@ type SaleRow = MemberColumns & {
   failure_reason: string | null;
   updated_at: Date;
 };
+type RefundRow = MemberColumns & {
+  id: string;
+  sats: string;
+  amount_lkr: string;
+  refund_send_id: string;
+  failure_reason: string | null;
+  updated_at: Date;
+  is_overdue: boolean;
+};
 type PlanRow = MemberColumns & {
   payhere_sub_id: string;
   ended_reason: 'SWITCHED' | 'DUPLICATE';
@@ -128,29 +168,40 @@ type PlanRow = MemberColumns & {
 /**
  * The review page: the same queues as the 3-hourly Telegram reminder
  * (settlement/review-queues.ts), without its age window, so a new item shows
- * at once and an old one never silently drops off.
+ * at once and an old one never silently drops off. Plus refunds awaiting bot
+ * approval, which only the dashboard lists (the sell cron alerts on them
+ * instead of the reminder), so the badge can count them while the reminder
+ * reports nothing.
  */
 @Injectable()
 export class AdminSettlementReviewsService {
   constructor(private readonly knexService: KnexService) {}
 
   async list(): Promise<SettlementReviews> {
-    const [stoppedSettlements, heldBuys, salesInReview, plansStillBilling] =
-      await Promise.all([
-        this.stoppedSettlements(),
-        this.heldBuys(),
-        this.salesInReview(),
-        this.plansStillBilling(),
-      ]);
+    const [
+      stoppedSettlements,
+      heldBuys,
+      salesInReview,
+      refundsAwaitingApproval,
+      plansStillBilling,
+    ] = await Promise.all([
+      this.stoppedSettlements(),
+      this.heldBuys(),
+      this.salesInReview(),
+      this.refundsAwaitingApproval(),
+      this.plansStillBilling(),
+    ]);
     return {
       total:
         stoppedSettlements.total +
         heldBuys.total +
         salesInReview.total +
+        refundsAwaitingApproval.total +
         plansStillBilling.total,
       stoppedSettlements,
       heldBuys,
       salesInReview,
+      refundsAwaitingApproval,
       plansStillBilling,
     };
   }
@@ -163,6 +214,7 @@ export class AdminSettlementReviewsService {
         stoppedSettlementsQuery(knex),
         heldBuysQuery(knex),
         salesInReviewQuery(knex),
+        refundsAwaitingApprovalQuery(knex),
         plansStillBillingQuery(knex),
       ].map((query) => this.count(query)),
     );
@@ -177,6 +229,7 @@ export class AdminSettlementReviewsService {
         'u.first_name',
         'u.last_name',
         'u.tg_username',
+        'u.username',
       );
   }
 
@@ -261,6 +314,48 @@ export class AdminSettlementReviewsService {
         amountLkr: toApiNumberOrNull(row.amount_lkr),
         failureReason: row.failure_reason,
         updatedAt: row.updated_at.toISOString(),
+      })),
+    };
+  }
+
+  private async refundsAwaitingApproval(): Promise<
+    SettlementReviews['refundsAwaitingApproval']
+  > {
+    const query = () => refundsAwaitingApprovalQuery(this.knexService.knex);
+    const overdueSince = knexInterval(REFUND_APPROVAL_OVERDUE_HOURS);
+    const rows = (await this.withMember(query(), 'sell_order.user_id')
+      .select(
+        'sell_order.id',
+        'sell_order.sats',
+        'sell_order.amount_lkr',
+        'sell_order.refund_send_id',
+        'sell_order.failure_reason',
+        'sell_order.updated_at',
+        // Postgres' clock, like the overdue count below
+        this.knexService.knex.raw(
+          `sell_order.updated_at <= ${overdueSince} as is_overdue`,
+        ),
+      )
+      .orderBy('sell_order.updated_at', 'asc')
+      .limit(LISTED)) as RefundRow[];
+    const [total, overdue] = await Promise.all([
+      this.count(query()),
+      this.count(query().whereRaw(`sell_order.updated_at <= ${overdueSince}`)),
+    ]);
+    return {
+      total,
+      overdue,
+      overdueAfterHours: REFUND_APPROVAL_OVERDUE_HOURS,
+      items: rows.map((row) => ({
+        orderId: row.id,
+        member: memberOf(row),
+        satoshis: toApiNumberOrNull(row.sats),
+        amountLkr: toApiNumberOrNull(row.amount_lkr),
+        botTransactionId: row.refund_send_id,
+        failureReason: row.failure_reason,
+        // The order's updated_at isn't touched while the refund waits
+        waitingSince: row.updated_at.toISOString(),
+        overdue: row.is_overdue,
       })),
     };
   }

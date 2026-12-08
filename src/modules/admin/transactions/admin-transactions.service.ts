@@ -2,7 +2,7 @@ import { toApiNumberOrNull } from '../../../common/money';
 import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
-import { likeEscape, type Page, toPage } from '../common/pagination';
+import { orWhereMemberMatches, type Page, toPage } from '../common/pagination';
 import type {
   ListTransactionsQueryDto,
   TransactionKind,
@@ -22,7 +22,13 @@ export interface AdminTransaction {
   grossLkr: number | null;
   netLkr: number | null;
   satoshis: number | null;
-  user: { id: string; name: string } | null;
+  /** tgUsername: Telegram username at the last login; username: Bitcoin Deepa @username */
+  user: {
+    id: string;
+    name: string;
+    tgUsername: string | null;
+    username: string | null;
+  } | null;
   packageName: string | null;
 }
 
@@ -39,6 +45,8 @@ type Row = {
   user_id: string | null;
   first_name: string | null;
   last_name: string | null;
+  tg_username: string | null;
+  username: string | null;
   package_name: string | null;
 };
 
@@ -74,14 +82,8 @@ export class AdminTransactionsService {
           );
         }
         if (q) {
-          const like = `%${likeEscape(q)}%`;
           qb.where((w) => {
-            void w
-              .where('t.payhere_pay_id', q)
-              .orWhere('u.id', q)
-              .orWhereRaw("concat_ws(' ', u.first_name, u.last_name) ilike ?", [
-                like,
-              ]);
+            void orWhereMemberMatches(w.where('t.payhere_pay_id', q), q);
           });
         }
       });
@@ -103,6 +105,8 @@ export class AdminTransactionsService {
           'u.id as user_id',
           'u.first_name',
           'u.last_name',
+          'u.tg_username',
+          'u.username',
           'p.name as package_name',
         )
         .orderBy([
@@ -128,6 +132,8 @@ export class AdminTransactionsService {
         ? {
             id: row.user_id,
             name: [row.first_name, row.last_name].filter(Boolean).join(' '),
+            tgUsername: row.tg_username,
+            username: row.username,
           }
         : null,
       packageName: row.package_name,
