@@ -54,7 +54,7 @@ describe('Admin liquidity (e2e)', () => {
     });
     const tx = (
       id: string,
-      sats: number,
+      sats: number | null,
       created_at: Date,
       extra: Record<string, unknown> = {},
     ) => ({
@@ -84,6 +84,16 @@ describe('Admin liquidity (e2e)', () => {
         hold_reason: 'late',
         refunded_at: new Date(),
       }),
+      // stopped: attempts used up, not waiting on a bot approval
+      tx('T8', 9_000, ago(1 * DAY), { settled: false, retry_count: 5 }),
+      // attempts used up but waiting on a bot approval: still owed
+      tx('T9', 1_000, ago(1 * DAY), {
+        settled: false,
+        retry_count: 5,
+        bot_send_id: 'appr-1',
+      }),
+      // waiting for the price backfill
+      tx('T10', null, ago(1 * DAY), { settled: false }),
       // not a payout
       tx('T7', 50_000, ago(1 * DAY), { status: 'FAILED', settled: false }),
     ]);
@@ -124,13 +134,16 @@ describe('Admin liquidity (e2e)', () => {
     expect(body.dca).toMatchObject({
       status: 'ok',
       avgDailyOutflowSats: 10_000,
-      owedSats: 5_000,
-      owedCount: 1,
-      lowThresholdSats: 35_000,
-      targetSats: 145_000,
+      owedSats: 6_000,
+      owedCount: 2,
+      stoppedSats: 9_000,
+      stoppedCount: 1,
+      unpricedCount: 1,
+      lowThresholdSats: 36_000,
+      targetSats: 146_000,
       suggestedTopUpSats: 100_000,
       suggestedTopUpLkr: '21450.00',
-      daysOfCover: 4.5,
+      daysOfCover: 4.4,
     });
   });
 
