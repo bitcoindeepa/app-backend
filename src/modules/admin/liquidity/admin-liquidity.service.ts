@@ -11,6 +11,7 @@ import {
   lkrValueOfSats,
 } from '../../bitcoin-price/bitcoin-price.service';
 import { KnexService } from '../../knex/knex.service';
+import { MAX_SETTLEMENT_ATTEMPTS } from '../../settlement/settlement.constants';
 import {
   LIQUIDITY_LOOKBACK_DAYS,
   liquidityPlan,
@@ -68,6 +69,11 @@ export interface LiquidityOverview {
   dca:
     | (LiquidityPlan & {
         owedCount: number;
+        /** Stopped settlements: not in owedSats, sent only after a person retries them */
+        stoppedSats: number;
+        stoppedCount: number;
+        /** Owed payments with no price yet (no sats): not in owedSats */
+        unpricedCount: number;
         suggestedTopUpLkr: string | null;
         owedLkr: string | null;
       })
@@ -126,6 +132,9 @@ export class AdminLiquidityService {
       dca: plan && {
         ...plan,
         owedCount: flows.owedCount,
+        stoppedSats: flows.stoppedSats,
+        stoppedCount: flows.stoppedCount,
+        unpricedCount: flows.unpricedCount,
         owedLkr: toLkr(plan.owedSats),
         suggestedTopUpLkr: toLkr(plan.suggestedTopUpSats),
       },
@@ -191,29 +200,51 @@ export class AdminLiquidityService {
   }
 
   /**
-   * What the DCA wallet paid out recently (settled SUCCESS payments over the
-   * lookback window) and what it still owes (SUCCESS, not settled, not held
-   * or refunded: settlement will send these).
+   * What the DCA wallet paid out recently and what it still owes.
+   *
+   * Outflow: settled SUCCESS payments created in the lookback window. There is
+   * no settled-at column, so this goes by payment date, not by when the sats
+   * left the wallet: a backlog settled after an outage counts on the days it
+   * was paid. Read it as payouts by payment date, not exact wallet outflow.
+   *
+   * Owed: SUCCESS, not settled, held or refunded, priced, and still in
+   * settlement's hands. Stopped settlements (attempts used up, not waiting on
+   * a bot approval; the review page's stopped queue) won't be sent without a
+   * person, so they're counted apart. Unpriced payments (waiting for the price
+   * backfill) have no sats yet: counted apart so an outage is visible.
    */
   private async dcaFlows() {
     const { rows } = await this.knexService.knex.raw<{
-      rows: { outflow: string; owed: string; owed_count: string }[];
+      rows: Record<
+        | 'outflow'
+        | 'owed'
+        | 'owed_count'
+        | 'stopped'
+        | 'stopped_count'
+        | 'unpriced_count',
+        string
+      >[];
     }>(
       `
+      with pending as (
+        select satoshis_purchased as sats,
+               (retry_count >= :maxAttempts and bot_send_id is null) as stopped
+        from "transaction"
+        where status = 'SUCCESS' and not settled
+          and hold_reason is null and refunded_at is null
+      )
       select
-        coalesce(sum(satoshis_purchased) filter (
-          where settled and created_at >= now() - make_interval(days => :days::int)
-        ), 0) as outflow,
-        coalesce(sum(satoshis_purchased) filter (
-          where not settled and hold_reason is null and refunded_at is null
-        ), 0) as owed,
-        count(*) filter (
-          where not settled and hold_reason is null and refunded_at is null
-        ) as owed_count
-      from "transaction"
-      where status = 'SUCCESS'
+        (select coalesce(sum(satoshis_purchased), 0) from "transaction"
+          where status = 'SUCCESS' and settled
+            and created_at >= now() - make_interval(days => :days::int)) as outflow,
+        coalesce(sum(sats) filter (where sats is not null and not stopped), 0) as owed,
+        count(*) filter (where sats is not null and not stopped) as owed_count,
+        coalesce(sum(sats) filter (where sats is not null and stopped), 0) as stopped,
+        count(*) filter (where sats is not null and stopped) as stopped_count,
+        count(*) filter (where sats is null) as unpriced_count
+      from pending
       `,
-      { days: LIQUIDITY_LOOKBACK_DAYS },
+      { days: LIQUIDITY_LOOKBACK_DAYS, maxAttempts: MAX_SETTLEMENT_ATTEMPTS },
     );
     const r = rows[0];
     // Whole sats: a double holds them exactly
@@ -221,6 +252,9 @@ export class AdminLiquidityService {
       outflowSats: toApiNumber(r.outflow),
       owedSats: toApiNumber(r.owed),
       owedCount: Number(r.owed_count),
+      stoppedSats: toApiNumber(r.stopped),
+      stoppedCount: Number(r.stopped_count),
+      unpricedCount: Number(r.unpriced_count),
     };
   }
 }
