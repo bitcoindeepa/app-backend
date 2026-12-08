@@ -31,6 +31,9 @@ export interface AdminMember {
   satoshis: number;
   /** SUCCESS payments whose sats weren't sent (yet) */
   unsettledLkr: number;
+  /** Completed sales: sats the member sold and the LKR paid out to them */
+  soldSatoshis: number;
+  receivedLkr: number;
 }
 
 type Row = {
@@ -49,6 +52,8 @@ type Row = {
   total_paid: string;
   satoshis: string;
   unsettled: string;
+  sold_satoshis: string;
+  received: string;
 };
 
 const hasActiveSubscription = (knex: Knex) =>
@@ -102,6 +107,8 @@ export class AdminMembersService {
           'paid.total_paid',
           'paid.satoshis',
           'paid.unsettled',
+          'sold.sold_satoshis',
+          'sold.received',
         )
         // Per-member lookups. Postgres runs them for every row before the
         // offset too (fine at this size); if this gets slow, pick the page's
@@ -124,6 +131,14 @@ export class AdminMembersService {
             from "transaction" t
             where t.user_id = u.id and t.status = 'SUCCESS'
           ) paid on true`,
+        )
+        .joinRaw(
+          `left join lateral (
+            select coalesce(sum(so.sats), 0) as sold_satoshis,
+                   coalesce(sum(so.amount_lkr), 0) as received
+            from sell_order so
+            where so.user_id = u.id and so.status = 'COMPLETED'
+          ) sold on true`,
         )
         .orderBy([
           { column: 'u.created_at', order: 'desc' },
@@ -149,6 +164,8 @@ export class AdminMembersService {
       totalPaidLkr: toApiNumber(row.total_paid),
       satoshis: toApiNumber(row.satoshis),
       unsettledLkr: toApiNumber(row.unsettled),
+      soldSatoshis: toApiNumber(row.sold_satoshis),
+      receivedLkr: toApiNumber(row.received),
     }));
     return toPage(items, Number(countRow?.count ?? 0), query);
   }

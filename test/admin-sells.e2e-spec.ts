@@ -165,6 +165,7 @@ describe('Admin sells and sell analytics (e2e)', () => {
       paidOutLkrLast30Days: 21400,
       grossLkr: 21450,
       feesLkr: 20,
+      feesLkrLast30Days: 20,
       satoshis: 100000,
       inFlight: 1,
       needsReview: 1,
@@ -172,6 +173,17 @@ describe('Admin sells and sell analytics (e2e)', () => {
     const daily = await get('/admin/analytics/daily?days=7').expect(200);
     const today = daily.body.at(-1);
     expect(today).toMatchObject({ soldLkr: 21400, sales: 1 });
+  });
+
+  it("adds each member's completed sales to the members list", async () => {
+    const { body } = await get(`/admin/members?q=${USER}`).expect(200);
+    expect(body.items).toEqual([
+      expect.objectContaining({
+        id: USER,
+        soldSatoshis: 100000,
+        receivedLkr: 21400,
+      }),
+    ]);
   });
 
   it('breaks down KYC, active plans and sell statuses', async () => {

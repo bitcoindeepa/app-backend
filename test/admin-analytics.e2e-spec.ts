@@ -87,6 +87,7 @@ describe('Admin analytics (e2e)', () => {
         grossLkr: 4000,
         netLkr: 3920,
         bitcoindeepaFeesLkr: 40,
+        bitcoindeepaFeesLkrLast30Days: 10,
         satoshis: 20000,
         grossLkrLast30Days: 1000,
       },
@@ -97,6 +98,7 @@ describe('Admin analytics (e2e)', () => {
         paidOutLkrLast30Days: 0,
         grossLkr: 0,
         feesLkr: 0,
+        feesLkrLast30Days: 0,
         satoshis: 0,
         inFlight: 0,
         needsReview: 0,
@@ -119,5 +121,18 @@ describe('Admin analytics (e2e)', () => {
     expect(total('newUsers')).toBe(2);
 
     await get('/admin/analytics/daily?days=10').expect(400);
+    await get('/admin/analytics/daily?days=forever').expect(400);
+  });
+
+  it('runs the all-time series from the first activity to today', async () => {
+    // T2, 40 days ago, is the oldest record; today makes it 41 days
+    const { body } = await get('/admin/analytics/daily?days=all').expect(200);
+    expect(body).toHaveLength(41);
+    const total = (key: string) =>
+      (body as Record<string, number>[]).reduce((sum, d) => sum + d[key], 0);
+    expect(total('grossLkr')).toBe(4000);
+    expect(total('payments')).toBe(2);
+
+    await get('/admin/analytics/breakdowns?days=all').expect(200);
   });
 });
