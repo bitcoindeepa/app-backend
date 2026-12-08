@@ -4,6 +4,7 @@ import { AdminAnalyticsModule } from './analytics/admin-analytics.module';
 import { AdminAuditLogModule } from './audit-log/admin-audit-log.module';
 import { AdminAuthModule } from './auth/admin-auth.module';
 import { AdminBankReviewsModule } from './bank-reviews/admin-bank-reviews.module';
+import { AdminLiquidityModule } from './liquidity/admin-liquidity.module';
 import { AdminMembersModule } from './members/admin-members.module';
 import { AdminSellsModule } from './sells/admin-sells.module';
 import { AdminSettlementReviewsModule } from './settlement-reviews/admin-settlement-reviews.module';
@@ -24,6 +25,7 @@ import { AdminTransactionsModule } from './transactions/admin-transactions.modul
     AdminSellsModule,
     AdminAdminsModule,
     AdminAuditLogModule,
+    AdminLiquidityModule,
   ],
 })
 export class AdminModule {}
