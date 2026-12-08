@@ -408,7 +408,8 @@ PostgreSQL, with Knex migrations in `src/migrations` and seeds in `src/seeds`.
 
 - `bun run migrate` applies pending migrations; `bun run migrate:rollback` undoes the last batch.
 - `bun run db:reset` rolls back, migrates and seeds again.
-- New migration: `npx knex migrate:make <name>`. Keep it compatible with the release before it, which keeps serving
+- New migration: `bun run migration:make <name>`. Its name sorts after every existing migration (CI checks this, and
+  that no applied migration is renamed or deleted). Keep it compatible with the release before it, which keeps serving
   while the new one migrates.
 - In production the app applies pending migrations itself on startup, before it serves anything. A migration that
   fails stops the start. Run long or non-transactional migrations by hand; if one is killed mid-run, the app won't
