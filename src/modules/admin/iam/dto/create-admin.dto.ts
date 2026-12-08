@@ -1,6 +1,7 @@
 import { Transform } from 'class-transformer';
 import {
   IsEmail,
+  IsUUID,
   IsNotEmpty,
   IsString,
   MaxLength,
@@ -31,4 +32,8 @@ export class CreateAdminDto {
   @MinLength(MIN_ADMIN_PASSWORD_LENGTH)
   @MaxLength(128)
   password!: string;
+
+  /** The RBAC role to give them (admin_role.id) */
+  @IsUUID()
+  roleId!: string;
 }
