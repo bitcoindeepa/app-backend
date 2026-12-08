@@ -337,6 +337,17 @@ class EnvironmentVariables {
   @IsNotEmpty()
   ADMIN_APP_URL?: string;
 
+  // Resend (admin invites and password resets). Unset: nothing is emailed,
+  // and the dashboard shows the invite link to pass on instead.
+  @IsOptional()
+  @IsString()
+  RESEND_API_KEY?: string;
+
+  // Sender on a domain verified in Resend, e.g. BitcoinDeepa <admin@bitcoindeepa.com>
+  @IsOptional()
+  @IsString()
+  EMAIL_FROM?: string;
+
   // PayHere
   @ValidateIf(isProduction)
   @IsString()
@@ -456,6 +467,17 @@ class EnvironmentVariables {
   @IsInt()
   @Min(1)
   BITCOINDEEPA_TIMEOUT?: number;
+
+  // Telegram IDs of Bitcoin Deepa's own bot wallets, for the admin
+  // dashboard's liquidity widget (GET /admin/liquidity). Optional: a wallet
+  // without one shows as not configured.
+  @IsOptional()
+  @Matches(/^\d+$/)
+  BITCOINDEEPA_TG_ID_DCA?: string;
+
+  @IsOptional()
+  @Matches(/^\d+$/)
+  BITCOINDEEPA_TG_ID_CEYLONCASH_MULTISIG?: string;
 
   // BitcoinDeepa bot wallet API (Ed25519-signed). Required in production:
   // without them every payout stops (HMAC is gone, there is no fallback).
