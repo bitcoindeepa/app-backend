@@ -457,6 +457,14 @@ describe('Sign in with CeyPass (e2e)', () => {
     );
   });
 
+  it('tells the app whether it is on', async () => {
+    const on = await http().get('/auth/ceypass').expect(200);
+    expect(on.body).toEqual({ enabled: true });
+    delete process.env.CEYPASS_CLIENT_ID;
+    const off = await http().get('/auth/ceypass').expect(200);
+    expect(off.body).toEqual({ enabled: false });
+  });
+
   it('is off without a client ID', async () => {
     delete process.env.CEYPASS_CLIENT_ID;
     const res = await http().get('/auth/ceypass/start').expect(302);
