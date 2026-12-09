@@ -263,12 +263,15 @@ describe('DiditController webhook', () => {
         },
       });
       expect(telegramLogger.logAlert).toHaveBeenCalledTimes(1);
-      const [source, text] = telegramLogger.logAlert.mock.calls[0] as [
+      const [source, text, details] = telegramLogger.logAlert.mock.calls[0] as [
         string,
         string,
+        { fields: unknown[] },
       ];
       expect(source).toBe('KYC');
-      expect(text).toContain('#UIDu1');
+      // Who it is goes in the shared user row, like every other alert
+      expect(details.fields).toEqual([['User', 'u1', 'user']]);
+      expect(text).toContain('KYC verification declined');
       expect(text).toContain('Reason: Document expired');
       expect(text).toContain('- ID: Document has expired');
       expect(text).toContain('Didit session: s1');

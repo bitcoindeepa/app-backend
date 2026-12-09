@@ -164,7 +164,7 @@ describe('Settlement (e2e)', () => {
       .update({ last_retry_at: new Date(0) });
     await settlement.retryUnsettledTransactions();
     expect(ctx.bitcoinDeepa.findSettlementTransfer).toHaveBeenCalledWith(
-      Number(USER),
+      USER,
       'P1',
       expect.anything(),
     );
@@ -231,7 +231,7 @@ describe('Settlement (e2e)', () => {
       ctx.bitcoinDeepa.findSettlementTransfer.mockResolvedValueOnce(true);
       await settlement.retryUnsettledTransactions();
       expect(ctx.bitcoinDeepa.findSettlementTransfer).toHaveBeenCalledWith(
-        Number(USER),
+        USER,
         'P1',
         expect.anything(),
       );
@@ -243,7 +243,7 @@ describe('Settlement (e2e)', () => {
       await asPreviousRelease(2);
       await settlement.retryUnsettledTransactions();
       expect(ctx.bitcoinDeepa.findSettlementTransfer).toHaveBeenCalledWith(
-        Number(USER),
+        USER,
         'P1',
         expect.anything(),
       );
@@ -723,7 +723,7 @@ describe('Settlement (e2e)', () => {
     const reset = (id: string) =>
       request(ctx.app.getHttpServer())
         .post(`/transaction/reset-retry-count/${id}`)
-        .set('x-admin-key', 'test-admin-key');
+        .set('x-admin-key', 'test-admin-key-0123456789');
     await reset('P-other').expect(404);
     expect(await tx()).toMatchObject({ retry_count: 5 });
 

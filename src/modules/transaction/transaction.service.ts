@@ -1,3 +1,4 @@
+import { isAccountId } from '../user/member-id';
 import {
   BadRequestException,
   Injectable,
@@ -249,6 +250,17 @@ class OneTimeOrderAsSubscriptionException extends BadRequestException {
   constructor() {
     super('order_id is a one-time checkout, not a subscription');
   }
+}
+
+/**
+ * PayHere sends payment_id 0 on a notification with no charge behind it
+ * (a recurring charge that failed, e.g. for low funds). It is never a
+ * payment: every such notification carries the same id.
+ */
+export function isNoPaymentId(payment_id: string | undefined): boolean {
+  // payment_id is optional in the DTO: a notification without one is refused
+  // by handlePayHereNotification (400), so this must not throw on it
+  return payment_id?.trim() === '0';
 }
 
 @Injectable()
@@ -625,6 +637,19 @@ export class TransactionService {
     if (!payment_id) return { action: 'process' }; // refused later as invalid
     const success = this.getPayHereStatusMapped(data.status_code) === 'SUCCESS';
 
+    // No charge was made (a failed renewal, a stopped plan): nothing to look
+    // up, and nothing is recorded as a payment. It must still reach
+    // handlePayHereNotification, which applies what it says about the plan.
+    if (isNoPaymentId(payment_id)) {
+      return success
+        ? {
+            action: 'reject',
+            reason:
+              'SUCCESS with payment_id 0 (PayHere sends 0 only when no charge was made)',
+          }
+        : { action: 'process' };
+    }
+
     const known = await this.knexService
       .knex<Transaction>('transaction')
       .select('status')
@@ -910,7 +935,13 @@ export class TransactionService {
         // PayHere saying it stopped is its confirmation that it no longer
         // bills the plan, also for a switched or duplicate plan we had
         // already turned off (that clears it from the review reminder).
-        if (subscriptionEnded) {
+        // Not from a payment_id 0 notice: no payment backs it, so nothing
+        // checks it with PayHere, and message_type / item_rec_status aren't
+        // signed, so the payer could replay their plan's signed notice with
+        // a stop added. The plan still ends here (it can only be their own:
+        // order_id is signed), but a switched or duplicate plan stays on the
+        // review page until someone confirms PayHere stopped billing it.
+        if (subscriptionEnded && !isNoPaymentId(payment_id)) {
           await trx('subscription')
             .update({ payhere_cancelled_at: trx.fn.now() })
             .where('payhere_sub_id', subscription_id)
@@ -925,16 +956,26 @@ export class TransactionService {
 
       // Set when this notification is what made the payment SUCCESS (a
       // resent SUCCESS must not re-activate a plan the user has since
-      // cancelled, or re-raise the paid-twice alert).
-      const { becameSuccess } = await this.upsertPayment(trx, {
-        payment_id,
-        status,
-        gross_amount: grossAmount,
-        bitcoinData,
-        user_id: userId,
-        link,
-        alerts,
-      });
+      // cancelled, or re-raise the paid-twice alert). payment_id 0 is a
+      // notice about the plan with no charge (checkWithPayHere refuses a
+      // SUCCESS with it): never a payment row, or every member's failed
+      // renewal would collide on the same id.
+      const { becameSuccess } = isNoPaymentId(payment_id)
+        ? { becameSuccess: false }
+        : await this.upsertPayment(trx, {
+            payment_id,
+            status,
+            gross_amount: grossAmount,
+            bitcoinData,
+            user_id: userId,
+            link,
+            alerts,
+          });
+      if (isNoPaymentId(payment_id)) {
+        this.logger.warn(
+          `PayHere ${oneTime ? `order ${order_id}` : `subscription ${subscription_id}`} (user ${userId}): ${status} with no payment (payment_id 0), not recorded as a payment${subscriptionEnded ? '; PayHere ended the plan' : ''}`,
+        );
+      }
 
       if (becameSuccess && subscription && !subscriptionEnded) {
         const activation = await this.activateIfFirstSuccess(
@@ -1959,7 +2000,13 @@ export class TransactionService {
    * so the app labels transfers with our usernames, not Telegram's.
    */
   async markCounterparties<
-    T extends { direction: string; from_id: number; to_id: number },
+    T extends {
+      direction: string;
+      from_id: number;
+      to_id: number;
+      from_account?: string;
+      to_account?: string;
+    },
   >(
     rows: T[],
   ): Promise<
@@ -1968,9 +2015,16 @@ export class TransactionService {
       counterparty_avatar_seed: string | null;
     })[]
   > {
-    const other = (row: T) =>
-      String(row.direction === 'outgoing' ? row.to_id : row.from_id);
-    const ids = [...new Set(rows.map(other))];
+    // The other side's user.id: their Telegram ID, or (a wallet without
+    // Telegram, id 0) their account ID, which is then their user.id
+    const other = (row: T) => {
+      const out = row.direction === 'outgoing';
+      const id = out ? row.to_id : row.from_id;
+      if (id) return String(id);
+      const account = (out ? row.to_account : row.from_account) ?? '';
+      return isAccountId(account) ? account : '';
+    };
+    const ids = [...new Set(rows.map(other))].filter(Boolean);
     const members =
       ids.length === 0
         ? []
@@ -2173,9 +2227,7 @@ export class TransactionService {
     let pot_balance = 0;
     let pots: UserBalancePot[] = [];
     if (this.bitcoinDeepaService.isConfigured()) {
-      const balance = await this.bitcoinDeepaService.getUserBalance(
-        parseInt(user_id, 10),
-      );
+      const balance = await this.bitcoinDeepaService.getUserBalance(user_id);
       if (balance.success) {
         total_balance = balance.balance ?? 0;
         // The bot sends "30,342.75"; store it like our own figure ("30342.75")

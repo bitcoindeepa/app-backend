@@ -84,7 +84,7 @@ describe('P2P sends (e2e)', () => {
     expect(ctx.p2pBot.request).toHaveBeenCalledWith(
       'POST',
       '/api/v1/p2p/send',
-      { kind: 'user', telegramId: USER },
+      { kind: 'user', userId: USER },
       sendBody,
     );
   });
@@ -102,7 +102,7 @@ describe('P2P sends (e2e)', () => {
     expect(ctx.p2pBot.request).toHaveBeenCalledWith(
       'GET',
       '/api/v1/p2p/me',
-      { kind: 'user', telegramId: USER },
+      { kind: 'user', userId: USER },
       undefined,
     );
   });
@@ -111,6 +111,19 @@ describe('P2P sends (e2e)', () => {
     ctx.p2pBot.request.mockResolvedValue({
       status: 403,
       body: { code: 'login_required', message: 'Log in first.' },
+    });
+    const res = await http()
+      .post('/p2p/send')
+      .set(auth())
+      .send(sendBody)
+      .expect(403);
+    expect(res.body.code).toBe('relogin_required');
+  });
+
+  it('a user the bot has no wallet for (403 sender_not_found) gets 403 relogin_required', async () => {
+    ctx.p2pBot.request.mockResolvedValue({
+      status: 403,
+      body: { code: 'sender_not_found', message: 'No wallet.' },
     });
     const res = await http()
       .post('/p2p/send')

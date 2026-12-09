@@ -13,6 +13,7 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { UserService } from './user.service';
+import { telegramIdOf } from './member-id';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
@@ -67,6 +68,9 @@ export class UserController {
 
     return {
       ...currentUser,
+      // Rows the previous release wrote have no telegram_id until the next
+      // login: derive it, so null only ever means "joined without Telegram"
+      telegram_id: currentUser.telegram_id ?? telegramIdOf(currentUser.id),
       is_profile_complete: this.userService.isProfileComplete(currentUser),
     };
   }

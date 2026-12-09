@@ -26,8 +26,8 @@ import { TransferIdPipe } from './transfer-id.pipe';
 /**
  * Send sats from the user's own bot wallet to another bot user (relayed to
  * the bot's /api/v1/p2p). Our session names the user; no Telegram credential
- * is needed after login. 403 relogin_required means the bot hasn't linked the
- * user, or this is a legacy JWT (log in again), then retry with the same
+ * is needed after login. 403 relogin_required means the bot has no wallet for
+ * the user, or this is a legacy JWT (log in again), then retry with the same
  * idempotency_key. 401 is only ever our own session.
  */
 @Controller('p2p')

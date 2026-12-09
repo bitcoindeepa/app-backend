@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import type { Pool } from 'pg';
 import type { betterAuth as BetterAuth } from 'better-auth';
 import type {
@@ -19,6 +20,7 @@ import { AUDITED_AUTH_PATHS, authAuditEntry } from './admin-auth-audit';
 import type { toNodeHandler as ToNodeHandler } from 'better-auth/node';
 import {
   ADMIN_AUTH_BASE_PATH,
+  ADMIN_PLUGIN_PATHS,
   ADMIN_ROLE,
   adminAppOrigins,
 } from './admin-auth.constants';
@@ -43,7 +45,19 @@ export interface AdminAuthOptions {
    * and OAuth consent answer (AuditService.log in the app; unset in scripts).
    */
   onAudit?: (entry: AuditEntry) => void;
+  /**
+   * Sends the "reset your password" email with the token (the dashboard's
+   * /reset-password page turns it into a new password). Unset: password reset
+   * is off (scripts).
+   */
+  sendPasswordReset?: (input: {
+    user: { id: string; email: string; name: string };
+    token: string;
+  }) => Promise<void>;
 }
+
+/** How long a password reset link works (seconds). */
+export const PASSWORD_RESET_TTL_SECONDS = 60 * 60;
 
 export interface AdminMcpOAuthOptions {
   /** Canonical MCP resource URL (MCP_RESOURCE_URL); tokens are audience-bound to it. */
@@ -203,6 +217,7 @@ export async function createAdminAuth({
   sameSite,
   mcp,
   onAudit,
+  sendPasswordReset,
 }: AdminAuthOptions) {
   const { betterAuth } = await importEsm<{ betterAuth: typeof BetterAuth }>(
     'better-auth',
@@ -240,13 +255,59 @@ export async function createAdminAuth({
     baseURL,
     basePath: ADMIN_AUTH_BASE_PATH,
     trustedOrigins: adminAppOrigins(),
-    // The jwt plugin's session-JWT route (MCP access tokens come from /oauth2/token)
-    disabledPaths: mcp ? ['/token'] : [],
+    disabledPaths: [
+      ...ADMIN_PLUGIN_PATHS,
+      // The jwt plugin's session-JWT route (MCP access tokens come from /oauth2/token)
+      ...(mcp ? ['/token'] : []),
+    ],
     emailAndPassword: {
       enabled: true,
       // Admins are created with `bun run admin:create`, never self-registered
       disableSignUp: true,
       minPasswordLength: 12,
+      ...(sendPasswordReset
+        ? {
+            resetPasswordTokenExpiresIn: PASSWORD_RESET_TTL_SECONDS,
+            // A reset signs the admin out everywhere (someone may know the old one)
+            revokeSessionsOnPasswordReset: true,
+            sendResetPassword: async ({
+              user,
+              token,
+            }: {
+              user: { id: string; email: string; name: string } & Record<
+                string,
+                unknown
+              >;
+              token: string;
+            }) => {
+              // Only active dashboard accounts get a link; the answer is the same either way
+              if (user.role !== ADMIN_ROLE || user.banned === true) return;
+              // A failed send must look like any other answer (no account probing)
+              await sendPasswordReset({ user, token }).catch((error: unknown) =>
+                new Logger('AdminAuth').error(
+                  `Password reset email to ${user.email} failed: ${error instanceof Error ? error.message : String(error)}`,
+                ),
+              );
+            },
+            onPasswordReset: ({
+              user,
+            }: {
+              user: { id: string; email: string };
+            }) => {
+              onAudit?.({
+                action: 'UPDATE',
+                entityType: 'admin_user',
+                entityId: user.id,
+                source: 'ADMIN',
+                adminUserId: user.id,
+                actorEmail: user.email,
+                succeeded: true,
+                snapshot: { event: 'password_reset' },
+              });
+              return Promise.resolve();
+            },
+          }
+        : {}),
     },
     user: {
       modelName: 'admin_user',
@@ -359,7 +420,13 @@ export async function createAdminAuth({
         },
       },
     },
-    rateLimit: { enabled: production, window: 60, max: 30 },
+    rateLimit: {
+      enabled: production,
+      window: 60,
+      max: 30,
+      // Each request sends an email
+      customRules: { '/request-password-reset': { window: 15 * 60, max: 5 } },
+    },
     advanced: {
       cookiePrefix: 'bd-admin',
       defaultCookieAttributes: adminCookieAttributes(production, sameSite),

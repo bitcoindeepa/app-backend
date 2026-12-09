@@ -1,3 +1,4 @@
+import { accountIdOf, isAccountId, telegramIdOf } from '../user/member-id';
 import {
   HttpException,
   HttpStatus,
@@ -35,6 +36,8 @@ import {
 const P2P_PATH = '/api/v1/p2p';
 /** Creates the user's bot wallet; not under /p2p but signed the same way */
 const INIT_PATH = '/api/v1/init';
+/** Creates a wallet without Telegram, named by its account ID (bot #234) */
+const WALLET_PATH = '/api/v1/wallet';
 
 /** What the controller sends back: the bot's status (200/202) and JSON */
 export interface P2pResult {
@@ -67,11 +70,12 @@ const asObject = (body: unknown): Record<string, unknown> =>
 
 /**
  * The P2P relay: a user sends sats from their own bot wallet. The Telegram
- * login is checked once, at login (init, which links the user on the bot for
- * a year); after that our session names the user (X-BDB-User, signed V2 with
- * the bot key) and we pass the bot's answer through (its messages are written
- * for users). A user the bot hasn't linked (403 login_required) gets our 403
- * relogin_required: logging in again links them. What isn't the user's to
+ * login is checked once, at login (init, which makes the user's bot wallet);
+ * after that our session names the user (X-BDB-User, signed V2 with the bot
+ * key) and we pass the bot's answer through (its messages are written for
+ * users). A user the bot has no wallet for (403 sender_not_found, or
+ * login_required from older bots) gets our 403 relogin_required: logging in
+ * again makes it (a member without Telegram gets theirs made on the spot). What isn't the user's to
  * fix - our signature, IP allowlist, a bot outage - is mapped:
  * - 401 bad_service_signature / 403 forbidden / plain-text 403 → 502
  *   p2p_unavailable, with an alert (at most hourly): it's our config
@@ -99,8 +103,8 @@ export class P2pService {
   /**
    * The login call: forwards the user's fresh Telegram credential (verified
    * by us just before) to the bot's /api/v1/init, which creates their wallet
-   * if they never pressed Start (201, created: true; else 200) and links them
-   * for X-BDB-User for a year. Called by every login; the credential is not
+   * if they never pressed Start (201, created: true; else 200), so X-BDB-User
+   * can name them. Called by every login; the credential is not
    * kept. can_message false (new wallets only) means the bot can't message
    * them yet: the app should offer t.me/<bot>?start=...
    */
@@ -124,10 +128,35 @@ export class P2pService {
   }
 
   /**
+   * The wallet of a member without Telegram (POST /api/v1/wallet, bot
+   * docs §6.1.1): named by their account ID in X-BDB-User, empty body. 201
+   * for a new wallet, 200 when it exists, so it is safe on every sign-in.
+   * Never for a Telegram member: their wallet comes from /init.
+   */
+  async createAppWallet(accountId: string): Promise<P2pResult> {
+    if (!isAccountId(accountId)) {
+      throw new Error('App wallets are named by an account ID');
+    }
+    const result = await this.call(
+      'POST',
+      WALLET_PATH,
+      user(accountId),
+      'read',
+      {},
+      LOGIN_INIT_TIMEOUT_MS,
+    );
+    if (result.body.created === true) {
+      await this.redis.del(CacheKeys.transaction.dcaSummary(accountId));
+    }
+    return result;
+  }
+
+  /**
    * Finds a member by their Bitcoin Deepa @username in our DB (not the bot,
    * and not Telegram usernames). The send then goes to their Telegram id,
-   * which is our user id. 404 recipient_not_found, 400 invalid_username /
-   * cannot_send_to_self.
+   * which is their user id. Members without Telegram can't receive yet (the
+   * send names the recipient by Telegram ID): 404 for them too. 404
+   * recipient_not_found, 400 invalid_username / cannot_send_to_self.
    */
   async resolveRecipient(
     userId: string,
@@ -141,7 +170,8 @@ export class P2pService {
       );
     }
     const user = await this.users.getUserByUsername(username);
-    if (!user) {
+    const telegramId = user ? telegramIdOf(user.id) : null;
+    if (!user || !telegramId) {
       throw new HttpException(
         {
           code: 'recipient_not_found',
@@ -159,7 +189,8 @@ export class P2pService {
     return {
       status: HttpStatus.OK,
       body: {
-        telegram_id: Number(user.id),
+        telegram_id: Number(telegramId),
+        account_id: user.account_id ?? accountIdOf(user.id),
         username,
         name: maskDisplayName(
           user.kyc_full_name ||
@@ -273,7 +304,76 @@ export class P2pService {
       );
       throw unreachable(purpose);
     }
+    if (
+      caller.kind === 'user' &&
+      response.status === 403 &&
+      asObject(response.body).code === 'sender_not_found'
+    ) {
+      return this.walletMissing(
+        method,
+        path,
+        caller.userId,
+        purpose,
+        body,
+        timeoutMs,
+      );
+    }
     return this.mapResponse(method, path, caller, purpose, response);
+  }
+
+  /**
+   * The bot has no wallet for this member (403 sender_not_found; nothing
+   * moved). A member without Telegram gets theirs from POST /api/v1/wallet:
+   * the CeyPass sign-in makes it, but best effort, so make it now and try
+   * the call once more (sends carry their idempotency key, collect approvals
+   * are idempotent). A Telegram member's comes from /init, which every
+   * Telegram login calls: 403 relogin_required, as for login_required.
+   */
+  private async walletMissing(
+    method: 'GET' | 'POST',
+    path: string,
+    userId: string,
+    purpose: P2pPurpose,
+    body?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<P2pResult> {
+    if (isAccountId(userId) && path !== WALLET_PATH) {
+      try {
+        await this.createAppWallet(userId);
+      } catch (error) {
+        this.logger.warn(
+          `P2P ${method} ${path}: no bot wallet for ${userId}, and creating it failed (${errorMessage(error)})`,
+        );
+        throw new ServiceUnavailableException({
+          code: 'wallet_unavailable',
+          message: "Your wallet isn't ready yet. Try again in a minute.",
+        });
+      }
+      this.logger.log(`P2P: created the missing bot wallet of ${userId}`);
+      const retried = await this.bot
+        .request(
+          method,
+          path,
+          user(userId),
+          body,
+          ...((timeoutMs === undefined ? [] : [timeoutMs]) as [] | [number]),
+        )
+        .catch((error: unknown) => {
+          this.logger.error(
+            `P2P ${method} ${path}: no answer from the bot (${errorMessage(error)})`,
+          );
+          throw unreachable(purpose);
+        });
+      if (
+        !(
+          retried.status === 403 &&
+          asObject(retried.body).code === 'sender_not_found'
+        )
+      ) {
+        return this.mapResponse(method, path, user(userId), purpose, retried);
+      }
+    }
+    throw reloginRequired();
   }
 
   private async mapResponse(
@@ -286,17 +386,11 @@ export class P2pService {
     const data = asObject(body);
     if (status >= 200 && status < 300) return { status, body: data };
 
-    // Not linked on the bot (never logged in through init, or the year ran
-    // out): logging in again links them. 403, not 401: our session is fine,
-    // and the app treats a 401 as signed out.
+    // Older bots: not linked (never logged in through init). Logging in
+    // again links them. 403, not 401: our session is fine, and the app
+    // treats a 401 as signed out. Current bots say sender_not_found (call).
     if (status === 403 && data.code === 'login_required') {
-      throw new HttpException(
-        {
-          code: 'relogin_required',
-          message: 'Please log in again to use your wallet.',
-        },
-        HttpStatus.FORBIDDEN,
-      );
+      throw reloginRequired();
     }
 
     const ourConfig =
@@ -373,6 +467,17 @@ export class P2pService {
   }
 }
 
+/** The member logs in again, which makes or links their bot wallet */
+function reloginRequired(): HttpException {
+  return new HttpException(
+    {
+      code: 'relogin_required',
+      message: 'Please log in again to use your wallet.',
+    },
+    HttpStatus.FORBIDDEN,
+  );
+}
+
 function unreachable(purpose: P2pPurpose): HttpException {
   return purpose === 'spend'
     ? new HttpException(
@@ -392,4 +497,4 @@ function unreachable(purpose: P2pPurpose): HttpException {
       );
 }
 
-const user = (telegramId: string): P2pCaller => ({ kind: 'user', telegramId });
+const user = (userId: string): P2pCaller => ({ kind: 'user', userId });

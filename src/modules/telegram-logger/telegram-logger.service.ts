@@ -1,7 +1,15 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { telegramIdOf } from '../user/member-id';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import type { JwtPayload } from '../auth/auth.service';
 import { Package } from '../package/package.service';
 import { escapeHtml } from '../../common/escape-html';
+import {
+  UNKNOWN_USER,
+  UserIdentity,
+  UserIdentityService,
+  userBlockHtml,
+  userLabel,
+} from './user-identity.service';
 import { TELEGRAM_TIMEOUT_MS } from '../../common/http-timeout';
 
 export interface TgMessage {
@@ -110,8 +118,23 @@ const ALERT_ICONS: Record<AlertLevel, string> = {
   reminder: '🔔',
 };
 
-/** One "Label  value" row under an alert; `code` shows the value as code (ids) */
-export type AlertField = [label: string, value: string, style?: 'code'];
+/**
+ * One "Label  value" row under an alert; `code` shows the value as code
+ * (ids); `user` takes a user id and shows who it is (userLabel), the same
+ * way in every alert - build it with userField()
+ */
+export type AlertField = [
+  label: string,
+  value: string,
+  style?: 'code' | 'user',
+];
+
+/** The member as an alert row: Telegram username, app username and #UID */
+export const userField = (userId: string | null | undefined): AlertField => [
+  'User',
+  userId ?? '',
+  'user',
+];
 
 export interface AlertDetails {
   /** After the source in the heading: "Settlement: waiting for approval" */
@@ -169,29 +192,83 @@ export class TelegramLoggerService {
   /** A drain is sending the queue: no second one may start */
   private draining = false;
 
-  constructor() {
+  constructor(@Optional() private readonly identities?: UserIdentityService) {
     this.botToken = process.env.TELEGRAM_BOT_TOKEN;
     this.logGroupId = process.env.LOG_GROUP_ID;
     this.logTopicId = process.env.LOG_TOPIC_ID;
     this.alertTopicId = process.env.ALERT_TOPIC_ID || this.logTopicId;
   }
 
+  /** Members by id, for logs (never throws; unknown ids come back bare) */
+  async describeUsers(
+    ids: ReadonlyArray<string | null | undefined>,
+  ): Promise<Map<string, UserIdentity>> {
+    // Without the ops log nothing is sent: read our DB, but don't ask
+    // Telegram (getChat) or store what it says for a log nobody gets
+    if (this.identities) {
+      return this.identities.resolve(ids, {
+        askTelegram: this.isConfigured(),
+      });
+    }
+    return new Map(
+      ids
+        .filter((id): id is string => !!id)
+        .map((id) => [id, { id, telegram: undefined, app: null }]),
+    );
+  }
+
+  /** One member's userLabel ("Telegram: … · App user: … · #UID…") */
+  async userLabelFor(id: string | null | undefined): Promise<string> {
+    if (!id) return userLabel(UNKNOWN_USER);
+    const identity = (await this.describeUsers([id])).get(id);
+    return userLabel(identity ?? { ...UNKNOWN_USER, id });
+  }
+
+  /** The three user lines of a routine log, looked up by id */
+  private async userBlock(id: string): Promise<string> {
+    const identity = (await this.describeUsers([id])).get(id);
+    return userBlockHtml(identity ?? { ...UNKNOWN_USER, id });
+  }
+
   /**
-   * Who did it, without ever mentioning anyone: no "@", so Telegram makes no
-   * mention and notifies nobody (an app username can even be someone else's
-   * Telegram name). The Telegram username links to their profile (t.me is a
-   * plain link, not a mention); the app username is code text.
+   * Who did it (the request user). The session carries both usernames; when
+   * one is missing (not stored yet, legacy JWT) it is looked up, so every
+   * log shows the same three lines.
    */
-  private formatUser(user: JwtPayload): string {
-    const tg = user.tgUsername
-      ? `<a href="https://t.me/${encodeURIComponent(user.tgUsername)}">${escapeHtml(user.tgUsername)}</a>`
-      : // Null when they have no Telegram username, or haven't logged in
-        // since tg_username was added: "unknown" is true in both cases
-        'unknown';
-    const app = user.username
-      ? `<code>${escapeHtml(user.username)}</code>`
-      : 'not set';
-    return `Telegram: ${tg}\nApp user: ${app}\nUser ID: <b>#UID${user.id}</b>`;
+  private async formatUser(user: JwtPayload): Promise<string> {
+    if (user.tgUsername && user.username) {
+      return userBlockHtml({
+        id: user.id,
+        telegram: user.tgUsername,
+        app: user.username,
+      });
+    }
+    const found = (await this.describeUsers([user.id])).get(user.id);
+    return userBlockHtml({
+      id: user.id,
+      telegram: user.tgUsername ?? found?.telegram,
+      app: user.username ?? found?.app ?? null,
+    });
+  }
+
+  /** `user` fields → their label, looked up together (never throws) */
+  private async resolveUserFields(fields: AlertField[]): Promise<AlertField[]> {
+    const ids = fields.filter((f) => f[2] === 'user').map((f) => f[1]);
+    if (ids.length === 0) return fields;
+    const found = await this.describeUsers(ids).catch(
+      () => new Map<string, UserIdentity>(),
+    );
+    return fields.map((f) =>
+      f[2] === 'user'
+        ? [
+            f[0],
+            userLabel(
+              found.get(f[1]) ??
+                (f[1] ? { ...UNKNOWN_USER, id: f[1] } : UNKNOWN_USER),
+            ),
+          ]
+        : f,
+    );
   }
 
   async logNewTransaction(
@@ -205,6 +282,26 @@ export class TelegramLoggerService {
       `💳 <b>${oneTime ? 'New one-time buy' : 'New DCA payment'}</b>${oneTime ? ' #BUY' : ''}\n` +
       `Payment: #TRX${escapeHtml(payhereId)}\n` +
       `Amount: ${lkr(amount)} · ${escapeHtml(status)}\n` +
+      (await this.userBlock(telegramId));
+    return await this.sendMessage(message);
+  }
+
+  /**
+   * A PayHere notification with no payment behind it (payment_id 0): a
+   * charge that didn't go through, e.g. a renewal declined for low funds.
+   */
+  async logChargeWithoutPayment(
+    source: { subscriptionId?: string; orderId: string },
+    amount: string,
+    telegramId: string,
+    status: string,
+  ): Promise<TgMessage | null> {
+    const message =
+      `💳 <b>${source.subscriptionId ? 'DCA charge' : 'One-time checkout'} ${escapeHtml(status)}</b> (no payment)\n` +
+      (source.subscriptionId
+        ? `Subscription: #SUB${escapeHtml(source.subscriptionId)}\n`
+        : `Order: <code>${escapeHtml(source.orderId)}</code>\n`) +
+      `Amount: ${lkr(amount)}\n` +
       `User ID: <b>#UID${telegramId}</b>`;
     return await this.sendMessage(message);
   }
@@ -219,7 +316,7 @@ export class TelegramLoggerService {
       `⚡ <b>Settlement attempt ${attemptNumber}</b>\n` +
       `Payment: #TRX${escapeHtml(payhereId)}\n` +
       `Sats: ${Number(satoshis).toLocaleString('en-US')}\n` +
-      `User ID: <b>#UID${telegramId}</b>`;
+      (await this.userBlock(telegramId));
     return await this.sendMessage(message);
   }
 
@@ -232,7 +329,7 @@ export class TelegramLoggerService {
       `📅 <b>New subscription</b>\n` +
       `Plan: ${escapeHtml(_package.name)} · ${lkr(_package.amount)}\n` +
       `Subscription: #SUB${escapeHtml(subscriptionId)}\n` +
-      `User ID: <b>#UID${userId}</b>`;
+      (await this.userBlock(userId));
     await this.sendMessage(message, true);
   }
 
@@ -254,7 +351,12 @@ export class TelegramLoggerService {
     const heading = escapeHtml(
       details.title ? `${source}: ${details.title}` : source,
     );
-    const fields = details.fields ?? [];
+    if (!this.isConfigured()) {
+      this.logger.error(`ALERT (${source}): ${text}`);
+      return;
+    }
+    // Only now: looking members up costs a DB read and maybe getChat calls
+    const fields = await this.resolveUserFields(details.fields ?? []);
     const table = fields.length
       ? `<table compact>${fields
           .map(
@@ -279,10 +381,6 @@ export class TelegramLoggerService {
         '\n',
       ),
     };
-    if (!this.isConfigured()) {
-      this.logger.error(`ALERT (${source}): ${text}`);
-      return;
-    }
     // Earlier alerts are still waiting: go behind them, so alerts arrive in
     // order and new ones don't use up the slots the queue is waiting for
     const outcome =
@@ -385,11 +483,14 @@ export class TelegramLoggerService {
   }
 
   /**
-   * Direct message to a user through the bot (best effort; never throws).
+   * Direct message to a member through the bot (best effort; never throws).
+   * Takes their user.id; members without Telegram get nothing (false).
    * `text` is HTML - escape user-supplied parts with escapeHtml().
    */
-  async notifyUser(telegramId: string, text: string): Promise<boolean> {
+  async notifyUser(userId: string, text: string): Promise<boolean> {
     if (!this.botToken) return false;
+    const telegramId = telegramIdOf(userId);
+    if (!telegramId) return false;
     try {
       const response = await fetch(
         `https://api.telegram.org/bot${this.botToken}/sendMessage`,
@@ -422,7 +523,8 @@ export class TelegramLoggerService {
     action: string,
     user: JwtPayload,
   ): Promise<TgMessage | null> {
-    const message = `<b>${escapeHtml(action)}</b>\n` + this.formatUser(user);
+    const message =
+      `<b>${escapeHtml(action)}</b>\n` + (await this.formatUser(user));
     return await this.sendMessage(message);
   }
 

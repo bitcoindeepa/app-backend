@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { KnexService } from '../knex/knex.service';
 import { CeyPayService } from '../ceypay/ceypay.service';
+import { BitcoinDeepaService } from '../bitcoindeepa/bitcoindeepa.service';
 import { errorMessage } from '../../common/error-message';
 import { payoutAttemptDue, SellOrderRow, SellService } from './sell.service';
 import { SellStatus } from './sell.constants';
@@ -17,6 +18,7 @@ export class SellSettlementService {
     private readonly knexService: KnexService,
     private readonly sellService: SellService,
     private readonly ceyPay: CeyPayService,
+    private readonly bitcoinDeepa: BitcoinDeepaService,
   ) {}
 
   /** Quotes nobody confirmed in time. Nothing was moved for these. */
@@ -89,6 +91,37 @@ export class SellSettlementService {
       }
     } catch (error) {
       this.logger.error(`Sell payout retry failed: ${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * Refunds above the bot's approval threshold wait for a human in Telegram:
+   * follow each one's send until it is executed (REFUNDED) or rejected,
+   * expired or unknown to the bot (NEEDS_REVIEW).
+   */
+  @Cron(CronExpression.EVERY_MINUTE, { waitForCompletion: true })
+  async syncRefundApprovals(): Promise<void> {
+    if (!this.bitcoinDeepa.isConfigured()) return;
+    try {
+      const rows = await this.knexService
+        .knex<SellOrderRow>('sell_order')
+        .where('status', SellStatus.REFUNDING)
+        .whereNotNull('refund_send_id')
+        .orderBy('updated_at')
+        .limit(50);
+      for (const row of rows) {
+        try {
+          await this.sellService.syncRefundApproval(row);
+        } catch (error) {
+          this.logger.warn(
+            `Sell ${row.id}: refund approval sync failed: ${errorMessage(error)}`,
+          );
+        }
+      }
+    } catch (error) {
+      this.logger.error(
+        `Sell refund approval sync failed: ${errorMessage(error)}`,
+      );
     }
   }
 

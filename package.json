@@ -18,6 +18,8 @@
     "start:prod": "node dist/src/main",
     "migrate": "npx knex migrate:latest",
     "migrate:rollback": "npx knex migrate:rollback",
+    "migration:make": "ts-node src/scripts/make-migration.ts",
+    "migrations:check-order": "ts-node src/scripts/check-migration-order.ts",
     "seed": "npx knex seed:run",
     "backfill:payhere-orders": "ts-node src/scripts/backfill-payhere-order-id.ts",
     "backfill:kyc-names": "ts-node src/scripts/backfill-kyc-names.ts",

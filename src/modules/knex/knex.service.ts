@@ -5,7 +5,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { Knex, knex as createKnex } from 'knex';
-import config from '../../../knexfile';
+import config, { dbConnection } from '../../../knexfile';
 import { errorMessage } from '../../common/error-message';
 
 type KnexConfig = Record<string, Knex.Config>;
@@ -56,7 +56,16 @@ export class KnexService implements OnModuleInit, OnModuleDestroy {
       },
     };
 
-    this.knex = createKnex({ ...configToUse, pool: poolConfig });
+    // The app's connections get the statement / idle-in-transaction timeouts
+    // (knexfile's own config is for migrations and the CLI, without them)
+    this.knex = createKnex({
+      ...configToUse,
+      connection: dbConnection(
+        { ...process.env, NODE_ENV: this.NODE_ENV },
+        { forApp: true },
+      ),
+      pool: poolConfig,
+    });
 
     // Log when connections open or close for debugging
     this.knex.on('query-error', (error: Error, query: { sql: string }) => {
