@@ -40,7 +40,11 @@ export class CeyPassKycService {
     return this.api.isEnabled();
   }
 
-  /** Read the member's KYC from CeyPass and store it. Throws CeyPass errors */
+  /**
+   * Read the member's KYC from CeyPass and store it. Throws CeyPass errors.
+   * Never takes away an approval Didit gave (`kyc_verified_by` 'didit'): a
+   * member verified before CeyPass ran KYC keeps it until they verify there.
+   */
   async sync(userId: string, linkId: string): Promise<CeyPassKyc> {
     const kyc = await this.api.getKyc(linkId);
     const status = STATUS_MAP[kyc.status] ?? KycStatus.NOT_STARTED;
@@ -48,6 +52,15 @@ export class CeyPassKycService {
     await this.knexService
       .knex('user')
       .where({ id: userId, ceypass_link_id: linkId })
+      .modify((q) => {
+        if (!approved) {
+          void q.where((w) => {
+            void w
+              .whereNot('kyc_status', KycStatus.APPROVED)
+              .orWhere('kyc_verified_by', 'ceypass');
+          });
+        }
+      })
       .update({
         kyc_status: status,
         kyc_verified_at: approved
@@ -55,6 +68,7 @@ export class CeyPassKycService {
             ? new Date(kyc.verifiedAt)
             : new Date()
           : null,
+        kyc_verified_by: approved ? 'ceypass' : null,
         kyc_rejection_reason:
           status === KycStatus.DECLINED
             ? 'Verification failed. Please try again.'

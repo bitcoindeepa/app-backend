@@ -227,9 +227,8 @@ export class BankAccountService implements OnModuleInit {
           );
           return null;
         });
-      return kyc?.status === 'VERIFIED'
-        ? (kyc.profile?.fullName ?? null)
-        : null;
+      if (kyc?.status === 'VERIFIED') return kyc.profile?.fullName ?? null;
+      // Verified by Didit before CeyPass ran KYC: read it from Didit below
     }
     if (!user.kyc_session_id) return null;
     const session = await this.diditService

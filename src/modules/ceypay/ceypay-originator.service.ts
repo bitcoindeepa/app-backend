@@ -8,7 +8,10 @@ import {
   originatorFromCeyPass,
   originatorFromDecision,
 } from './originator';
-import { CeyPassApiService } from '../ceypass/ceypass-api.service';
+import {
+  CeyPassApiError,
+  CeyPassApiService,
+} from '../ceypass/ceypass-api.service';
 
 interface MemberRow {
   id: string;
@@ -53,8 +56,24 @@ export async function postCeyPayOriginator(
     throw new OriginatorUnavailableError(`KYC is ${member.kyc_status}`);
   }
   if (ceypass?.isEnabled() && member.ceypass_link_id) {
-    const kyc = await ceypass.getKyc(member.ceypass_link_id);
-    return ceyPay.upsertUser(member.id, originatorFromCeyPass(kyc, member));
+    const kyc = await ceypass
+      .getKyc(member.ceypass_link_id)
+      .catch((error: unknown) => {
+        // Not allowed to read it (linked before KYC was asked for): Didit's below
+        if (error instanceof CeyPassApiError && error.status === 403) {
+          return null;
+        }
+        throw error;
+      });
+    if (kyc?.status === 'VERIFIED') {
+      return ceyPay.upsertUser(member.id, originatorFromCeyPass(kyc, member));
+    }
+    // Verified by Didit before CeyPass ran KYC: that decision is the record
+    if (!member.kyc_session_id) {
+      throw new OriginatorUnavailableError(
+        `KYC on CeyPass is ${kyc?.status ?? 'not readable'}`,
+      );
+    }
   }
   if (!member.kyc_session_id) {
     throw new OriginatorUnavailableError('no Didit session on record');

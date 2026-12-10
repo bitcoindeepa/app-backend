@@ -251,8 +251,9 @@ export class UserController {
             error.status === 403 &&
             error.code === 'insufficient_scope'
           ) {
+            // Linked before KYC was asked for: connecting again asks for it
             throw new ConflictException({
-              code: 'ceypass_required',
+              code: 'ceypass_consent_required',
               message:
                 'Allow Bitcoin Deepa on CeyPass to verify your identity.',
             });

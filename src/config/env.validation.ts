@@ -325,8 +325,13 @@ class EnvironmentVariables {
   CEYPASS_API_KEY?: string;
 
   // CeyPass webhook signing secret (the app's webhook in CeyPass, URL
-  // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current
-  @ValidateIf(whenSet('CEYPASS_WEBHOOK_SECRET'))
+  // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current.
+  // Required in production once the API key is set (else every event is 401)
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      !!env.CEYPASS_WEBHOOK_SECRET ||
+      (isProduction(env) && !!env.CEYPASS_API_KEY),
+  )
   @IsString()
   @MinLength(16)
   CEYPASS_WEBHOOK_SECRET?: string;
