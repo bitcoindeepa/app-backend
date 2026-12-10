@@ -98,6 +98,7 @@ export type UserWithCompleteProfile = User & ProfileDetails;
 export interface KycStatusUpdate {
   kyc_status: KycStatusType;
   kyc_verified_at?: Date | null;
+  kyc_verified_by?: 'didit' | 'ceypass' | null;
   kyc_rejection_reason?: string | null;
   kyc_full_name?: string | null;
 }
@@ -406,6 +407,7 @@ export class UserService {
     await this.updateKycStatus(userId, {
       kyc_status: dbStatus,
       kyc_verified_at: approved ? new Date() : null,
+      kyc_verified_by: approved ? 'didit' : null,
       kyc_rejection_reason: rejectionReason,
       kyc_full_name: approved ? (didit.verifiedName ?? null) : null,
     });

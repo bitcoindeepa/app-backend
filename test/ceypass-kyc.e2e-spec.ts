@@ -7,6 +7,7 @@ import {
   TestContext,
   USER,
 } from './support/test-app';
+import { CeyPayOriginatorService } from '../src/modules/ceypay/ceypay-originator.service';
 
 const CEYPASS = 'https://pass.example.test';
 const KEY_ID = 'ak_live_0123456789abcdef';
@@ -192,7 +193,45 @@ describe('KYC through CeyPass (e2e)', () => {
       { status: 403, body: { error: 'insufficient_scope', message: 'No' } },
     ];
     const res = await http().post('/user/kyc/initiate').set(auth()).expect(409);
-    expect(res.body.code).toBe('ceypass_required');
+    expect(res.body.code).toBe('ceypass_consent_required');
+  });
+
+  it('keeps an approval Didit gave until the member verifies on CeyPass', async () => {
+    await link();
+    await ctx.knex('user').where('id', USER).update({
+      kyc_status: 'APPROVED',
+      kyc_verified_by: 'didit',
+      kyc_session_id: 'sess-didit',
+      kyc_full_name: 'TEST USER',
+    });
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'NOT_STARTED' } },
+    ];
+    const res = await http().get('/user/kyc/status').set(auth()).expect(200);
+    expect(res.body.status).toBe('APPROVED');
+    expect(await member()).toMatchObject({
+      kyc_status: 'APPROVED',
+      kyc_full_name: 'TEST USER',
+    });
+  });
+
+  it("registers a Didit-approved member with CeyPay from Didit's decision", async () => {
+    await link();
+    await ctx.knex('user').where('id', USER).update({
+      kyc_status: 'APPROVED',
+      kyc_verified_by: 'didit',
+      kyc_session_id: 'sess-didit',
+    });
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'NOT_STARTED' } },
+    ];
+    const originator = ctx.app.get(CeyPayOriginatorService);
+    await originator.post(USER);
+    expect(ctx.didit.getDecision).toHaveBeenCalledWith('sess-didit');
+    expect(ctx.ceyPay.upsertUser).toHaveBeenCalledWith(
+      USER,
+      expect.objectContaining({ cddReference: 'sess-didit' }),
+    );
   });
 
   it('reads the status from CeyPass, keeps the ID name, and asks at most every 10 s', async () => {
