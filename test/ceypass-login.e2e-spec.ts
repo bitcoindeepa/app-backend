@@ -121,7 +121,12 @@ describe('Sign in with CeyPass (e2e)', () => {
       status: 201,
       body: { created: true },
     });
-    for (const key of ['APP_URL', 'CEYPASS_URL', 'CEYPASS_CLIENT_ID']) {
+    for (const key of [
+      'APP_URL',
+      'CEYPASS_URL',
+      'CEYPASS_CLIENT_ID',
+      'CEYPASS_API_KEY',
+    ]) {
       env[key] = process.env[key];
     }
     process.env.APP_URL = APP;
@@ -599,11 +604,17 @@ describe('Sign in with CeyPass (e2e)', () => {
   });
 
   it('tells the app whether it is on', async () => {
+    expect((await http().get('/auth/ceypass').expect(200)).body).toEqual({
+      enabled: true,
+      kyc: !!process.env.CEYPASS_API_KEY,
+    });
+    // Without an API key: sign-in only
+    delete process.env.CEYPASS_API_KEY;
     const on = await http().get('/auth/ceypass').expect(200);
-    expect(on.body).toEqual({ enabled: true });
+    expect(on.body).toEqual({ enabled: true, kyc: false });
     delete process.env.CEYPASS_CLIENT_ID;
     const off = await http().get('/auth/ceypass').expect(200);
-    expect(off.body).toEqual({ enabled: false });
+    expect(off.body).toEqual({ enabled: false, kyc: false });
   });
 
   it('is off without a client ID', async () => {

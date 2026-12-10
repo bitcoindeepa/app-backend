@@ -59,6 +59,7 @@ import { errorMessage } from '../../common/error-message';
 import { PasskeyService } from '../passkey/passkey.service';
 import { PasskeyUnlockedGuard } from './passkey-unlocked.guard';
 import { CeyPassMiniAppService } from './ceypass-miniapp.service';
+import { CeyPassApiService } from '../ceypass/ceypass-api.service';
 import { AdminKeyGuard } from './admin-key.guard';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
@@ -123,6 +124,7 @@ export class AuthController {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly ceypassMiniApp: CeyPassMiniAppService,
     private readonly redis: RedisService,
+    private readonly ceypassApi: CeyPassApiService,
   ) {}
 
   // ---- Web: Log In with Telegram (OIDC redirect + PKCE) ----
@@ -204,12 +206,17 @@ export class AuthController {
   // ---- Web: Sign in with CeyPass (the shared Ceylon Cash account) ----
 
   /**
-   * Whether Sign in with CeyPass is on (`CEYPASS_CLIENT_ID` set), so the app
-   * shows its buttons only then. Public: it says nothing about anyone.
+   * What CeyPass does here, so the app shows only what works. Public: it
+   * says nothing about anyone.
+   * - enabled: Sign in with CeyPass (`CEYPASS_CLIENT_ID` set)
+   * - kyc: identity verification runs on CeyPass (`CEYPASS_API_KEY` too)
    */
   @Get('ceypass')
-  ceypassStatus(): { enabled: boolean } {
-    return { enabled: this.ceypass.isConfigured() };
+  ceypassStatus(): { enabled: boolean; kyc: boolean } {
+    return {
+      enabled: this.ceypass.isConfigured(),
+      kyc: this.ceypassApi.isEnabled(),
+    };
   }
 
   /** Sends the browser to CeyPass to sign in */

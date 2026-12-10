@@ -12,7 +12,6 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
 import { UserService } from '../user/user.service';
-import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { RedisService } from '../redis/redis.service';
 import { WebhookDto } from './dto/webhook.dto';
 import { DiditService } from './didit.service';
@@ -42,7 +41,6 @@ export class DiditController {
     private readonly configService: ConfigService,
     private readonly redisService: RedisService,
     private readonly diditService: DiditService,
-    private readonly ceypassKyc: CeyPassKycService,
   ) {
     this.webhookSecret =
       this.configService.get<string>('DIDIT_WEBHOOK_SECRET') || '';
@@ -95,9 +93,10 @@ export class DiditController {
         );
         throw new HttpException('User not found', HttpStatus.NOT_FOUND);
       }
-      // CeyPass runs this member's KYC now: a late result of our own old
-      // Didit session must not overwrite it
-      if (this.ceypassKyc.isEnabled() && user.ceypass_link_id) {
+      // CeyPass has taken over this member's KYC: a late result of our own
+      // old Didit session must not overwrite it. Until then Didit's results
+      // (an expiry, a reviewer's decision) still apply
+      if (user.kyc_provider === 'ceypass') {
         this.logger.warn(
           `Ignoring Didit webhook for user ${user.id}: their KYC is on CeyPass`,
         );
