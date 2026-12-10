@@ -555,6 +555,7 @@ export class BankAccountService implements OnModuleInit {
       (a) => a.id === ceypassId && a.status === 'VERIFIED',
     );
     if (!account) throw new NotFoundException('Bank account not found');
+    await this.assertHolderIsMember(userId, account.holderName);
     const row = await this.insertFromCeyPass(userId, account, true);
     if (!row) {
       throw new ConflictException(
@@ -643,7 +644,7 @@ export class BankAccountService implements OnModuleInit {
           if (error instanceof UnprocessableEntityException) {
             await this.telegramLogger.logAlert(
               'Bank account',
-              `A bank account CeyPass verified couldn't be registered with CeyPay: ${errorMessage(error)}`,
+              `A bank account CeyPass verified wasn't used here: ${errorMessage(error)}`,
               { level: 'stopped', fields: [userField(userId)] },
             );
             continue;
@@ -705,24 +706,70 @@ export class BankAccountService implements OnModuleInit {
     });
   }
 
+  /**
+   * The account's holder must be the person on this member's verified ID.
+   * CeyPass checks the holder against its own verified person, but a member
+   * Didit verified here can be linked to someone else's CeyPass account (a
+   * relative's email). 422 otherwise.
+   */
+  private async assertHolderIsMember(
+    userId: string,
+    holderName: string,
+  ): Promise<void> {
+    const user = await this.userService.getUserOrThrow(userId);
+    const kycName = await this.verifiedNameFor(user);
+    if (!kycName || !matchAccountName(holderName, kycName).isMatch) {
+      throw new UnprocessableEntityException({
+        code: 'holder_name_mismatch',
+        message:
+          "The name on this bank account doesn't match your verified ID, so it can't be used here.",
+      });
+    }
+  }
+
   /** CeyPass verified it: register with CeyPay (the full number read for this call only) and verify. */
   private async verifyFromCeyPass(
     id: string,
     linkId: string,
   ): Promise<BankAccountRow> {
+    const row = await this.knex<BankAccountRow>('user_bank_account')
+      .where({ id })
+      .first();
+    if (row) await this.assertHolderIsMember(row.user_id, row.account_name);
     const claim = await this.claimApproval(id, 'ceypass');
-    let accountNumber: string;
+    let detail: { bankCode: number; accountNumber: string };
     try {
-      const detail = await this.ceypass.getPayoutDetail(
+      detail = await this.ceypass.getPayoutDetail(
         linkId,
         claim.account.ceypass_bank_account_id!,
       );
-      accountNumber = detail.accountNumber;
     } catch (error) {
       await this.releaseApprovalClaim(id, claim.claimedAt);
       throw this.fromCeyPass(error);
     }
-    return this.registerAndVerify(claim, 'ceypass', accountNumber);
+    // Pay only the account this row describes: a mixed-up answer would send
+    // the member's rupees to someone else's number
+    if (
+      String(detail.bankCode) !== String(claim.account.bank_code) ||
+      lastFour(detail.accountNumber) !== claim.account.account_number
+    ) {
+      await this.releaseApprovalClaim(id, claim.claimedAt);
+      await this.telegramLogger.logAlert(
+        'Bank account',
+        "CeyPass's payout detail doesn't match the account it verified, so it wasn't registered with CeyPay.",
+        {
+          level: 'stopped',
+          fields: [
+            userField(claim.account.user_id),
+            ['CeyPass account', claim.account.ceypass_bank_account_id!, 'code'],
+          ],
+        },
+      );
+      throw new ConflictException(
+        "We couldn't check this bank account. Please contact support.",
+      );
+    }
+    return this.registerAndVerify(claim, 'ceypass', detail.accountNumber);
   }
 
   private async rejectFromCeyPass(

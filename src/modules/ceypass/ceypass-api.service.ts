@@ -232,9 +232,15 @@ export class CeyPassApiService {
       'GET',
       `/v1/bank-account/list?link_id=${encodeURIComponent(linkId)}`,
     );
-    const rows = Array.isArray(body.bank_accounts)
-      ? (body.bank_accounts as Json[])
-      : [];
+    // Never read an odd answer as "no accounts": that would retire them all
+    if (!Array.isArray(body.bank_accounts)) {
+      throw new CeyPassApiError(
+        502,
+        'unexpected_response',
+        'CeyPass answered the bank account list without a list',
+      );
+    }
+    const rows = body.bank_accounts as Json[];
     return rows.map((row) => ({
       id: String(row.id),
       bankCode: Number(row.bank_code),

@@ -210,12 +210,15 @@ export class AuthController {
    * says nothing about anyone.
    * - enabled: Sign in with CeyPass (`CEYPASS_CLIENT_ID` set)
    * - kyc: identity verification runs on CeyPass (`CEYPASS_API_KEY` too)
+   * - bank_accounts: linked members add bank accounts on CeyPass (same)
    */
   @Get('ceypass')
-  ceypassStatus(): { enabled: boolean; kyc: boolean } {
+  ceypassStatus(): { enabled: boolean; kyc: boolean; bank_accounts: boolean } {
+    const api = this.ceypassApi.isEnabled();
     return {
       enabled: this.ceypass.isConfigured(),
-      kyc: this.ceypassApi.isEnabled(),
+      kyc: api,
+      bank_accounts: api,
     };
   }
 

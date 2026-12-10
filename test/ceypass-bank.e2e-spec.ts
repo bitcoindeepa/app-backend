@@ -329,6 +329,67 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     expect(res.body).toMatchObject({ status: 'VERIFIED', onCeyPass: true });
   });
 
+  it('leaves the accounts as they are when the list answer has no list', async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount()),
+      { body: { accounts: [] } },
+    ];
+    await webhook().expect(200);
+    await webhook().expect(503);
+    const [row] = await rows();
+    expect(row).toMatchObject({ is_active: true, status: 'PENDING_REVIEW' });
+  });
+
+  it("never registers a payout detail that isn't the account CeyPass verified", async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount({ status: 'VERIFIED' })),
+    ];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      {
+        body: {
+          bank_account: {
+            ...payoutDetail.body.bank_account,
+            account_number: '9999999999',
+          },
+        },
+      },
+    ];
+    answers['GET /v1/kyc'] = [kyc, kyc];
+    await webhook().expect(200);
+    const [row] = await rows();
+    expect(row).toMatchObject({ status: 'PENDING_REVIEW', approving_at: null });
+    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+  });
+
+  it("refuses an account whose holder isn't the person on the member's verified ID", async () => {
+    await link();
+    await ctx
+      .knex('user')
+      .where('id', USER)
+      .update({ kyc_full_name: 'SOMEONE ELSE ENTIRELY' });
+    const other = ceypassAccount({
+      status: 'VERIFIED',
+      submitted_by_this_product: false,
+    });
+    answers['GET /v1/bank-account/list'] = [list(other)];
+    const res = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_1')
+      .expect(422);
+    expect(res.body.code).toBe('holder_name_mismatch');
+    expect(await rows()).toHaveLength(0);
+
+    // Submitted through us and verified on CeyPass: left pending, not used
+    answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount({ status: 'VERIFIED' })),
+    ];
+    await webhook().expect(200);
+    const [row] = await rows();
+    expect(row.status).toBe('PENDING_REVIEW');
+    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+  });
+
   it('refuses an account CeyPass has not verified', async () => {
     await link();
     answers['GET /v1/bank-account/list'] = [list(ceypassAccount())];
