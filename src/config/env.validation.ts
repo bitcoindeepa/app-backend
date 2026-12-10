@@ -324,6 +324,13 @@ class EnvironmentVariables {
   })
   CEYPASS_API_KEY?: string;
 
+  // CeyPass webhook signing secret (the app's webhook in CeyPass, URL
+  // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current
+  @ValidateIf(whenSet('CEYPASS_WEBHOOK_SECRET'))
+  @IsString()
+  @MinLength(16)
+  CEYPASS_WEBHOOK_SECRET?: string;
+
   // Express "trust proxy": hops in front of us (Railway's edge), so req.ip is
   // the real client for the login rate limits. A number of hops, or a
   // comma-separated list of proxy IPs/CIDRs. Required in production: unset,

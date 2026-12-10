@@ -1,7 +1,9 @@
 import {
+  originatorFromCeyPass,
   originatorFromDecision,
   OriginatorUnavailableError,
 } from './originator';
+import type { CeyPassKyc } from '../ceypass/ceypass-api.service';
 
 describe('originatorFromDecision', () => {
   const id = (over: Record<string, unknown> = {}) => ({
@@ -148,5 +150,78 @@ describe('originatorFromDecision', () => {
     expect(() => originatorFromDecision(null, 's', profile)).toThrow(
       /does not know/,
     );
+  });
+});
+
+describe('originatorFromCeyPass', () => {
+  const kyc = (over: Partial<CeyPassKyc> = {}): CeyPassKyc => ({
+    linkId: 'lnk_AbCdEfGhIj',
+    status: 'VERIFIED',
+    verifiedAt: '2026-12-01T00:00:00.000Z',
+    profile: {
+      fullName: ' Nimal  Perera ',
+      dateOfBirth: '1990-01-15',
+      nationality: 'Sri Lanka',
+      nationalityCode: 'LKA',
+      address: 'No. 5, Kandy Road, Kandy',
+    },
+    document: { type: 'Identity Card', number: '199012345678' },
+    ...over,
+  });
+  const profile = {
+    address: 'No.1, Galle Road',
+    city: 'Colombo',
+    country: 'Sri Lanka',
+  };
+
+  it('builds the record from what CeyPass verified', () => {
+    expect(originatorFromCeyPass(kyc(), profile)).toEqual({
+      customerType: 'INDIVIDUAL',
+      fullName: 'Nimal Perera',
+      dateOfBirth: '1990-01-15',
+      idType: 'NIC',
+      idNumber: '199012345678',
+      nationality: 'LK',
+      address: 'No. 5, Kandy Road, Kandy',
+      cddStatus: 'VERIFIED',
+      cddReference: 'ceypass:lnk_AbCdEfGhIj',
+    });
+    const passport = originatorFromCeyPass(
+      kyc({ document: { type: 'Passport', number: 'N1234567' } }),
+      profile,
+    );
+    expect(passport).toMatchObject({
+      idType: 'PASSPORT',
+      idNumber: 'N1234567',
+    });
+  });
+
+  it("uses the member's own address only when the ID has none", () => {
+    const k = kyc();
+    k.profile!.address = null;
+    expect(originatorFromCeyPass(k, profile).address).toBe(
+      'No.1, Galle Road, Colombo, Sri Lanka',
+    );
+  });
+
+  it('refuses without a verified ID it may read, or with something missing', () => {
+    expect(() =>
+      originatorFromCeyPass(kyc({ status: 'PENDING' }), profile),
+    ).toThrow('CeyPass KYC is PENDING');
+    expect(() =>
+      originatorFromCeyPass(kyc({ document: undefined }), profile),
+    ).toThrow(OriginatorUnavailableError);
+    const k = kyc();
+    k.profile!.nationalityCode = null;
+    k.profile!.dateOfBirth = null;
+    expect(() => originatorFromCeyPass(k, profile)).toThrow(
+      'missing: date of birth, nationality (none)',
+    );
+    expect(() =>
+      originatorFromCeyPass(
+        kyc({ document: { type: "Driver's License", number: 'B123' } }),
+        profile,
+      ),
+    ).toThrow('no NIC or passport number');
   });
 });

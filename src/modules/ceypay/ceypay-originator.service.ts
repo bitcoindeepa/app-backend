@@ -5,13 +5,16 @@ import { DiditService } from '../didit/didit.service';
 import { CeyPayService, type CeyPayUser } from './ceypay.service';
 import {
   OriginatorUnavailableError,
+  originatorFromCeyPass,
   originatorFromDecision,
 } from './originator';
+import { CeyPassApiService } from '../ceypass/ceypass-api.service';
 
 interface MemberRow {
   id: string;
   kyc_status: string;
   kyc_session_id: string | null;
+  ceypass_link_id: string | null;
   address: string | null;
   city: string | null;
   country: string | null;
@@ -19,7 +22,9 @@ interface MemberRow {
 
 /**
  * Posts a member to CeyPay with the originator record built from their
- * approved Didit decision (creating the CeyPay user, or updating it).
+ * verified ID (creating the CeyPay user, or updating it): read from CeyPass
+ * when it runs the member's KYC (`ceypass` given and on, member linked), else
+ * from their approved Didit decision.
  * Throws OriginatorUnavailableError when the member's KYC can't supply one,
  * and CeyPay / Didit errors as they come. Holds no DB lock or transaction.
  *
@@ -30,13 +35,26 @@ export async function postCeyPayOriginator(
   didit: DiditService,
   ceyPay: CeyPayService,
   userId: string,
+  ceypass?: CeyPassApiService,
 ): Promise<CeyPayUser> {
   const member = await knex<MemberRow>('user')
     .where('id', userId)
-    .first('id', 'kyc_status', 'kyc_session_id', 'address', 'city', 'country');
+    .first(
+      'id',
+      'kyc_status',
+      'kyc_session_id',
+      'ceypass_link_id',
+      'address',
+      'city',
+      'country',
+    );
   if (!member) throw new OriginatorUnavailableError('member not found');
   if (member.kyc_status !== 'APPROVED') {
     throw new OriginatorUnavailableError(`KYC is ${member.kyc_status}`);
+  }
+  if (ceypass?.isEnabled() && member.ceypass_link_id) {
+    const kyc = await ceypass.getKyc(member.ceypass_link_id);
+    return ceyPay.upsertUser(member.id, originatorFromCeyPass(kyc, member));
   }
   if (!member.kyc_session_id) {
     throw new OriginatorUnavailableError('no Didit session on record');
@@ -56,6 +74,7 @@ export class CeyPayOriginatorService {
     private readonly knexService: KnexService,
     private readonly didit: DiditService,
     private readonly ceyPay: CeyPayService,
+    private readonly ceypass: CeyPassApiService,
   ) {}
 
   post(userId: string): Promise<CeyPayUser> {
@@ -64,6 +83,7 @@ export class CeyPayOriginatorService {
       this.didit,
       this.ceyPay,
       userId,
+      this.ceypass,
     );
   }
 }

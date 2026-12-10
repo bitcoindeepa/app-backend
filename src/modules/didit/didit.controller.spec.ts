@@ -2,6 +2,7 @@ import { HttpException, RawBodyRequest } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
 import { createHmac } from 'crypto';
+import type { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { DiditController } from './didit.controller';
 import { UserService } from '../user/user.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
@@ -64,6 +65,8 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
     config,
     redis,
     didit as unknown as DiditService,
+    // CeyPass off: Didit runs KYC here
+    { isEnabled: () => false } as unknown as CeyPassKycService,
   );
   return { controller, userService, didit, telegramLogger, lark };
 }

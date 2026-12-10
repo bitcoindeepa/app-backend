@@ -4,7 +4,7 @@ import {
   CeyPassApiError,
   CeyPassApiService,
   type CeyPassSignIn,
-} from './ceypass-api.service';
+} from '../ceypass/ceypass-api.service';
 import { ceypassScopes } from './ceypass-oidc.service';
 
 /**

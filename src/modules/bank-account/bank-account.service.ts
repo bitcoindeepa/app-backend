@@ -27,6 +27,7 @@ import {
 import { type User, UserService } from '../user/user.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
 import { DiditService } from '../didit/didit.service';
+import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
 import { OriginatorUnavailableError } from '../ceypay/originator';
 import { errorMessage } from '../../common/error-message';
@@ -164,16 +165,31 @@ export class BankAccountService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly diditService: DiditService,
     private readonly originator: CeyPayOriginatorService,
+    private readonly ceypassKyc: CeyPassKycService,
   ) {}
 
   /**
-   * The name Didit read from the member's ID. Stored when KYC is approved;
-   * fetched from Didit (and stored) if it is missing. first_name / last_name
+   * The name read from the member's ID. Stored when KYC is approved;
+   * fetched (and stored) if it is missing: from CeyPass (kyc.profile) when it
+   * runs the member's KYC, else from Didit. first_name / last_name
    * are the Telegram profile name, which the member can change, so they are
    * never used to judge whose account this is.
    */
   async verifiedNameFor(user: User): Promise<string | null> {
     if (user.kyc_full_name) return user.kyc_full_name;
+    if (this.ceypassKyc.isEnabled() && user.ceypass_link_id) {
+      const kyc = await this.ceypassKyc
+        .sync(user.id, user.ceypass_link_id)
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `Could not fetch the verified name for user ${user.id}: ${errorMessage(error)}`,
+          );
+          return null;
+        });
+      return kyc?.status === 'VERIFIED'
+        ? (kyc.profile?.fullName ?? null)
+        : null;
+    }
     if (!user.kyc_session_id) return null;
     const session = await this.diditService
       .getSession(user.kyc_session_id)

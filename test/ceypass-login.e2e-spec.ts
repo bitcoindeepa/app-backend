@@ -146,7 +146,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       client_id: CLIENT_ID,
       redirect_uri: 'https://example.test/auth/ceypass/callback',
       response_type: 'code',
-      scope: 'openid contact',
+      scope: 'openid contact kyc.status kyc.profile kyc.document',
       code_challenge_method: 'S256',
     });
     expect(cookieFrom(start, 'ceypass_attempt')).toBeDefined();

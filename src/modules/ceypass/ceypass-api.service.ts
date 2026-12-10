@@ -1,0 +1,294 @@
+import { Injectable } from '@nestjs/common';
+import { createHash, createHmac, timingSafeEqual } from 'crypto';
+
+const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
+const TIMEOUT_MS = 8_000;
+/** At Mini App launch: login must not wait long on CeyPass */
+export const SIGN_IN_TIMEOUT_MS = 4_000;
+
+/** What a CeyPass Mini App sign-in step answers */
+export type CeyPassSignIn =
+  | {
+      status: 'signed_in';
+      linkId: string;
+      scopes: string[];
+      /** For grantConsent when we need more than `scopes`: 10 min, once */
+      consentToken: string;
+    }
+  | { status: 'email_required'; loginToken: string; expiresIn: number }
+  | { status: 'consent_required'; consentToken: string };
+
+/**
+ * An error answer from CeyPass. `status` 0 = no answer (`timeout` or
+ * `network_error`). `details` is the rest of the body (e.g. attempts_left).
+ */
+export class CeyPassApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = 'CeyPassApiError';
+  }
+}
+
+type Json = Record<string, unknown>;
+
+/** CeyPass's KYC status for a user, as this app sees it */
+export type CeyPassKycStatus =
+  | 'NOT_STARTED'
+  | 'PENDING'
+  | 'IN_REVIEW'
+  | 'VERIFIED'
+  | 'FAILED';
+
+/** GET /v1/kyc: the status, and the details the member allowed us to read */
+export interface CeyPassKyc {
+  linkId: string;
+  status: CeyPassKycStatus;
+  verifiedAt: string | null;
+  /** kyc.profile, once verified */
+  profile?: {
+    fullName: string;
+    dateOfBirth: string | null;
+    nationality: string | null;
+    /** ISO 3166-1 alpha-3 */
+    nationalityCode: string | null;
+    address: string | null;
+  };
+  /** kyc.document, once verified. Never store it */
+  document?: { type: string | null; number: string | null };
+}
+
+/** A CeyPass webhook event (POST /ceypass/webhook) */
+export interface CeyPassWebhookEvent {
+  id: string;
+  type: string;
+  linkId: string;
+}
+
+const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
+
+/**
+ * CeyPass's server API (signed with CEYPASS_API_KEY, `ak_live_<id>.sk_live_<secret>`):
+ * the Mini App sign-in at launch and KYC. Every call carries x-api-key (the
+ * id only), x-timestamp and x-signature `v2=` HMAC-SHA256 of
+ * `v2\n<ts>\n<METHOD>\n<path>\n<body>` keyed with SHA256(secret); `path`
+ * includes the query string, `body` is "" for a GET.
+ */
+@Injectable()
+export class CeyPassApiService {
+  /** On when CEYPASS_CLIENT_ID and CEYPASS_API_KEY are set */
+  isEnabled(): boolean {
+    return !!process.env.CEYPASS_CLIENT_ID && !!process.env.CEYPASS_API_KEY;
+  }
+
+  async signInWithTelegram(initData: string): Promise<CeyPassSignIn> {
+    return signInResult(
+      await this.post(
+        '/v1/auth/telegram',
+        { init_data: initData },
+        SIGN_IN_TIMEOUT_MS,
+      ),
+    );
+  }
+
+  /** The member's KYC status and the details they allowed */
+  async getKyc(linkId: string): Promise<CeyPassKyc> {
+    const body = await this.request(
+      'GET',
+      `/v1/kyc?link_id=${encodeURIComponent(linkId)}`,
+    );
+    const profile = body.profile as Json | undefined;
+    const document = body.document as Json | undefined;
+    const textOrNull = (value: unknown) =>
+      typeof value === 'string' ? value : null;
+    return {
+      linkId: String(body.link_id),
+      status: String(body.status) as CeyPassKycStatus,
+      verifiedAt: textOrNull(body.verified_at),
+      ...(profile
+        ? {
+            profile: {
+              fullName: String(profile.full_name),
+              dateOfBirth: textOrNull(profile.date_of_birth),
+              nationality: textOrNull(profile.nationality),
+              nationalityCode: textOrNull(profile.nationality_code),
+              address: textOrNull(profile.address),
+            },
+          }
+        : {}),
+      ...(document
+        ? {
+            document: {
+              type: textOrNull(document.type),
+              number: textOrNull(document.number),
+            },
+          }
+        : {}),
+    };
+  }
+
+  /**
+   * A verification session for the member (their unfinished one again, if
+   * any). `url` is for the member only: never store or log it.
+   */
+  async createKycSession(
+    linkId: string,
+  ): Promise<{ sessionId: string; url: string; status: CeyPassKycStatus }> {
+    const body = await this.request('POST', '/v1/kyc/session', {
+      link_id: linkId,
+    });
+    const session = (body.session ?? {}) as Json;
+    return {
+      sessionId: String(session.id),
+      url: String(session.url),
+      status: String(body.kyc_status) as CeyPassKycStatus,
+    };
+  }
+
+  /**
+   * Checks a webhook from CeyPass: `x-ceypass-signature` = hex HMAC-SHA256
+   * of `<x-ceypass-timestamp>.<raw body>` with CEYPASS_WEBHOOK_SECRET, sent
+   * within 5 minutes. Null when it doesn't check out.
+   */
+  verifyWebhook(
+    rawBody: Buffer | undefined,
+    timestamp: string | undefined,
+    signature: string | undefined,
+  ): CeyPassWebhookEvent | null {
+    const secret = process.env.CEYPASS_WEBHOOK_SECRET;
+    if (!secret || !rawBody || !timestamp || !signature) return null;
+    const sentAt = Number(timestamp);
+    if (
+      !Number.isFinite(sentAt) ||
+      Math.abs(Date.now() - sentAt) > WEBHOOK_TOLERANCE_MS
+    ) {
+      return null;
+    }
+    const expected = createHmac('sha256', secret)
+      .update(`${timestamp}.`)
+      .update(rawBody)
+      .digest();
+    const received = Buffer.from(signature, 'hex');
+    if (
+      received.length !== expected.length ||
+      !timingSafeEqual(received, expected)
+    ) {
+      return null;
+    }
+    try {
+      const event = JSON.parse(rawBody.toString('utf8')) as Json;
+      if (
+        typeof event.id !== 'string' ||
+        typeof event.type !== 'string' ||
+        typeof event.link_id !== 'string'
+      ) {
+        return null;
+      }
+      return { id: event.id, type: event.type, linkId: event.link_id };
+    } catch {
+      return null;
+    }
+  }
+
+  private post(path: string, payload: Json, timeoutMs = TIMEOUT_MS) {
+    return this.request('POST', path, payload, timeoutMs);
+  }
+
+  private async request(
+    method: 'GET' | 'POST',
+    path: string,
+    payload?: Json,
+    timeoutMs = TIMEOUT_MS,
+  ): Promise<Json> {
+    const apiKey = process.env.CEYPASS_API_KEY ?? '';
+    const separator = apiKey.indexOf('.');
+    const keyId = apiKey.slice(0, separator);
+    const secret = apiKey.slice(separator + 1);
+    if (
+      separator < 0 ||
+      !keyId.startsWith('ak_') ||
+      !secret.startsWith('sk_')
+    ) {
+      throw new CeyPassApiError(
+        0,
+        'not_configured',
+        'CEYPASS_API_KEY is not set',
+      );
+    }
+    const body = payload === undefined ? '' : JSON.stringify(payload);
+    const timestamp = String(Date.now());
+    const signature = createHmac(
+      'sha256',
+      createHash('sha256').update(secret).digest('hex'),
+    )
+      .update(`v2\n${timestamp}\n${method}\n${path}\n${body}`)
+      .digest('hex');
+    const base = (process.env.CEYPASS_URL || DEFAULT_CEYPASS_URL).replace(
+      /\/$/,
+      '',
+    );
+
+    let response: Response;
+    try {
+      response = await fetch(`${base}${path}`, {
+        method,
+        headers: {
+          ...(payload === undefined
+            ? {}
+            : { 'Content-Type': 'application/json' }),
+          'x-api-key': keyId,
+          'x-timestamp': timestamp,
+          'x-signature': `v2=${signature}`,
+        },
+        ...(payload === undefined ? {} : { body }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const timedOut = (error as Error)?.name === 'TimeoutError';
+      throw new CeyPassApiError(
+        0,
+        timedOut ? 'timeout' : 'network_error',
+        timedOut ? 'CeyPass did not answer in time' : 'Could not reach CeyPass',
+      );
+    }
+    const json = (await response.json().catch(() => ({}))) as Json;
+    if (!response.ok) {
+      const { error, code, message, ...details } = json;
+      const text = (value: unknown) =>
+        typeof value === 'string' ? value : undefined;
+      throw new CeyPassApiError(
+        response.status,
+        text(code) ?? text(error) ?? 'error',
+        text(message) ?? `CeyPass answered ${response.status}`,
+        details,
+      );
+    }
+    return json;
+  }
+}
+
+function signInResult(body: Json): CeyPassSignIn {
+  if (body.status === 'email_required') {
+    return {
+      status: 'email_required',
+      loginToken: String(body.login_token),
+      expiresIn: Number(body.expires_in),
+    };
+  }
+  if (body.status === 'consent_required') {
+    return {
+      status: 'consent_required',
+      consentToken: String(body.consent_token),
+    };
+  }
+  return {
+    status: 'signed_in',
+    linkId: String(body.link_id),
+    scopes: (body.scopes as string[]) ?? [],
+    consentToken: String(body.consent_token),
+  };
+}
