@@ -271,6 +271,36 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     expect(row.is_active).toBe(false);
   });
 
+  it('keeps an account the member removed here removed, though it is still on CeyPass', async () => {
+    await link();
+    const mine = ceypassAccount({ status: 'VERIFIED' });
+    answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount()),
+      list(mine),
+      list(mine),
+    ];
+    await webhook().expect(200);
+    const [row] = await rows();
+    await asUser(ctx, USER).delete(`/bank-accounts/${row.id}`).expect(204);
+    await webhook().expect(200);
+    await webhook().expect(200);
+    const after = await rows();
+    expect(after).toHaveLength(1);
+    expect(after[0].is_active).toBe(false);
+    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+  });
+
+  it('asks a member who linked before bank accounts were asked for to connect again', async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = [
+      { status: 403, body: { error: 'insufficient_scope', message: 'No' } },
+    ];
+    const res = await asUser(ctx, USER)
+      .get('/bank-accounts/ceypass-options')
+      .expect(409);
+    expect(res.body.code).toBe('ceypass_consent_required');
+  });
+
   it('offers an account CeyPass verified for another app, and uses it at once', async () => {
     await link();
     const other = ceypassAccount({

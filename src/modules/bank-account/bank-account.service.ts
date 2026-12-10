@@ -480,7 +480,7 @@ export class BankAccountService implements OnModuleInit {
   private async linkOf(userId: string): Promise<string> {
     const user = await this.userService.getUserOrThrow(userId);
     if (!this.ceypass.isEnabled() || !user.ceypass_link_id) {
-      throw ceypassRequired('Confirm your email first.');
+      throw ceypassRequired('Connect CeyPass first.');
     }
     return user.ceypass_link_id;
   }
@@ -598,7 +598,17 @@ export class BankAccountService implements OnModuleInit {
     const rows = await this.knex<BankAccountRow>('user_bank_account')
       .where({ user_id: userId, is_active: true })
       .whereNotNull('ceypass_bank_account_id');
-    const known = new Set(rows.map((r) => r.ceypass_bank_account_id));
+    // Also the ones the member removed here: they stay removed (a removed
+    // account they want back is used again from ceypass-options)
+    const removed = await this.knex<BankAccountRow>('user_bank_account')
+      .where({ user_id: userId, is_active: false })
+      .whereNotNull('ceypass_bank_account_id')
+      .whereNot('status', BankAccountStatus.REJECTED)
+      .pluck('ceypass_bank_account_id');
+    const known = new Set([
+      ...rows.map((r) => r.ceypass_bank_account_id),
+      ...removed,
+    ]);
 
     // Submitted through our session, not here yet
     for (const account of accounts) {
@@ -777,9 +787,11 @@ export class BankAccountService implements OnModuleInit {
   /** A CeyPass refusal as our answer: its 4xx means our setup or the member's consent. */
   private fromCeyPass(error: unknown): Error {
     if (error instanceof CeyPassApiError && error.status === 403) {
-      return ceypassRequired(
-        'Allow Bitcoin Deepa to use your bank accounts on CeyPass.',
-      );
+      // Linked before bank accounts were asked for: connecting again asks
+      return new ConflictException({
+        code: 'ceypass_consent_required',
+        message: 'Allow Bitcoin Deepa to use your bank accounts on CeyPass.',
+      });
     }
     if (error instanceof CeyPassApiError && error.status === 404) {
       return new NotFoundException('Bank account not found');
