@@ -242,8 +242,11 @@ export class AuthController {
    *   callback checks this browser's session again.
    * - Mini App (Bearer, no cookies): answers a one-time link to
    *   /auth/ceypass/miniapp-start (2 min) that the app opens in its webview.
-   *   There Telegram's own passcode is the gate (Mini App sessions are never
-   *   locked), and the callback checks that session is still live.
+   *   The Bearer token alone isn't enough (it lives 7 days in sessionStorage):
+   *   the request carries this launch's initData, signed by Telegram for the
+   *   session's member and at most 15 min old, so it comes from inside their
+   *   own Telegram (whose passcode is the Mini App's gate). The callback
+   *   checks that session is still live.
    */
   @Post('ceypass/connect')
   @UseGuards(ConditionalAuthGuard, PasskeyUnlockedGuard)
@@ -281,6 +284,7 @@ export class AuthController {
       });
     }
     if (user.sessionKind === 'miniapp') {
+      this.assertSameMiniAppUser(user.id, body.init_data);
       const base = process.env.BASE_URL?.replace(/\/$/, '');
       // The ticket lives in Redis: without it the link would always fail
       if (!base || !user.sessionId || !this.redis.isEnabled()) {
@@ -593,25 +597,28 @@ export class AuthController {
       last_name: userData.last_name,
       tg_username: userData.username,
     });
-    const link = await this.linkWallet(
-      telegramId,
-      { kind: 'initData', value: body.initData },
-      body.referral_code ?? null,
-    );
+    // The bot's /init and the CeyPass check don't depend on each other
+    const [link, ceypass] = await Promise.all([
+      this.linkWallet(
+        telegramId,
+        { kind: 'initData', value: body.initData },
+        body.referral_code ?? null,
+      ),
+      // Nothing here may fail the login
+      this.ceypassMiniApp
+        .afterLogin(telegramId, body.initData)
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `CeyPass check after Mini App login failed for ${telegramId}: ${errorMessage(error)}`,
+          );
+          return { status: 'unavailable' as const };
+        }),
+    ]);
     const session = await this.sessions.create(telegramId, 'miniapp', {
       userAgent: req.header('user-agent'),
       ip: req.ip,
     });
     this.logger.log(`Mini App login for user ${telegramId}`);
-    // The session exists: nothing here may fail the login
-    const ceypass = await this.ceypassMiniApp
-      .afterLogin(telegramId, body.initData)
-      .catch((error: unknown) => {
-        this.logger.warn(
-          `CeyPass check after Mini App login failed for ${telegramId}: ${errorMessage(error)}`,
-        );
-        return { status: 'unavailable' as const };
-      });
 
     return {
       token: session.token,
@@ -704,6 +711,24 @@ export class AuthController {
   }
 
   // ---- helpers ----
+
+  /** A Mini App connect: this launch's initData, for the session's member */
+  private assertSameMiniAppUser(userId: string, initData?: string): void {
+    let telegramId: string | null = null;
+    try {
+      if (initData)
+        telegramId = this.verifiedMiniAppUser(initData).id.toString();
+    } catch {
+      telegramId = null;
+    }
+    // Never 401: that signs the app out
+    if (telegramId !== userId) {
+      throw new ForbiddenException({
+        code: 'miniapp_reopen_required',
+        message: 'Close and reopen the app, then try again.',
+      });
+    }
+  }
 
   private verifiedMiniAppUser(
     initData: string,
