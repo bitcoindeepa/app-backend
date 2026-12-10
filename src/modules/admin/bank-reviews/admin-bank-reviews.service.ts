@@ -62,6 +62,9 @@ export class AdminBankReviewsService {
         // Rejected accounts the user replaced are hidden; the rest are current
         if (status !== BankAccountStatus.REJECTED)
           qb.where('b.is_active', true);
+        // CeyPass reviews the accounts added there: not our queue
+        if (status === BankAccountStatus.PENDING_REVIEW)
+          qb.whereNull('b.ceypass_bank_account_id');
         if (q) {
           const like = `%${likeEscape(q)}%`;
           qb.where((w) => {
@@ -143,6 +146,7 @@ export class AdminBankReviewsService {
     const row = await this.knexService
       .knex('user_bank_account')
       .where({ status: BankAccountStatus.PENDING_REVIEW, is_active: true })
+      .whereNull('ceypass_bank_account_id')
       .count<{ count: string }[]>('* as count')
       .first();
     return { pending: Number(row?.count ?? 0) };
