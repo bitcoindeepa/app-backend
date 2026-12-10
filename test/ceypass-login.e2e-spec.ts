@@ -5,6 +5,7 @@ import {
   TestContext,
   USER,
 } from './support/test-app';
+import { signedInitData } from './support/init-data';
 import { importEsm } from '../src/common/import-esm';
 import { CeyPassOidcService } from '../src/modules/auth/ceypass-oidc.service';
 import { SessionService } from '../src/modules/auth/session.service';
@@ -281,7 +282,7 @@ describe('Sign in with CeyPass (e2e)', () => {
     const connect = await http()
       .post('/auth/ceypass/connect')
       .set(auth)
-      .send({ return_to: '/dashboard/profile' })
+      .send({ return_to: '/dashboard/profile', init_data: signedInitData() })
       .expect(200);
     // No cookie from an API call: a link to our own page instead
     expect(cookieFrom(connect, 'ceypass_attempt')).toBeUndefined();
@@ -326,6 +327,24 @@ describe('Sign in with CeyPass (e2e)', () => {
     );
   });
 
+  it("refuses a Mini App connect without this member's fresh initData", async () => {
+    const auth = { Authorization: `Bearer ${ctx.tokenFor(USER)}` };
+    const connect = (init_data?: string) =>
+      http()
+        .post('/auth/ceypass/connect')
+        .set(auth)
+        .send({ return_to: '/dashboard/profile', init_data })
+        .expect(403);
+    // The Bearer token alone, another member's launch, or a forged one
+    for (const init of [
+      undefined,
+      signedInitData('100000002'),
+      signedInitData().replace(/hash=[0-9a-f]+/, 'hash=00'),
+    ]) {
+      expect((await connect(init)).body.code).toBe('miniapp_reopen_required');
+    }
+  });
+
   it('stops a Mini App connect once its session ended, and refuses a legacy JWT', async () => {
     const token = ctx.tokenFor(USER);
     const connectLink = async () =>
@@ -334,7 +353,10 @@ describe('Sign in with CeyPass (e2e)', () => {
           await http()
             .post('/auth/ceypass/connect')
             .set('Authorization', `Bearer ${token}`)
-            .send({ return_to: '/dashboard/profile' })
+            .send({
+              return_to: '/dashboard/profile',
+              init_data: signedInitData(),
+            })
             .expect(200)
         ).body.url,
       );
@@ -369,7 +391,7 @@ describe('Sign in with CeyPass (e2e)', () => {
         await http()
           .post('/auth/ceypass/connect')
           .set('Authorization', `Bearer ${fresh}`)
-          .send({})
+          .send({ init_data: signedInitData() })
           .expect(200)
       ).body.url,
     );

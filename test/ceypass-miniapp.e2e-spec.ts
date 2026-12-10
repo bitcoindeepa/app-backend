@@ -7,28 +7,13 @@ import {
   TestContext,
   USER,
 } from './support/test-app';
+import { signedInitData } from './support/init-data';
+import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 
 const CEYPASS = 'https://pass.example.test';
 const KEY_ID = 'ak_live_0123456789abcdef';
 const KEY_SECRET = 'sk_live_test-secret';
 const LINK = 'lnk_AbCdEfGhIjKlMnOp';
-
-/** Mini App initData signed the way Telegram does */
-function signedInitData(userId = USER): string {
-  const fields = {
-    auth_date: String(Math.floor(Date.now() / 1000) - 5),
-    user: JSON.stringify({ id: Number(userId), first_name: 'Mini' }),
-  };
-  const dcs = Object.entries(fields)
-    .map(([k, v]) => `${k}=${v}`)
-    .sort()
-    .join('\n');
-  const secret = createHmac('sha256', 'WebAppData')
-    .update(process.env.TELEGRAM_BOT_TOKEN!)
-    .digest();
-  const hash = createHmac('sha256', secret).update(dcs).digest('hex');
-  return new URLSearchParams({ ...fields, hash }).toString();
-}
 
 type Answer = { status?: number; body: Record<string, unknown> } | Error;
 
@@ -120,6 +105,9 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
   });
 
   it('links a member CeyPass knows, with a signed call, then stops asking', async () => {
+    const notify = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+      .mockResolvedValue(true);
     answers.push(signedIn());
     const initData = signedInitData();
     const res = await launch(initData);
@@ -140,6 +128,12 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
       .digest('hex');
     expect(call.headers['x-signature']).toBe(`v2=${expected}`);
 
+    // Told, like a connect: a new way to sign in
+    expect(notify).toHaveBeenCalledWith(
+      USER,
+      expect.stringContaining('CeyPass was connected'),
+    );
+
     // Linked: the next launch doesn't call CeyPass
     expect((await launch()).ceypass).toEqual({ status: 'connected' });
     expect(calls).toHaveLength(1);
@@ -157,6 +151,11 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
 
     process.env.CEYPASS_SCOPE = 'openid contact kyc.status';
     answers.push(signedIn(['openid', 'contact']));
+    expect((await launch()).ceypass).toEqual({ status: 'connect_required' });
+    // Scopes as one string (not a list) are never matched by substring
+    answers.push({
+      body: { ...signedIn().body, scopes: 'openid contact kyc.status' },
+    });
     expect((await launch()).ceypass).toEqual({ status: 'connect_required' });
     expect(await linkOf(USER)).toBeNull();
   });
