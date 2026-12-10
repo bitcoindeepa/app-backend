@@ -6,6 +6,7 @@ import {
   type CeyPassSignIn,
 } from '../ceypass/ceypass-api.service';
 import { ceypassScopes } from './ceypass-oidc.service';
+import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 
 /**
  * Where the member is with CeyPass after a Mini App launch, for the app:
@@ -36,6 +37,7 @@ export class CeyPassMiniAppService {
   constructor(
     private readonly api: CeyPassApiService,
     private readonly userService: UserService,
+    private readonly telegramLogger: TelegramLoggerService,
   ) {}
 
   async afterLogin(
@@ -64,6 +66,11 @@ export class CeyPassMiniAppService {
     const linked = await this.userService.connectCeyPass(userId, result.linkId);
     if (linked === 'connected') {
       this.logger.log(`CeyPass linked to user ${userId} at Mini App launch`);
+      // Like a connect: every new way to sign in is told to the member
+      void this.telegramLogger.notifyUser(
+        userId,
+        "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.",
+      );
       return { status: 'connected' };
     }
     this.logger.warn(

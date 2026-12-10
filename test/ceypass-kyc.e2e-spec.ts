@@ -129,6 +129,11 @@ describe('KYC through CeyPass (e2e)', () => {
     }
   });
 
+  it('tells the app that verification runs on CeyPass', async () => {
+    const res = await http().get('/auth/ceypass').expect(200);
+    expect(res.body.kyc).toBe(true);
+  });
+
   it('asks a member without CeyPass to connect it first, and never calls Didit', async () => {
     const res = await http().post('/user/kyc/initiate').set(auth()).expect(409);
     expect(res.body.code).toBe('ceypass_required');
@@ -200,7 +205,7 @@ describe('KYC through CeyPass (e2e)', () => {
     await link();
     await ctx.knex('user').where('id', USER).update({
       kyc_status: 'APPROVED',
-      kyc_verified_by: 'didit',
+      kyc_provider: 'didit',
       kyc_session_id: 'sess-didit',
       kyc_full_name: 'TEST USER',
     });
@@ -219,7 +224,7 @@ describe('KYC through CeyPass (e2e)', () => {
     await link();
     await ctx.knex('user').where('id', USER).update({
       kyc_status: 'APPROVED',
-      kyc_verified_by: 'didit',
+      kyc_provider: 'didit',
       kyc_session_id: 'sess-didit',
     });
     answers['GET /v1/kyc'] = [
@@ -304,12 +309,54 @@ describe('KYC through CeyPass (e2e)', () => {
     await webhook(event).expect(503);
   });
 
-  it('ignores a late Didit result for a member CeyPass verifies', async () => {
+  it('keeps Didit in charge until CeyPass has a status: a review goes on, an expiry applies', async () => {
     await link();
-    await ctx
-      .knex('user')
-      .where('id', USER)
-      .update({ kyc_session_id: 'sess-old', kyc_status: 'IN_PROGRESS' });
+    await ctx.knex('user').where('id', USER).update({
+      kyc_status: 'IN_REVIEW',
+      kyc_provider: 'didit',
+      kyc_session_id: 'sess-didit',
+    });
+    // CeyPass knows nothing yet: the Didit review stays
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'NOT_STARTED' } },
+    ];
+    await http().get('/user/kyc/status').set(auth()).expect(200);
+    expect((await member())?.kyc_status).toBe('IN_REVIEW');
+
+    // Didit's reviewer approves: applied
+    const approved = diditWebhook({
+      session_id: 'sess-didit',
+      status: 'Approved',
+      webhook_type: 'status.updated',
+    });
+    await http()
+      .post('/didit/webhook')
+      .set(approved.headers)
+      .send(approved.raw)
+      .expect(201);
+    expect((await member())?.kyc_status).toBe('APPROVED');
+
+    // Later the ID expires on Didit: applied too, not kept approved
+    const expired = diditWebhook({
+      session_id: 'sess-didit',
+      status: 'Kyc Expired',
+      webhook_type: 'status.updated',
+    });
+    await http()
+      .post('/didit/webhook')
+      .set(expired.headers)
+      .send(expired.raw)
+      .expect(201);
+    expect((await member())?.kyc_status).not.toBe('APPROVED');
+  });
+
+  it('ignores a late Didit result once CeyPass runs their KYC', async () => {
+    await link();
+    await ctx.knex('user').where('id', USER).update({
+      kyc_session_id: 'sess-old',
+      kyc_status: 'IN_PROGRESS',
+      kyc_provider: 'ceypass',
+    });
     const { raw, headers } = diditWebhook({
       session_id: 'sess-old',
       status: 'Declined',

@@ -52,4 +52,10 @@ export class CeyPassConnectDto {
   @IsString()
   @MaxLength(512)
   return_to?: string;
+
+  /** Mini App only: Telegram's initData of this launch (the member is in their own Telegram) */
+  @IsOptional()
+  @IsString()
+  @MaxLength(4096)
+  init_data?: string;
 }

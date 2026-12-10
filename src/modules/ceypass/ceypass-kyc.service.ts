@@ -42,22 +42,42 @@ export class CeyPassKycService {
 
   /**
    * Read the member's KYC from CeyPass and store it. Throws CeyPass errors.
-   * Never takes away an approval Didit gave (`kyc_verified_by` 'didit'): a
-   * member verified before CeyPass ran KYC keeps it until they verify there.
+   * Didit stays in charge of a member who started there (`kyc_provider`
+   * 'didit') until CeyPass has a status of its own: CeyPass's NOT_STARTED
+   * changes nothing (a Didit review in progress goes on), and a Didit
+   * approval is kept until CeyPass verifies them.
    */
   async sync(userId: string, linkId: string): Promise<CeyPassKyc> {
     const kyc = await this.api.getKyc(linkId);
-    const status = STATUS_MAP[kyc.status] ?? KycStatus.NOT_STARTED;
+    const status = STATUS_MAP[kyc.status];
+    if (!status) {
+      this.logger.warn(
+        `Unknown CeyPass KYC status "${String(kyc.status)}" for ${userId}: read as NOT_STARTED`,
+      );
+    }
+    const known = status ?? KycStatus.NOT_STARTED;
+    await this.write(userId, linkId, known, kyc);
+    return kyc;
+  }
+
+  private async write(
+    userId: string,
+    linkId: string,
+    status: KycStatus,
+    kyc: CeyPassKyc,
+  ): Promise<void> {
     const approved = status === KycStatus.APPROVED;
     await this.knexService
       .knex('user')
       .where({ id: userId, ceypass_link_id: linkId })
       .modify((q) => {
-        if (!approved) {
+        if (status === KycStatus.NOT_STARTED) {
+          void q.where('kyc_provider', 'ceypass');
+        } else if (!approved) {
           void q.where((w) => {
             void w
               .whereNot('kyc_status', KycStatus.APPROVED)
-              .orWhere('kyc_verified_by', 'ceypass');
+              .orWhere('kyc_provider', 'ceypass');
           });
         }
       })
@@ -68,7 +88,7 @@ export class CeyPassKycService {
             ? new Date(kyc.verifiedAt)
             : new Date()
           : null,
-        kyc_verified_by: approved ? 'ceypass' : null,
+        kyc_provider: 'ceypass',
         kyc_rejection_reason:
           status === KycStatus.DECLINED
             ? 'Verification failed. Please try again.'
@@ -76,7 +96,6 @@ export class CeyPassKycService {
         // The name on the ID, for the bank account name check (kyc.profile)
         kyc_full_name: approved ? (kyc.profile?.fullName ?? null) : null,
       });
-    return kyc;
   }
 
   /** sync, at most every 10 s per member; a CeyPass failure keeps what we have */
@@ -109,6 +128,7 @@ export class CeyPassKycService {
       .update({
         kyc_status: STATUS_MAP[session.status] ?? KycStatus.IN_PROGRESS,
         kyc_rejection_reason: null,
+        kyc_provider: 'ceypass',
       });
     return { session_id: session.sessionId, url: session.url };
   }

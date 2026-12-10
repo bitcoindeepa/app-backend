@@ -377,7 +377,9 @@ function signInResult(body: Json): CeyPassSignIn {
   return {
     status: 'signed_in',
     linkId: body.link_id,
-    scopes: (body.scopes as string[]) ?? [],
+    scopes: Array.isArray(body.scopes)
+      ? body.scopes.filter((s): s is string => typeof s === 'string')
+      : [],
     consentToken: String(body.consent_token),
   };
 }

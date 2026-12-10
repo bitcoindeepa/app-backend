@@ -5,6 +5,7 @@ import {
   TestContext,
   USER,
 } from './support/test-app';
+import { signedInitData } from './support/init-data';
 import { importEsm } from '../src/common/import-esm';
 import { CeyPassOidcService } from '../src/modules/auth/ceypass-oidc.service';
 import { SessionService } from '../src/modules/auth/session.service';
@@ -120,7 +121,12 @@ describe('Sign in with CeyPass (e2e)', () => {
       status: 201,
       body: { created: true },
     });
-    for (const key of ['APP_URL', 'CEYPASS_URL', 'CEYPASS_CLIENT_ID']) {
+    for (const key of [
+      'APP_URL',
+      'CEYPASS_URL',
+      'CEYPASS_CLIENT_ID',
+      'CEYPASS_API_KEY',
+    ]) {
       env[key] = process.env[key];
     }
     process.env.APP_URL = APP;
@@ -281,7 +287,7 @@ describe('Sign in with CeyPass (e2e)', () => {
     const connect = await http()
       .post('/auth/ceypass/connect')
       .set(auth)
-      .send({ return_to: '/dashboard/profile' })
+      .send({ return_to: '/dashboard/profile', init_data: signedInitData() })
       .expect(200);
     // No cookie from an API call: a link to our own page instead
     expect(cookieFrom(connect, 'ceypass_attempt')).toBeUndefined();
@@ -326,6 +332,24 @@ describe('Sign in with CeyPass (e2e)', () => {
     );
   });
 
+  it("refuses a Mini App connect without this member's fresh initData", async () => {
+    const auth = { Authorization: `Bearer ${ctx.tokenFor(USER)}` };
+    const connect = (init_data?: string) =>
+      http()
+        .post('/auth/ceypass/connect')
+        .set(auth)
+        .send({ return_to: '/dashboard/profile', init_data })
+        .expect(403);
+    // The Bearer token alone, another member's launch, or a forged one
+    for (const init of [
+      undefined,
+      signedInitData('100000002'),
+      signedInitData().replace(/hash=[0-9a-f]+/, 'hash=00'),
+    ]) {
+      expect((await connect(init)).body.code).toBe('miniapp_reopen_required');
+    }
+  });
+
   it('stops a Mini App connect once its session ended, and refuses a legacy JWT', async () => {
     const token = ctx.tokenFor(USER);
     const connectLink = async () =>
@@ -334,7 +358,10 @@ describe('Sign in with CeyPass (e2e)', () => {
           await http()
             .post('/auth/ceypass/connect')
             .set('Authorization', `Bearer ${token}`)
-            .send({ return_to: '/dashboard/profile' })
+            .send({
+              return_to: '/dashboard/profile',
+              init_data: signedInitData(),
+            })
             .expect(200)
         ).body.url,
       );
@@ -369,7 +396,7 @@ describe('Sign in with CeyPass (e2e)', () => {
         await http()
           .post('/auth/ceypass/connect')
           .set('Authorization', `Bearer ${fresh}`)
-          .send({})
+          .send({ init_data: signedInitData() })
           .expect(200)
       ).body.url,
     );
@@ -577,11 +604,17 @@ describe('Sign in with CeyPass (e2e)', () => {
   });
 
   it('tells the app whether it is on', async () => {
+    expect((await http().get('/auth/ceypass').expect(200)).body).toEqual({
+      enabled: true,
+      kyc: !!process.env.CEYPASS_API_KEY,
+    });
+    // Without an API key: sign-in only
+    delete process.env.CEYPASS_API_KEY;
     const on = await http().get('/auth/ceypass').expect(200);
-    expect(on.body).toEqual({ enabled: true });
+    expect(on.body).toEqual({ enabled: true, kyc: false });
     delete process.env.CEYPASS_CLIENT_ID;
     const off = await http().get('/auth/ceypass').expect(200);
-    expect(off.body).toEqual({ enabled: false });
+    expect(off.body).toEqual({ enabled: false, kyc: false });
   });
 
   it('is off without a client ID', async () => {
