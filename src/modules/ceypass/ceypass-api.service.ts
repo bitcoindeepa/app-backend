@@ -271,6 +271,9 @@ export class CeyPassApiService {
   }
 }
 
+/** CeyPass's per-app link id (as the ID token's `link_id`) */
+const LINK_ID = /^lnk_[A-Za-z0-9_-]{8,128}$/;
+
 function signInResult(body: Json): CeyPassSignIn {
   if (body.status === 'email_required') {
     return {
@@ -285,9 +288,21 @@ function signInResult(body: Json): CeyPassSignIn {
       consentToken: String(body.consent_token),
     };
   }
+  // Anything else is refused, never read as signed in: a bad link id would be saved
+  if (
+    body.status !== 'signed_in' ||
+    typeof body.link_id !== 'string' ||
+    !LINK_ID.test(body.link_id)
+  ) {
+    throw new CeyPassApiError(
+      502,
+      'unexpected_response',
+      'CeyPass answered the Telegram sign-in with something unexpected',
+    );
+  }
   return {
     status: 'signed_in',
-    linkId: String(body.link_id),
+    linkId: body.link_id,
     scopes: (body.scopes as string[]) ?? [],
     consentToken: String(body.consent_token),
   };

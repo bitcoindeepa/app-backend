@@ -187,4 +187,14 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
     expect((await launch()).ceypass).toEqual({ status: 'unavailable' });
     expect(await linkOf(USER)).toBeNull();
   });
+
+  it('never saves a link from an answer it does not recognise', async () => {
+    answers.push(
+      { body: { status: 'something_new' } },
+      { body: { ...signedIn().body, link_id: 'not a link id' } },
+    );
+    expect((await launch()).ceypass).toEqual({ status: 'unavailable' });
+    expect((await launch()).ceypass).toEqual({ status: 'unavailable' });
+    expect(await linkOf(USER)).toBeNull();
+  });
 });
