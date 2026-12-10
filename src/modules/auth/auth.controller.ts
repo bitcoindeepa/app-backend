@@ -21,6 +21,8 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { createHash, randomBytes } from 'crypto';
+import { RedisService } from '../redis/redis.service';
 import { AuthService, JwtPayload } from './auth.service';
 import {
   CeyPassConnectDto,
@@ -39,6 +41,7 @@ import { AuthRateLimiter, AuthRateLimitedError } from './auth-rate-limiter';
 import {
   LOGIN_ATTEMPT_TTL_MS,
   LoginError,
+  safeReturnTo,
   TelegramOidcService,
 } from './telegram-oidc.service';
 import {
@@ -55,6 +58,7 @@ import { isP2pEnabled } from '../../common/p2p-enabled';
 import { errorMessage } from '../../common/error-message';
 import { PasskeyService } from '../passkey/passkey.service';
 import { PasskeyUnlockedGuard } from './passkey-unlocked.guard';
+import { CeyPassMiniAppService } from './ceypass-miniapp.service';
 import { AdminKeyGuard } from './admin-key.guard';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
@@ -69,6 +73,20 @@ interface TelegramUser {
   username?: string;
   first_name?: string;
   last_name?: string;
+}
+
+/** A Mini App's CeyPass connect, between POST /auth/ceypass/connect and its link */
+interface MiniAppConnectTicket {
+  userId: string;
+  sessionId: string;
+  returnTo: string;
+}
+
+const MINIAPP_CONNECT_TICKET_TTL_SECONDS = 120;
+
+/** Redis key of a connect ticket: its hash, so a key list shows no live ticket */
+function ticketKey(ticket: string): string {
+  return `dca:ceypass-ticket:${createHash('sha256').update(ticket).digest('hex')}`;
 }
 
 interface WalletLink {
@@ -103,6 +121,8 @@ export class AuthController {
     private readonly passkeys: PasskeyService,
     private readonly ceypass: CeyPassOidcService,
     private readonly telegramLogger: TelegramLoggerService,
+    private readonly ceypassMiniApp: CeyPassMiniAppService,
+    private readonly redis: RedisService,
   ) {}
 
   // ---- Web: Log In with Telegram (OIDC redirect + PKCE) ----
@@ -214,12 +234,16 @@ export class AuthController {
   }
 
   /**
-   * Starts connecting CeyPass to the signed-in member: answers the CeyPass
-   * URL for the app to open, with the attempt cookie set. A POST, so the
-   * cookie session's Origin check applies (a GET could be started by any
-   * page). Connecting adds a second way into the account, so like adding a
-   * passkey it needs an unlocked web session: a Telegram login alone (or a
-   * stolen session cookie) can't do it. The callback checks the session again.
+   * Starts connecting CeyPass to the signed-in member. A POST, so the cookie
+   * session's Origin check applies (a GET could be started by any page).
+   * - Web: answers the CeyPass URL with the attempt cookie set. Connecting adds
+   *   a second way into the account, so like adding a passkey it needs an
+   *   unlocked web session: a stolen session cookie alone can't do it. The
+   *   callback checks this browser's session again.
+   * - Mini App (Bearer, no cookies): answers a one-time link to
+   *   /auth/ceypass/miniapp-start (2 min) that the app opens in its webview.
+   *   There Telegram's own passcode is the gate (Mini App sessions are never
+   *   locked), and the callback checks that session is still live.
    */
   @Post('ceypass/connect')
   @UseGuards(ConditionalAuthGuard, PasskeyUnlockedGuard)
@@ -230,7 +254,7 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ): Promise<{ url: string }> {
-    if (user.sessionKind !== 'web') {
+    if (user.sessionKind !== 'web' && user.sessionKind !== 'miniapp') {
       throw new ForbiddenException({
         code: 'web_session_required',
         message: 'Connect CeyPass from the web app.',
@@ -256,6 +280,25 @@ export class AuthController {
         message: "CeyPass isn't available right now.",
       });
     }
+    if (user.sessionKind === 'miniapp') {
+      const base = process.env.BASE_URL?.replace(/\/$/, '');
+      if (!base || !user.sessionId) {
+        throw new ServiceUnavailableException({
+          code: 'not_configured',
+          message: "CeyPass isn't available right now.",
+        });
+      }
+      const ticket = randomBytes(24).toString('base64url');
+      const pending: MiniAppConnectTicket = {
+        userId: user.id,
+        sessionId: user.sessionId,
+        returnTo: safeReturnTo(body.return_to),
+      };
+      await this.redis.set(ticketKey(ticket), pending, {
+        ttl: MINIAPP_CONNECT_TICKET_TTL_SECONDS,
+      });
+      return { url: `${base}/auth/ceypass/miniapp-start?ticket=${ticket}` };
+    }
     const { attempt, url } = this.ceypass.start({
       returnTo: body.return_to,
       linkUserId: user.id,
@@ -266,6 +309,45 @@ export class AuthController {
       cookieOptions(LOGIN_ATTEMPT_TTL_MS),
     );
     return { url };
+  }
+
+  /**
+   * The Mini App's connect link (from POST /auth/ceypass/connect), opened in
+   * its webview: takes the one-time ticket, sets the attempt cookie on this
+   * page and sends it to CeyPass, like /auth/ceypass/start.
+   */
+  @Get('ceypass/miniapp-start')
+  async ceypassMiniAppStart(
+    @Query('ticket') ticket: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    try {
+      await this.rateLimiter.hit('start', clientIp(req));
+      const pending =
+        typeof ticket === 'string' && ticket.length <= 64
+          ? await this.redis.take<MiniAppConnectTicket>(ticketKey(ticket))
+          : null;
+      if (!pending) {
+        throw new CeyPassConnectError('attempt_expired', '/');
+      }
+      if (!(await this.sessions.isLive(pending.sessionId, pending.userId))) {
+        throw new CeyPassConnectError('signed_out', pending.returnTo);
+      }
+      const { attempt, url } = this.ceypass.start({
+        returnTo: pending.returnTo,
+        linkUserId: pending.userId,
+        linkSessionId: pending.sessionId,
+      });
+      res.cookie(
+        ceypassAttemptCookieName(),
+        attempt,
+        cookieOptions(LOGIN_ATTEMPT_TTL_MS),
+      );
+      res.redirect(HttpStatus.FOUND, url);
+    } catch (error) {
+      this.loginFailed(res, error);
+    }
   }
 
   /**
@@ -362,19 +444,30 @@ export class AuthController {
       const linkId = login.claims.link_id;
 
       if (login.linkUserId) {
-        // The browser must still hold that member's session, unlocked: a
-        // logout, an expiry or a lock since the connect started ends it
-        const token = readCookie(req, sessionCookieName());
-        const current = token ? await this.sessions.validate(token) : null;
-        if (
-          !current ||
-          current.sessionKind !== 'web' ||
-          current.id !== login.linkUserId
-        ) {
-          throw new CeyPassConnectError('signed_out', login.returnTo);
-        }
-        if (current.locked) {
-          throw new CeyPassConnectError('passkey_required', login.returnTo);
+        if (login.linkSessionId) {
+          // From the Mini App: its session must still be live (no cookie here)
+          const live = await this.sessions.isLive(
+            login.linkSessionId,
+            login.linkUserId,
+          );
+          if (!live) {
+            throw new CeyPassConnectError('signed_out', login.returnTo);
+          }
+        } else {
+          // The browser must still hold that member's session, unlocked: a
+          // logout, an expiry or a lock since the connect started ends it
+          const token = readCookie(req, sessionCookieName());
+          const current = token ? await this.sessions.validate(token) : null;
+          if (
+            !current ||
+            current.sessionKind !== 'web' ||
+            current.id !== login.linkUserId
+          ) {
+            throw new CeyPassConnectError('signed_out', login.returnTo);
+          }
+          if (current.locked) {
+            throw new CeyPassConnectError('passkey_required', login.returnTo);
+          }
         }
         const result = await this.userService
           .connectCeyPass(login.linkUserId, linkId)
@@ -509,6 +602,10 @@ export class AuthController {
       ip: req.ip,
     });
     this.logger.log(`Mini App login for user ${telegramId}`);
+    const ceypass = await this.ceypassMiniApp.afterLogin(
+      telegramId,
+      body.initData,
+    );
 
     return {
       token: session.token,
@@ -517,6 +614,7 @@ export class AuthController {
       user: { telegram_id: telegramId },
       isRegistered,
       ...link,
+      ceypass,
     };
   }
 

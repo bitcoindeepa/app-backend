@@ -316,6 +316,14 @@ class EnvironmentVariables {
   @Matches(/(^| )openid( |$)/)
   CEYPASS_SCOPE?: string;
 
+  // CeyPass server API key (ak_live_<id>.sk_live_<secret>). With
+  // CEYPASS_CLIENT_ID it turns on the Mini App's CeyPass check at launch
+  @ValidateIf(whenSet('CEYPASS_API_KEY'))
+  @Matches(/^ak_[A-Za-z0-9_]+\.sk_[A-Za-z0-9_-]+$/, {
+    message: 'CEYPASS_API_KEY must look like ak_live_<id>.sk_live_<secret>',
+  })
+  CEYPASS_API_KEY?: string;
+
   // Express "trust proxy": hops in front of us (Railway's edge), so req.ip is
   // the real client for the login rate limits. A number of hops, or a
   // comma-separated list of proxy IPs/CIDRs. Required in production: unset,

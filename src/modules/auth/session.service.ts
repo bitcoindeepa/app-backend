@@ -178,6 +178,18 @@ export class SessionService {
     };
   }
 
+  /** Whether the member's session `sessionId` is still live (not revoked or expired) */
+  async isLive(sessionId: string, userId: string): Promise<boolean> {
+    const now = new Date();
+    const row = await this.knex('user_session')
+      .where({ id: sessionId, user_id: userId })
+      .whereNull('revoked_at')
+      .where('idle_expires_at', '>', now)
+      .where('absolute_expires_at', '>', now)
+      .first<{ id: string } | undefined>('id');
+    return !!row;
+  }
+
   /** This session just unlocked with a passkey (in `trx` when given) */
   async markUnlocked(sessionId: string, trx?: Knex.Transaction): Promise<void> {
     await (trx ?? this.knex)('user_session')
