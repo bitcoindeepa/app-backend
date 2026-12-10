@@ -282,7 +282,8 @@ export class AuthController {
     }
     if (user.sessionKind === 'miniapp') {
       const base = process.env.BASE_URL?.replace(/\/$/, '');
-      if (!base || !user.sessionId) {
+      // The ticket lives in Redis: without it the link would always fail
+      if (!base || !user.sessionId || !this.redis.isEnabled()) {
         throw new ServiceUnavailableException({
           code: 'not_configured',
           message: "CeyPass isn't available right now.",
@@ -602,10 +603,15 @@ export class AuthController {
       ip: req.ip,
     });
     this.logger.log(`Mini App login for user ${telegramId}`);
-    const ceypass = await this.ceypassMiniApp.afterLogin(
-      telegramId,
-      body.initData,
-    );
+    // The session exists: nothing here may fail the login
+    const ceypass = await this.ceypassMiniApp
+      .afterLogin(telegramId, body.initData)
+      .catch((error: unknown) => {
+        this.logger.warn(
+          `CeyPass check after Mini App login failed for ${telegramId}: ${errorMessage(error)}`,
+        );
+        return { status: 'unavailable' as const };
+      });
 
     return {
       token: session.token,
