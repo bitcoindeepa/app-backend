@@ -13,6 +13,13 @@ import { accountIdForTelegramId } from './member-id';
  * effects) for a member about to be re-keyed, named by the account ID they
  * will get. A new bot finds their wallet and answers it (200, with that
  * `account_id`); an old one refuses the header (401 `unauthorized`).
+ *
+ * The probe stands in for the whole bot dev → main release, not just P2P:
+ * a re-keyed member is also named by `account_id` in the JSON bodies of
+ * `/send` (`to`), the collect payer, `/userbalance` and `/usertransactions`.
+ * Those ship in the same bot release as `GetUserByRef`, so `accepts` here
+ * means the rest works too. If they are ever released separately, probe
+ * them as well.
  */
 export type BotProbeOutcome = 'accepts' | 'refuses' | 'unknown';
 
