@@ -7,6 +7,7 @@ import {
   UNKNOWN_USER,
   UserIdentity,
   UserIdentityService,
+  uidTag,
   userBlockHtml,
   userLabel,
 } from './user-identity.service';
@@ -302,7 +303,7 @@ export class TelegramLoggerService {
         ? `Subscription: #SUB${escapeHtml(source.subscriptionId)}\n`
         : `Order: <code>${escapeHtml(source.orderId)}</code>\n`) +
       `Amount: ${lkr(amount)}\n` +
-      `User ID: <b>#UID${telegramId}</b>`;
+      `User ID: <b>${escapeHtml(uidTag(telegramId))}</b>`;
     return await this.sendMessage(message);
   }
 

@@ -30,6 +30,12 @@ const NO_USERNAME_TTL_MS = 6 * 60 * 60_000;
 const LOOKUP_FAILED_TTL_MS = 60 * 60_000;
 const MAX_REMEMBERED = 10_000;
 
+/**
+ * The member's searchable ops-log tag. Telegram hashtags end at "-", so a
+ * UUID's hyphens are dropped (`#UID3f2a…`); a numeric id stays as it is.
+ */
+export const uidTag = (id: string): string => `#UID${id.replace(/-/g, '')}`;
+
 const telegramText = (identity: UserIdentity): string =>
   identity.telegram ?? (identity.telegram === null ? 'no username' : 'unknown');
 
@@ -45,12 +51,12 @@ export function userBlockHtml(identity: UserIdentity): string {
   const app = identity.app
     ? `<code>${escapeHtml(identity.app)}</code>`
     : 'not set';
-  return `Telegram: ${tg}\nApp user: ${app}\nUser ID: <b>#UID${escapeHtml(identity.id)}</b>`;
+  return `Telegram: ${tg}\nApp user: ${app}\nUser ID: <b>${escapeHtml(uidTag(identity.id))}</b>`;
 }
 
 /** Alert fields and table cells (plain text): the same facts on one line */
 export function userLabel(identity: UserIdentity): string {
-  return `Telegram: ${telegramText(identity)} · App user: ${identity.app ?? 'not set'} · #UID${identity.id}`;
+  return `Telegram: ${telegramText(identity)} · App user: ${identity.app ?? 'not set'} · ${uidTag(identity.id)}`;
 }
 
 /** No user id at all (an orphan payment): still the same shape */
