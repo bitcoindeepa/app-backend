@@ -1,3 +1,4 @@
+import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import * as request from 'supertest';
 import { createHmac } from 'crypto';
 import {
@@ -101,8 +102,10 @@ describe('User sessions (e2e)', () => {
         .post('/auth/telegram/miniapp')
         .send({ initData, referral_code: 'PROMO2024' })
         .expect(200);
+      // A new Telegram member's id is their account ID; `telegram_id` in
+      // the answer is the member id under its old name
       expect(res.body).toMatchObject({
-        user: { telegram_id: NEW_USER },
+        user: { telegram_id: accountIdForTelegramId(NEW_USER) },
         isRegistered: false,
         walletLinked: true,
         canMessage: false,
@@ -120,7 +123,7 @@ describe('User sessions (e2e)', () => {
       const auth = { Authorization: `Bearer ${res.body.token}` };
       const me = await http().get('/auth/me').set(auth).expect(200);
       expect(me.body).toMatchObject({
-        user: { telegram_id: NEW_USER },
+        user: { telegram_id: accountIdForTelegramId(NEW_USER) },
         session: { kind: 'miniapp' },
       });
       await http().get('/user/me').set(auth).expect(200);
@@ -134,7 +137,7 @@ describe('User sessions (e2e)', () => {
 
       const row = await ctx
         .knex('user_session')
-        .where({ user_id: NEW_USER })
+        .where({ user_id: accountIdForTelegramId(NEW_USER) })
         .orderBy('created_at')
         .first();
       expect(row.kind).toBe('miniapp');

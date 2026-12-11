@@ -36,11 +36,16 @@ describe('Member account IDs (e2e)', () => {
   const auth = (userId = USER) => ({
     Authorization: `Bearer ${ctx.tokenFor(userId)}`,
   });
-  const ids = (id: string) =>
-    ctx.knex('user').where({ id }).first<{
-      account_id: string | null;
-      telegram_id: string | null;
-    }>('account_id', 'telegram_id');
+  // By Telegram ID: a new member's user.id is their account ID
+  const ids = (telegramId: string) =>
+    ctx
+      .knex('user')
+      .where({ telegram_id: telegramId })
+      .orWhere({ id: telegramId })
+      .first<{
+        account_id: string | null;
+        telegram_id: string | null;
+      }>('account_id', 'telegram_id');
 
   beforeAll(async () => {
     ctx = await createTestApp();
