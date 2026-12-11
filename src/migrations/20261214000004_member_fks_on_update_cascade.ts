@@ -9,8 +9,18 @@ import type { Knex } from 'knex';
 // Found in the catalog rather than listed by name, so a constraint named
 // differently in some database is still covered (today: subscription,
 // buy_order, transaction, user_bank_account, sell_order, user_session,
-// user_passkey). Each is added NOT VALID and then validated, so the tables
-// are only briefly locked (validation lets reads and writes go on).
+// user_passkey).
+//
+// Locks: knex runs a migration in one transaction, so every lock taken here
+// is held until it commits. Dropping and adding a constraint takes ACCESS
+// EXCLUSIVE on each referencing table (and SHARE ROW EXCLUSIVE on "user"),
+// so those tables are blocked for reads and writes for the whole migration,
+// validation scans included (NOT VALID + VALIDATE doesn't shorten that
+// inside one transaction; the tables are small, so it's seconds). To not
+// queue behind a long transaction (and make every query queue behind us),
+// lock_timeout is 5 s: if a table can't be locked in time the migration
+// fails and rolls back, nothing changes, the new build doesn't start and the
+// previous release keeps serving; the next start tries again.
 
 interface MemberFk {
   table: string;
@@ -62,9 +72,11 @@ async function recreate(knex: Knex, onUpdate: string): Promise<void> {
 }
 
 export async function up(knex: Knex): Promise<void> {
+  await knex.raw("SET LOCAL lock_timeout = '5s'");
   await recreate(knex, 'CASCADE');
 }
 
 export async function down(knex: Knex): Promise<void> {
+  await knex.raw("SET LOCAL lock_timeout = '5s'");
   await recreate(knex, 'NO ACTION');
 }
