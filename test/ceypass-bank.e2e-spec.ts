@@ -29,8 +29,8 @@ const kyc = {
       date_of_birth: '1990-01-15',
       nationality: 'Sri Lanka',
       nationality_code: 'LKA',
-      address: '12 Galle Road, Colombo 03',
     },
+    address: '12 Galle Road, Colombo 03',
     document: { type: 'Identity Card', number: '199012345678' },
   },
 };

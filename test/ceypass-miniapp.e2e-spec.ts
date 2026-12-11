@@ -41,6 +41,7 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
       'contact',
       'kyc.status',
       'kyc.profile',
+      'kyc.address',
       'kyc.document',
       'bank.read',
       'bank.payout',

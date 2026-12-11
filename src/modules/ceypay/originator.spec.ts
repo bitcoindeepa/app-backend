@@ -163,8 +163,8 @@ describe('originatorFromCeyPass', () => {
       dateOfBirth: '1990-01-15',
       nationality: 'Sri Lanka',
       nationalityCode: 'LKA',
-      address: 'No. 5, Kandy Road, Kandy',
     },
+    address: 'No. 5, Kandy Road, Kandy',
     document: { type: 'Identity Card', number: '199012345678' },
     ...over,
   });
@@ -198,7 +198,7 @@ describe('originatorFromCeyPass', () => {
 
   it("uses the member's own address only when the ID has none", () => {
     const k = kyc();
-    k.profile!.address = null;
+    k.address = null;
     expect(originatorFromCeyPass(k, profile).address).toBe(
       'No.1, Galle Road, Colombo, Sri Lanka',
     );
