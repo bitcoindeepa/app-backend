@@ -7,6 +7,12 @@ import {
   Logger,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { Reflector } from '@nestjs/core';
+import {
+  ALLOW_WITHOUT_CEYPASS,
+  ceypassRequired,
+  isCeyPassRequired,
+} from './ceypass-required';
 import { Request } from 'express';
 import { JwtPayload } from './auth.service';
 import { looksLikeSessionToken, SessionService } from './session.service';
@@ -20,6 +26,8 @@ export interface RequestWithUser extends Request {
     sessionKind?: string;
     /** Set for real sessions only (see SessionUser.locked) */
     locked?: boolean;
+    /** Set for real sessions only (see SessionUser.ceypassLinked) */
+    ceypassLinked?: boolean;
   };
 }
 
@@ -41,6 +49,7 @@ export class ConditionalAuthGuard implements CanActivate {
   constructor(
     private readonly jwtService: JwtService,
     private readonly sessions: SessionService,
+    private readonly reflector: Reflector,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -63,7 +72,27 @@ export class ConditionalAuthGuard implements CanActivate {
     }
 
     request.user = await this.authenticate(request);
+    this.checkCeyPassRequired(context, request.user);
     return true;
+  }
+
+  /** CEYPASS_REQUIRED: a Mini App member without CeyPass may only connect it */
+  private checkCeyPassRequired(
+    context: ExecutionContext,
+    user: RequestWithUser['user'],
+  ): void {
+    if (
+      !isCeyPassRequired() ||
+      user.sessionKind !== 'miniapp' ||
+      user.ceypassLinked
+    ) {
+      return;
+    }
+    const allowed = this.reflector.getAllAndOverride<boolean>(
+      ALLOW_WITHOUT_CEYPASS,
+      [context.getHandler(), context.getClass()],
+    );
+    if (!allowed) throw ceypassRequired();
   }
 
   private async authenticate(

@@ -27,6 +27,8 @@ export type LoginErrorCode =
   | 'rate_limited'
   // Sign in with CeyPass (ceypass-oidc.service.ts)
   | 'missing_link_id'
+  /** CeyPass answered an OAuth error other than access_denied (our setup) */
+  | 'ceypass_unavailable'
   /** Connecting CeyPass: that CeyPass account is another member's */
   | 'ceypass_in_use'
   /** Connecting CeyPass: this member already has another CeyPass account */

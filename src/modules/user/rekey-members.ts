@@ -36,6 +36,9 @@ interface MemberRow {
 export async function membersToRekey(knex: Knex): Promise<string[]> {
   const rows = await knex('user')
     .whereRaw(`id ~ '^[1-9][0-9]{0,15}$'`)
+    // A retired member (CeyPass switchover) gave its Telegram ID away: its
+    // row stays as it is
+    .whereNull('retired_at')
     .orderBy([
       { column: 'created_at', order: 'asc' },
       { column: 'id', order: 'asc' },

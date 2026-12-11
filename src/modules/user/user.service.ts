@@ -72,6 +72,12 @@ export interface User {
   telegram_id?: string | null;
   /** Their CeyPass link (`lnk_...`), from their first Sign in with CeyPass */
   ceypass_link_id?: string | null;
+  /** Folded into another member (CeyPass switchover): can't sign in */
+  retired_at?: Date | null;
+  /** The member they were folded into */
+  retired_into?: string | null;
+  /** 'pending': the app asks this CeyPass member whether they use Telegram */
+  telegram_question?: string | null;
 }
 
 export interface TelegramProfile {
@@ -133,9 +139,12 @@ export class UserService {
     return (
       this.knexService
         .knex<User>('user')
-        .where('telegram_id', telegramId)
-        .orWhere((q) => {
-          void q.where('id', telegramId).whereNull('telegram_id');
+        // A retired member (folded into another one) is never found
+        .whereNull('retired_at')
+        .where((w) => {
+          void w.where('telegram_id', telegramId).orWhere((q) => {
+            void q.where('id', telegramId).whereNull('telegram_id');
+          });
         })
         // Both can't match two rows (telegram_id is unique, and a row whose id
         // is a Telegram ID has that telegram_id or none); prefer the column
@@ -199,7 +208,7 @@ export class UserService {
       await knex('user')
         .where('id', member.id)
         .whereNull('telegram_id')
-        .update({ telegram_id: profile.id });
+        .update({ telegram_id: profile.id, telegram_question: null });
     }
     return (await this.getUserById(member.id)) ?? member;
   }
@@ -209,7 +218,47 @@ export class UserService {
     return this.knexService
       .knex<User>('user')
       .where('ceypass_link_id', linkId)
+      .whereNull('retired_at')
       .first();
+  }
+
+  /**
+   * "Telegram added to a web member": a member who joined with Sign in with
+   * CeyPass opened the Mini App, and CeyPass says it's them. Saves their
+   * Telegram ID (and Telegram username) on that member, only if they have
+   * none; their `user.id` (their app account ID) stays. False when it
+   * couldn't (they got one meanwhile, or the Telegram ID is someone else's).
+   */
+  async attachTelegram(
+    memberId: string,
+    profile: TelegramProfile,
+  ): Promise<boolean> {
+    try {
+      const updated = await this.knexService
+        .knex('user')
+        .where('id', memberId)
+        .whereNull('telegram_id')
+        .whereNull('retired_at')
+        .update({
+          telegram_id: profile.id,
+          tg_username: cleanTgUsername(profile.tg_username),
+          // They have Telegram now: nothing to ask
+          telegram_question: null,
+        });
+      return updated === 1;
+    } catch (error) {
+      if ((error as { code?: string })?.code === '23505') return false;
+      throw error;
+    }
+  }
+
+  /** The member answered the "do you use Telegram?" question (either way) */
+  async answerTelegramQuestion(memberId: string): Promise<void> {
+    await this.knexService
+      .knex('user')
+      .where('id', memberId)
+      .whereNotNull('telegram_question')
+      .update({ telegram_question: null });
   }
 
   /**
@@ -229,6 +278,8 @@ export class UserService {
         id: accountId,
         account_id: accountId,
         ceypass_link_id: profile.linkId,
+        // The app asks whether they also use Telegram (GET /user/me)
+        telegram_question: 'pending',
         first_name:
           profile.name?.trim().slice(0, 100) || 'Bitcoin Deepa member',
       })

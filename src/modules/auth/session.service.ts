@@ -35,6 +35,8 @@ export interface SessionUser extends JwtPayload {
    * passkeys can't run (Telegram's webview).
    */
   locked: boolean;
+  /** The member has connected CeyPass (`user.ceypass_link_id`): the CEYPASS_REQUIRED gate */
+  ceypassLinked: boolean;
 }
 
 /** How long an unlocked web session may move money before unlocking again */
@@ -74,6 +76,7 @@ interface SessionRow {
   tg_username: string | null;
   unlocked_at: Date | null;
   has_passkey: boolean;
+  ceypass_link_id: string | null;
 }
 
 export const hashToken = (token: string): Buffer =>
@@ -137,11 +140,24 @@ export class SessionService {
       .join('user as u', 'u.id', 's.user_id')
       .where('s.token_hash', hashToken(token))
       .whereNull('s.revoked_at')
+      // A retired member (folded into another one) is signed out everywhere
+      .whereNull('u.retired_at')
       .where('s.idle_expires_at', '>', now)
       .where('s.absolute_expires_at', '>', now)
-      .first<
-        SessionRow | undefined
-      >('s.id', 's.user_id', 's.kind', 's.last_seen_at', 's.absolute_expires_at', 'u.username', 'u.tg_username', 's.unlocked_at', this.knex.raw('exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey'));
+      .first<SessionRow | undefined>(
+        's.id',
+        's.user_id',
+        's.kind',
+        's.last_seen_at',
+        's.absolute_expires_at',
+        'u.username',
+        'u.tg_username',
+        'u.ceypass_link_id',
+        's.unlocked_at',
+        this.knex.raw(
+          'exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey',
+        ),
+      );
     if (!row) return null;
 
     const policy = SESSION_POLICY[row.kind];
@@ -176,6 +192,7 @@ export class SessionService {
         row.unlocked_at,
         now.getTime(),
       ),
+      ceypassLinked: !!row.ceypass_link_id,
     };
   }
 
@@ -196,12 +213,14 @@ export class SessionService {
   /** Whether the member's session `sessionId` is still live (not revoked or expired) */
   async isLive(sessionId: string, userId: string): Promise<boolean> {
     const now = new Date();
-    const row = await this.knex('user_session')
-      .where({ id: sessionId, user_id: userId })
-      .whereNull('revoked_at')
-      .where('idle_expires_at', '>', now)
-      .where('absolute_expires_at', '>', now)
-      .first<{ id: string } | undefined>('id');
+    const row = await this.knex('user_session as s')
+      .join('user as u', 'u.id', 's.user_id')
+      .where({ 's.id': sessionId, 's.user_id': userId })
+      .whereNull('u.retired_at')
+      .whereNull('s.revoked_at')
+      .where('s.idle_expires_at', '>', now)
+      .where('s.absolute_expires_at', '>', now)
+      .first<{ id: string } | undefined>('s.id');
     return !!row;
   }
 

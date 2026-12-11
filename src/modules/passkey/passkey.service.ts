@@ -525,6 +525,12 @@ export class PasskeyService {
     // A passkey we don't know (removed, or another site's)
     if (!row) throw this.notVerified();
     await this.checkAssertion(row, rp, attempt.challenge, response);
+    // A member folded into another one (CeyPass switchover) can't sign in
+    const member = await this.knex('user')
+      .where({ id: row.user_id })
+      .whereNull('retired_at')
+      .first<{ id: string } | undefined>('id');
+    if (!member) throw this.notVerified();
     this.logger.log(`Passkey login for user ${row.user_id}`);
     return row.user_id;
   }
