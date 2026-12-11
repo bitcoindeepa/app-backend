@@ -8,6 +8,7 @@ import {
 } from './support/test-app';
 import { signInAdmin } from './support/admin-session';
 import { asAdmin, asUser } from './support/bank-account-helpers';
+import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 
 const CEYPASS = 'https://pass.example.test';
 const WEBHOOK_SECRET = 'whsec_test_0123456789';
@@ -357,10 +358,24 @@ describe('Bank accounts through CeyPass (e2e)', () => {
       },
     ];
     answers['GET /v1/kyc'] = [kyc, kyc];
+    const logAlert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined);
     await webhook().expect(200);
     const [row] = await rows();
-    expect(row).toMatchObject({ status: 'PENDING_REVIEW', approving_at: null });
+    // Rejected here once: the member is told, later syncs leave it alone
+    expect(row).toMatchObject({
+      status: 'REJECTED',
+      reviewed_by: 'bitcoindeepa',
+      approving_at: null,
+    });
     expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+    expect(logAlert).toHaveBeenCalledTimes(1);
+    answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount({ status: 'VERIFIED' })),
+    ];
+    await webhook().expect(200);
+    expect(logAlert).toHaveBeenCalledTimes(1);
   });
 
   it("refuses an account whose holder isn't the person on the member's verified ID", async () => {
@@ -380,14 +395,33 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     expect(res.body.code).toBe('holder_name_mismatch');
     expect(await rows()).toHaveLength(0);
 
-    // Submitted through us and verified on CeyPass: left pending, not used
+    // Submitted through us and verified on CeyPass: rejected here once, not used
+    const logAlert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined);
     answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount({ status: 'VERIFIED' })),
       list(ceypassAccount({ status: 'VERIFIED' })),
     ];
     await webhook().expect(200);
     const [row] = await rows();
-    expect(row.status).toBe('PENDING_REVIEW');
+    expect(row).toMatchObject({
+      status: 'REJECTED',
+      reviewed_by: 'bitcoindeepa',
+    });
+    expect(row.rejection_reason).toMatch(/verified ID/);
     expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+    await webhook().expect(200);
+    expect(logAlert).toHaveBeenCalledTimes(1);
+
+    // Removed by the member: the next sync doesn't bring it back
+    await asUser(ctx, USER).delete(`/bank-accounts/${row.id}`).expect(204);
+    answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount({ status: 'VERIFIED' })),
+    ];
+    await webhook().expect(200);
+    expect(await rows()).toHaveLength(1);
+    expect(logAlert).toHaveBeenCalledTimes(1);
   });
 
   it('refuses an account CeyPass has not verified', async () => {

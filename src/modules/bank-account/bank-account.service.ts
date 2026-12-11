@@ -600,11 +600,16 @@ export class BankAccountService implements OnModuleInit {
       .where({ user_id: userId, is_active: true })
       .whereNotNull('ceypass_bank_account_id');
     // Also the ones the member removed here: they stay removed (a removed
-    // account they want back is used again from ceypass-options)
+    // account they want back is used again from ceypass-options), and so do
+    // ones we refused (CeyPass still says VERIFIED: it would fail again)
     const removed = await this.knex<BankAccountRow>('user_bank_account')
       .where({ user_id: userId, is_active: false })
       .whereNotNull('ceypass_bank_account_id')
-      .whereNot('status', BankAccountStatus.REJECTED)
+      .where((q) => {
+        void q
+          .whereNot('status', BankAccountStatus.REJECTED)
+          .orWhere('reviewed_by', 'bitcoindeepa');
+      })
       .pluck('ceypass_bank_account_id');
     const known = new Set([
       ...rows.map((r) => r.ceypass_bank_account_id),
@@ -639,16 +644,13 @@ export class BankAccountService implements OnModuleInit {
         try {
           await this.verifyFromCeyPass(row.id, linkId);
         } catch (error) {
-          // Ours to fix (KYC, originator, another approve): alerted, not retried
-          if (error instanceof ConflictException) continue;
-          if (error instanceof UnprocessableEntityException) {
-            await this.telegramLogger.logAlert(
-              'Bank account',
-              `A bank account CeyPass verified wasn't used here: ${errorMessage(error)}`,
-              { level: 'stopped', fields: [userField(userId)] },
-            );
+          // Ours to fix (KYC, originator, another approve), or refused and
+          // rejected here with one alert: not retried
+          if (
+            error instanceof ConflictException ||
+            error instanceof UnprocessableEntityException
+          )
             continue;
-          }
           throw error;
         }
       }
@@ -735,7 +737,20 @@ export class BankAccountService implements OnModuleInit {
     const row = await this.knex<BankAccountRow>('user_bank_account')
       .where({ id })
       .first();
-    if (row) await this.assertHolderIsMember(row.user_id, row.account_name);
+    if (row) {
+      try {
+        await this.assertHolderIsMember(row.user_id, row.account_name);
+      } catch (error) {
+        if (error instanceof UnprocessableEntityException) {
+          await this.refuseCeyPassAccount(
+            row,
+            "The name on this account doesn't match your verified ID.",
+            "A bank account CeyPass verified wasn't used here: the holder name doesn't match the member's verified ID.",
+          );
+        }
+        throw error;
+      }
+    }
     const claim = await this.claimApproval(id, 'ceypass');
     let detail: { bankCode: number; accountNumber: string };
     try {
@@ -754,16 +769,10 @@ export class BankAccountService implements OnModuleInit {
       lastFour(detail.accountNumber) !== claim.account.account_number
     ) {
       await this.releaseApprovalClaim(id, claim.claimedAt);
-      await this.telegramLogger.logAlert(
-        'Bank account',
+      await this.refuseCeyPassAccount(
+        claim.account,
+        "We couldn't check this account. Please contact support.",
         "CeyPass's payout detail doesn't match the account it verified, so it wasn't registered with CeyPay.",
-        {
-          level: 'stopped',
-          fields: [
-            userField(claim.account.user_id),
-            ['CeyPass account', claim.account.ceypass_bank_account_id!, 'code'],
-          ],
-        },
       );
       throw new ConflictException(
         "We couldn't check this bank account. Please contact support.",
@@ -772,10 +781,32 @@ export class BankAccountService implements OnModuleInit {
     return this.registerAndVerify(claim, 'ceypass', detail.accountNumber);
   }
 
+  /**
+   * CeyPass verified it but we can't use it: rejected here with the reason
+   * (the member is told, and later syncs skip it), and one alert. An account
+   * already decided isn't alerted again.
+   */
+  private async refuseCeyPassAccount(
+    row: BankAccountRow,
+    reason: string,
+    alert: string,
+  ): Promise<void> {
+    if (!(await this.rejectFromCeyPass(row, reason, 'bitcoindeepa'))) return;
+    await this.telegramLogger.logAlert('Bank account', alert, {
+      level: 'stopped',
+      fields: [
+        userField(row.user_id),
+        ['CeyPass account', row.ceypass_bank_account_id!, 'code'],
+      ],
+    });
+  }
+
+  /** True when this call rejected it. */
   private async rejectFromCeyPass(
     row: BankAccountRow,
     reason: string | null,
-  ): Promise<void> {
+    reviewer = 'ceypass',
+  ): Promise<boolean> {
     const text = reason ?? 'Not approved';
     const updated = await this.knex('user_bank_account')
       .where({
@@ -787,16 +818,17 @@ export class BankAccountService implements OnModuleInit {
       .update({
         status: BankAccountStatus.REJECTED,
         rejection_reason: text,
-        reviewed_by: 'ceypass',
+        reviewed_by: reviewer,
         reviewed_at: this.knex.fn.now(),
       });
-    if (updated === 0) return;
+    if (updated === 0) return false;
     await this.telegramLogger.notifyUser(
       row.user_id,
       `❌ <b>Bank account not approved</b>\n` +
         `${escapeHtml(row.bank_name)} ${maskAccountNumber(row.account_number)}: ${escapeHtml(text)}\n` +
         `You can add another account.`,
     );
+    return true;
   }
 
   /** Removed on CeyPass: retired here, unless a sale on it is still in flight. */
