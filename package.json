@@ -25,6 +25,7 @@
     "backfill:kyc-names": "ts-node src/scripts/backfill-kyc-names.ts",
     "backfill:ceypay-originators": "ts-node src/scripts/backfill-ceypay-originators.ts",
     "rekey:members": "ts-node src/scripts/rekey-members.ts",
+    "ceypass:push-imports": "ts-node src/scripts/ceypass-push-imports.ts",
     "db:reset": "npm run migrate:rollback && npm run migrate && npm run seed",
     "admin:create": "ts-node src/scripts/create-admin.ts",
     "mcp:client:create": "ts-node src/scripts/create-mcp-client.ts",

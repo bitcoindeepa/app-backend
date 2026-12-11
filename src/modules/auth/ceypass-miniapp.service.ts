@@ -102,7 +102,7 @@ export class CeyPassMiniAppService {
     const user = await this.userService.getUserOrThrow(userId);
     // Linked already (here, or on CeyPass's pages): nothing to ask
     if (user.ceypass_link_id) {
-      // A claim that never got an answer is tried again (hourly)
+      // A push that never got a final answer is tried again (hourly)
       void this.ceypassImport.retryPending(userId);
       return { status: 'connected' };
     }
@@ -116,8 +116,8 @@ export class CeyPassMiniAppService {
       this.logger.log(`CeyPass linked to user ${userId} at Mini App launch`);
       // Like a connect: every new way to sign in is told to the member
       void this.telegramLogger.notifyUser(userId, CONNECTED_DM);
-      // What CeyPass imported from us for this member (never blocks)
-      void this.ceypassImport.claim(signIn.linkId, userId);
+      // Push what we verified for this member to CeyPass (never blocks)
+      void this.ceypassImport.push(userId);
       return { status: 'connected' };
     }
     if (linked === 'in_use') {
@@ -127,7 +127,7 @@ export class CeyPassMiniAppService {
         switched.kind === 'moved_to_web'
       ) {
         void this.telegramLogger.notifyUser(switched.memberId, CONNECTED_DM);
-        void this.ceypassImport.claim(signIn.linkId, switched.memberId);
+        void this.ceypassImport.push(switched.memberId);
         return switched.kind === 'moved_to_web'
           ? { status: 'connected', switchedTo: switched.memberId }
           : { status: 'connected' };

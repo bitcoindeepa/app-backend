@@ -44,8 +44,8 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
   /** CeyPass's next answers to POST /v1/auth/telegram */
   let answers: Answer[];
   let ceypassCalls: number;
-  /** What was sent to POST /v1/import/claim */
-  let claims: Record<string, string>[];
+  /** What was sent to POST /v1/import/kyc */
+  let pushes: Record<string, string>[];
 
   const signedIn = () => ({
     body: { status: 'signed_in', link_id: LINK, scopes: SCOPES },
@@ -122,6 +122,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       'CEYPASS_CLIENT_ID',
       'CEYPASS_API_KEY',
       'CEYPASS_SCOPE',
+      'CEYPASS_DIDIT_APP_ID',
       'APP_URL',
     ]) {
       env[key] = process.env[key];
@@ -129,6 +130,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     process.env.CEYPASS_URL = CEYPASS;
     process.env.CEYPASS_CLIENT_ID = 'bd-client';
     process.env.CEYPASS_API_KEY = `${KEY_ID}.sk_live_test-secret`;
+    process.env.CEYPASS_DIDIT_APP_ID = '6f1c9b1e-6a62-4a55-9d1e-3f1d2a6b7c80';
     delete process.env.CEYPASS_SCOPE;
     process.env.APP_URL = APP;
     jest
@@ -137,17 +139,17 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
 
     answers = [];
     ceypassCalls = 0;
-    claims = [];
+    pushes = [];
     const realFetch = global.fetch;
     jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input instanceof Request ? input.url : input);
       if (!url.startsWith(CEYPASS)) return realFetch(input, init);
-      if (url === `${CEYPASS}/v1/import/claim`) {
-        claims.push(JSON.parse(init?.body as string) as Record<string, string>);
-        return new Response(
-          JSON.stringify({ claimed: false, kyc: false, bank_accounts: [] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+      if (url === `${CEYPASS}/v1/import/kyc`) {
+        pushes.push(JSON.parse(init?.body as string) as Record<string, string>);
+        return new Response(JSON.stringify({ kyc: 'attached' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
       expect(url).toBe(`${CEYPASS}/v1/auth/telegram`);
       ceypassCalls++;
@@ -360,8 +362,13 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       ).toEqual(['cred-tg']);
       expect(res.user.telegram_id).toBe(USER);
       expect((await member(USER)).ceypass_link_id).toBe(LINK);
-      // CeyPass attaches what it imported from us for the member kept
-      expect(claims).toEqual([{ link_id: LINK, member_id: USER }]);
+      // The member kept gets their Didit KYC pushed to CeyPass
+      for (let i = 0; i < 50 && pushes.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(pushes).toEqual([
+        { link_id: LINK, share_token: 'didit.share.token' },
+      ]);
       const retired = await member(web.id);
       expect(retired.ceypass_link_id).toBeNull();
       expect(retired.retired_at).not.toBeNull();

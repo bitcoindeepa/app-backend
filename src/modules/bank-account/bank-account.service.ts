@@ -114,8 +114,13 @@ export interface BankAccountRow {
   name_match_score: string | null;
   /** Null for an account added on CeyPass (CeyPass keeps its statement) */
   statement_key: string | null;
-  /** The account on CeyPass; then `account_number` holds only its last 4 digits */
+  /**
+   * The account on CeyPass; then `account_number` holds only its last 4
+   * digits, unless we verified it here and pushed it (`ceypass_import`)
+   */
   ceypass_bank_account_id: string | null;
+  /** CeyPass's answer when we pushed this account (ceypass-import.ts) */
+  ceypass_import?: string | null;
   rejection_reason: string | null;
   reviewed_by: string | null;
   reviewed_at: Date | null;
@@ -635,7 +640,9 @@ export class BankAccountService implements OnModuleInit {
     for (const row of rows) {
       const account = byId.get(row.ceypass_bank_account_id!);
       if (!account) {
-        await this.retireGone(row);
+        // One we verified here and pushed stays ours: CeyPass dropping
+        // (or not listing) its copy doesn't take the payout account away
+        if (!row.ceypass_import) await this.retireGone(row);
       } else if (row.status !== BankAccountStatus.PENDING_REVIEW) {
         continue;
       } else if (account.status === 'REJECTED') {

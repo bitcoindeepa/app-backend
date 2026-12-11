@@ -83,6 +83,34 @@ export class R2StorageService {
     );
   }
 
+  /**
+   * The object's bytes (a private file sent on to CeyPass, never stored
+   * elsewhere), or null when it doesn't exist. Refuses one over `maxBytes`
+   * without reading it (`tooLarge`).
+   */
+  async getObject(
+    key: string,
+    maxBytes: number,
+  ): Promise<
+    | { body: Buffer; contentType: string | undefined }
+    | { tooLarge: true }
+    | null
+  > {
+    const found = await this.head(key);
+    if (!found) return null;
+    if (found.size > maxBytes) return { tooLarge: true };
+    const res = await this.s3().send(
+      new GetObjectCommand({ Bucket: this.bucket, Key: key }),
+    );
+    const bytes = await res.Body?.transformToByteArray();
+    if (!bytes) return null;
+    if (bytes.byteLength > maxBytes) return { tooLarge: true };
+    return {
+      body: Buffer.from(bytes),
+      contentType: res.ContentType ?? found.contentType,
+    };
+  }
+
   /** null when the object doesn't exist. */
   async head(key: string): Promise<StoredObject | null> {
     try {

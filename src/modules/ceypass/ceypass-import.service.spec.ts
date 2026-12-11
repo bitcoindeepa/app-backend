@@ -1,79 +1,105 @@
-import { CeyPassApiError, type CeyPassApiService } from './ceypass-api.service';
+import type { CeyPassApiService } from './ceypass-api.service';
 import { CeyPassImportService } from './ceypass-import.service';
+import { pushImports } from './ceypass-import';
 import type { KnexService } from '../knex/knex.service';
 import type { RedisService } from '../redis/redis.service';
+import type { DiditService } from '../didit/didit.service';
+import type { R2StorageService } from '../storage/r2-storage.service';
+import type { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+
+jest.mock('./ceypass-import', () => ({ pushImports: jest.fn() }));
+const push = pushImports as jest.MockedFunction<typeof pushImports>;
 
 describe('CeyPassImportService', () => {
-  const setup = (opts: { enabled?: boolean; due?: boolean } = {}) => {
-    const api = {
-      isEnabled: jest.fn().mockReturnValue(opts.enabled ?? true),
-      claimImport: jest
-        .fn()
-        .mockResolvedValue({ claimed: true, kyc: true, bankAccounts: 1 }),
-    };
-    const update = jest.fn().mockResolvedValue(1);
-    const first = jest
-      .fn()
-      .mockResolvedValue({ ceypass_link_id: 'lnk_AbCdEfGhIjKl' });
-    const query: Record<string, jest.Mock> = {};
-    for (const m of ['where', 'whereNotNull', 'whereNull']) {
-      query[m] = jest.fn(() => query);
-    }
-    query.update = update;
-    query.first = first;
-    const knex = { knex: jest.fn(() => query) };
+  const setup = (
+    opts: { enabled?: boolean; due?: boolean; alertDue?: boolean } = {},
+  ) => {
+    push.mockReset().mockResolvedValue({
+      kyc: 'attached',
+      banks: [],
+      retryLater: false,
+      notices: [],
+    });
+    const api = { isEnabled: jest.fn().mockReturnValue(opts.enabled ?? true) };
     const redis = {
-      setIfAbsent: jest.fn().mockResolvedValue(opts.due ?? true),
+      setIfAbsent: jest.fn((key: string) =>
+        Promise.resolve(
+          key.startsWith('dca:alert:')
+            ? (opts.alertDue ?? true)
+            : (opts.due ?? true),
+        ),
+      ),
     };
+    const telegramLogger = { logAlert: jest.fn().mockResolvedValue(undefined) };
     const service = new CeyPassImportService(
       api as unknown as CeyPassApiService,
-      knex as unknown as KnexService,
+      { knex: {} } as unknown as KnexService,
       redis as unknown as RedisService,
+      {} as DiditService,
+      {} as R2StorageService,
+      telegramLogger as unknown as TelegramLoggerService,
     );
-    return { service, api, update, first, redis };
+    return { service, redis, telegramLogger };
   };
 
-  it('claims and records the answer', async () => {
-    const { service, api, update } = setup();
-    await service.claim('lnk_AbCdEfGhIjKl', 'm1');
-    expect(api.claimImport).toHaveBeenCalledWith('lnk_AbCdEfGhIjKl', 'm1');
-    expect(update).toHaveBeenCalledWith({
-      ceypass_import_claimed_at: expect.any(Date),
-    });
-  });
-
-  it('never throws, and records nothing, when CeyPass fails', async () => {
-    const { service, api, update } = setup();
-    api.claimImport.mockRejectedValue(new CeyPassApiError(0, 'timeout', 'x'));
-    await expect(service.claim('lnk_x', 'm1')).resolves.toBeUndefined();
-    expect(update).not.toHaveBeenCalled();
-  });
-
-  it('does nothing while the CeyPass API is off', async () => {
-    const { service, api, redis } = setup({ enabled: false });
-    await service.claim('lnk_x', 'm1');
-    await service.retryPending('m1');
-    expect(api.claimImport).not.toHaveBeenCalled();
-    expect(redis.setIfAbsent).not.toHaveBeenCalled();
-  });
-
-  it('retries a pending member at most hourly', async () => {
-    const { service, api, redis } = setup({ due: false });
-    await service.retryPending('m1');
-    expect(api.claimImport).not.toHaveBeenCalled();
-    redis.setIfAbsent.mockResolvedValue(true);
-    await service.retryPending('m1');
+  it('pushes at connect and starts the retry hour', async () => {
+    const { service, redis } = setup();
+    await service.push('m1');
+    expect(push).toHaveBeenCalledWith(expect.anything(), 'm1');
     expect(redis.setIfAbsent).toHaveBeenCalledWith(
-      'dca:ceypass-import-claim:m1',
+      'dca:ceypass-import-push:m1',
       3600,
     );
-    expect(api.claimImport).toHaveBeenCalledWith('lnk_AbCdEfGhIjKl', 'm1');
   });
 
-  it('does not retry a member with nothing pending', async () => {
-    const { service, api, first } = setup();
-    first.mockResolvedValue(undefined);
+  it('does nothing while CeyPass is off', async () => {
+    const { service } = setup({ enabled: false });
+    await service.push('m1');
     await service.retryPending('m1');
-    expect(api.claimImport).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it('retries at most hourly', async () => {
+    const { service } = setup({ due: false });
+    await service.retryPending('m1');
+    expect(push).not.toHaveBeenCalled();
+
+    const due = setup();
+    await due.service.retryPending('m1');
+    expect(push).toHaveBeenCalledWith(expect.anything(), 'm1');
+  });
+
+  it('never throws (our DB failing, Redis failing)', async () => {
+    const { service, redis } = setup();
+    push.mockRejectedValue(new Error('db down'));
+    await expect(service.push('m1')).resolves.toBeUndefined();
+    redis.setIfAbsent.mockRejectedValue(new Error('redis down'));
+    await expect(service.retryPending('m1')).resolves.toBeUndefined();
+  });
+
+  it('alerts a conflict, at most hourly per kind', async () => {
+    const { service, telegramLogger } = setup();
+    push.mockResolvedValue({
+      kyc: 'conflict',
+      banks: [],
+      retryLater: false,
+      notices: [{ code: 'kyc_conflict', message: 'conflict' }],
+    });
+    await service.push('m1');
+    expect(telegramLogger.logAlert).toHaveBeenCalledWith(
+      'CeyPass',
+      expect.stringContaining('conflict'),
+      expect.objectContaining({ level: 'stopped' }),
+    );
+
+    const quiet = setup({ alertDue: false });
+    push.mockResolvedValue({
+      kyc: 'conflict',
+      banks: [],
+      retryLater: false,
+      notices: [{ code: 'kyc_conflict', message: 'conflict' }],
+    });
+    await quiet.service.push('m2');
+    expect(quiet.telegramLogger.logAlert).not.toHaveBeenCalled();
   });
 });
