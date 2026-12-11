@@ -2,6 +2,7 @@ import type { KnexService } from '../knex/knex.service';
 import { TelegramLoggerService, userField } from './telegram-logger.service';
 import {
   UserIdentityService,
+  uidTag,
   userBlockHtml,
   userLabel,
 } from './user-identity.service';
@@ -123,6 +124,18 @@ describe('user formatting', () => {
     );
     expect(userLabel({ id: '5', telegram: null, app: null })).toBe(
       'Telegram: no username · App user: not set · #UID5',
+    );
+  });
+
+  it('drops a UUID\'s hyphens from #UID (Telegram hashtags end at "-")', () => {
+    const id = '3f2a9c1e-7b4d-5e6f-8a9b-0c1d2e3f4a5b';
+    expect(uidTag(id)).toBe('#UID3f2a9c1e7b4d5e6f8a9b0c1d2e3f4a5b');
+    expect(uidTag('6622984009')).toBe('#UID6622984009');
+    expect(userBlockHtml({ id, telegram: null, app: null })).toContain(
+      'User ID: <b>#UID3f2a9c1e7b4d5e6f8a9b0c1d2e3f4a5b</b>',
+    );
+    expect(userLabel({ id, telegram: null, app: null })).toBe(
+      'Telegram: no username · App user: not set · #UID3f2a9c1e7b4d5e6f8a9b0c1d2e3f4a5b',
     );
   });
 

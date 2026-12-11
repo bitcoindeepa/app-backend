@@ -18,7 +18,7 @@ import {
   salesInReviewQuery,
   stoppedSettlementsQuery,
 } from './review-queues';
-import { userLabel } from '../telegram-logger/user-identity.service';
+import { uidTag, userLabel } from '../telegram-logger/user-identity.service';
 
 /** How often the reminder goes out while anything is waiting */
 export const REMINDER_INTERVAL_HOURS = 3;
@@ -327,7 +327,7 @@ export class ReviewReminderService {
     );
     return (id) => {
       const identity = id ? found.get(id) : undefined;
-      return identity ? userLabel(identity) : `#UID${id ?? '?'}`;
+      return identity ? userLabel(identity) : uidTag(id ?? '?');
     };
   }
 
