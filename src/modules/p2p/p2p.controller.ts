@@ -22,6 +22,7 @@ import { P2pEnabledGuard } from '../../common/p2p-enabled';
 import { P2pResolveDto, P2pSendDto } from './dto/p2p.dto';
 import { P2pService, type P2pResult } from './p2p.service';
 import { TransferIdPipe } from './transfer-id.pipe';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 
 /**
  * Send sats from the user's own bot wallet to another bot user (relayed to
@@ -36,6 +37,7 @@ export class P2pController {
   constructor(private readonly p2p: P2pService) {}
 
   @Get('me')
+  @AllowWithoutCeyPass()
   async me(
     @CurrentUser() user: JwtPayload,
     @Res({ passthrough: true }) res: Response,

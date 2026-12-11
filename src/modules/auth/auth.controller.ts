@@ -772,11 +772,18 @@ export class AuthController {
       );
       return { walletLinked: true, canMessage: null };
     } catch (error) {
-      // 409 telegram_wallet_busy, sender_not_allowed, an older bot's 404...:
-      // the next launch tries again
-      this.logger.warn(
-        `Login for ${memberId}: bot wallet join failed, tried again next launch (${describeHttpError(error)})`,
-      );
+      // 409 telegram_wallet_busy, sender_not_allowed, an older bot's 404, no
+      // answer...: the next launch tries again. Every launch of such a member
+      // fails the same way until it's fixed, so each reason is a warning at
+      // most hourly (Redis; every time without it), else debug.
+      const reason = describeHttpError(error);
+      const message = `Login for ${memberId}: bot wallet join failed, tried again next launch (${reason})`;
+      const key = `dca:warn:wallet-join:${reason.replace(/[^\w-]+/g, '_').slice(0, 80)}`;
+      if (await this.redis.setIfAbsent(key, 60 * 60)) {
+        this.logger.warn(`${message} (this reason logged at most hourly)`);
+      } else {
+        this.logger.debug(message);
+      }
       return { walletLinked: false, canMessage: null };
     }
   }

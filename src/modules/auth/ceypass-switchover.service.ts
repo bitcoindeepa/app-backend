@@ -43,6 +43,9 @@ const KYC_NOT_STARTED = ['NOT_STARTED'];
  *   next Mini App login, which has the initData it needs)
  * - both empty → like the first (keep the Telegram member)
  * - both hold data → conflict, unchanged
+ * The retired member's app @username moves to the one kept when they have
+ * none (else it's cleared, so it's free again) and its passkeys are deleted,
+ * in the same transaction.
  *
  * "Empty" = no subscription, transaction, buy_order, sell_order or
  * user_bank_account rows, KYC not started, and a bot wallet balance of 0. A
@@ -138,6 +141,20 @@ export class CeyPassSwitchoverService {
             telegram_question: null,
           });
       }
+      // The app @username is unique: the retired member's goes to the one
+      // kept when they have none, else it's freed. Cleared first, so the
+      // unique index never sees it twice.
+      const keeping = keepTelegram ? lt : lw;
+      if (retiring.username) {
+        await trx('user').where('id', retiring.id).update({ username: null });
+        if (!keeping.username) {
+          await trx('user')
+            .where('id', keeping.id)
+            .update({ username: retiring.username });
+        }
+      }
+      // Its passkeys could still sign in to nothing: removed
+      await trx('user_passkey').where('user_id', retiring.id).del();
       // The retired member is signed out everywhere
       await trx('user_session')
         .where('user_id', retiring.id)
