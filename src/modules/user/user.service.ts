@@ -55,6 +55,7 @@ export interface User {
   country: string | null;
   kyc_status?: KycStatusType;
   kyc_session_id?: string;
+  kyc_provider?: 'didit' | 'ceypass' | null;
   kyc_verified_at?: Date;
   kyc_rejection_reason?: string;
   /** Name Didit verified from the ID (first/last_name are the Telegram name) */
@@ -98,6 +99,8 @@ export type UserWithCompleteProfile = User & ProfileDetails;
 export interface KycStatusUpdate {
   kyc_status: KycStatusType;
   kyc_verified_at?: Date | null;
+  /** Who runs their KYC; Didit writes 'didit' */
+  kyc_provider?: 'didit' | 'ceypass';
   kyc_rejection_reason?: string | null;
   kyc_full_name?: string | null;
 }
@@ -355,6 +358,7 @@ export class UserService {
     await this.knexService.knex('user').where('id', userId).update({
       kyc_session_id: sessionId,
       kyc_status: KycStatus.IN_PROGRESS,
+      kyc_provider: 'didit',
     });
   }
 
@@ -406,6 +410,7 @@ export class UserService {
     await this.updateKycStatus(userId, {
       kyc_status: dbStatus,
       kyc_verified_at: approved ? new Date() : null,
+      kyc_provider: 'didit',
       kyc_rejection_reason: rejectionReason,
       kyc_full_name: approved ? (didit.verifiedName ?? null) : null,
     });

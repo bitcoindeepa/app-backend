@@ -1,3 +1,4 @@
+import { CeyPassModule } from '../ceypass/ceypass.module';
 import { Module } from '@nestjs/common';
 import { KnexModule } from '../knex/knex.module';
 import { AuthModule } from '../auth/auth.module';
@@ -22,6 +23,7 @@ import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
     UserModule,
     DiditModule,
     CeyPayModule,
+    CeyPassModule,
     StorageModule,
     TelegramLoggerModule,
   ],

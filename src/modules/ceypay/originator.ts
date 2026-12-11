@@ -1,3 +1,5 @@
+import type { CeyPassKyc } from '../ceypass/ceypass-api.service';
+
 /**
  * The originator record CeyPay keeps for each member we pay out to (its
  * aggregator `POST /v1/aggregator/user`). CeyPay must retain who the
@@ -22,7 +24,7 @@ export interface CeyPayOriginator {
   nationality: string;
   address: string;
   cddStatus: 'VERIFIED';
-  /** The Didit session, so CeyPay can ask for the KYC record */
+  /** Where the KYC record is: the Didit session, or `ceypass:<link id>` */
   cddReference: string;
 }
 
@@ -236,5 +238,58 @@ export function originatorFromDecision(
     address: address!.slice(0, 500),
     cddStatus: 'VERIFIED',
     cddReference: sessionId,
+  };
+}
+
+/**
+ * The originator record for a member whose KYC CeyPass runs, from its
+ * GET /v1/kyc (kyc.profile + kyc.document, and kyc.address; the ID number is
+ * read for this call only, never stored). The address is the ID's, else the
+ * profile's.
+ * Throws OriginatorUnavailableError naming what is missing.
+ */
+export function originatorFromCeyPass(
+  kyc: CeyPassKyc,
+  profile: ProfileAddress,
+): CeyPayOriginator {
+  if (kyc.status !== 'VERIFIED') {
+    throw new OriginatorUnavailableError(`CeyPass KYC is ${kyc.status}`);
+  }
+  if (!kyc.profile || !kyc.document) {
+    throw new OriginatorUnavailableError(
+      'the member has not allowed us to read their verified ID on CeyPass',
+    );
+  }
+  const fullName = text(kyc.profile.fullName);
+  const dateOfBirth = text(kyc.profile.dateOfBirth);
+  const nationality = alpha2(kyc.profile.nationalityCode);
+  const address = addressOf(
+    { formatted_address: kyc.address ?? null },
+    profile,
+  );
+  const missing = [
+    !fullName && 'name',
+    !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth) && 'date of birth',
+    !nationality &&
+      `nationality (${text(kyc.profile.nationalityCode) || 'none'})`,
+    !address && 'address',
+  ].filter(Boolean);
+  if (missing.length) {
+    throw new OriginatorUnavailableError(
+      `the verified ID is missing: ${missing.join(', ')}`,
+    );
+  }
+  return {
+    customerType: 'INDIVIDUAL',
+    fullName: fullName.slice(0, 255),
+    dateOfBirth,
+    ...identityDocument({
+      document_type: kyc.document.type,
+      document_number: kyc.document.number,
+    }),
+    nationality: nationality!,
+    address: address!.slice(0, 500),
+    cddStatus: 'VERIFIED',
+    cddReference: `ceypass:${kyc.linkId}`,
   };
 }

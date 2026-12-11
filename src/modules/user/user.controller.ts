@@ -11,8 +11,12 @@ import {
   ValidationPipe,
   HttpException,
   HttpStatus,
+  ConflictException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
-import { UserService } from './user.service';
+import { UserService, type User } from './user.service';
+import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
+import { CeyPassApiError } from '../ceypass/ceypass-api.service';
 import { telegramIdOf } from './member-id';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
@@ -30,6 +34,7 @@ export class UserController {
     private readonly userService: UserService,
     private readonly telegramLoggerService: TelegramLoggerService,
     private readonly diditService: DiditService,
+    private readonly ceypassKyc: CeyPassKycService,
   ) {}
 
   // Basic registration (id, first_name, last_name) happens automatically
@@ -114,9 +119,11 @@ export class UserController {
   @Post('kyc/initiate')
   @UseGuards(ConditionalAuthGuard)
   async initiateKyc(@CurrentUser() user: JwtPayload) {
-    const currentStatus = this.userService.toKycStatus(
-      await this.userService.getUserOrThrow(user.id),
-    );
+    const member = await this.userService.getUserOrThrow(user.id);
+    if (this.ceypassKyc.isEnabled()) {
+      return this.initiateCeyPassKyc(user, member);
+    }
+    const currentStatus = this.userService.toKycStatus(member);
     if (currentStatus.status === KycStatus.APPROVED) {
       throw new HttpException('KYC already verified', HttpStatus.BAD_REQUEST);
     }
@@ -180,6 +187,18 @@ export class UserController {
   @Get('kyc/status')
   @UseGuards(ConditionalAuthGuard)
   async getKycStatus(@CurrentUser() user: JwtPayload) {
+    if (this.ceypassKyc.isEnabled()) {
+      // CeyPass runs it: its session link is the member's only, never kept here
+      const member = await this.userService.getUserOrThrow(user.id);
+      if (member.ceypass_link_id) {
+        await this.ceypassKyc.refresh(member.id, member.ceypass_link_id);
+      }
+      return {
+        ...(await this.userService.getKycStatus(user.id)),
+        session_id: null,
+        url: null,
+      };
+    }
     const status = await this.userService.getKycStatus(user.id);
 
     let url: string | null = null;
@@ -195,5 +214,56 @@ export class UserController {
       ...status,
       url,
     };
+  }
+
+  /**
+   * KYC through CeyPass: the member must have connected CeyPass (409
+   * ceypass_required: the app sends them to Connect CeyPass). Resumes their
+   * unfinished CeyPass session, else starts one.
+   */
+  private async initiateCeyPassKyc(user: JwtPayload, member: User) {
+    if (!member.ceypass_link_id) {
+      throw new ConflictException({
+        code: 'ceypass_required',
+        message: 'Connect CeyPass to verify your identity.',
+      });
+    }
+    const linkId = member.ceypass_link_id;
+    const kyc = await this.ceypassKyc.sync(member.id, linkId).catch(() => null);
+    if (kyc?.status === 'VERIFIED') {
+      throw new HttpException('KYC already verified', HttpStatus.BAD_REQUEST);
+    }
+    if (kyc?.status === 'IN_REVIEW') {
+      throw new HttpException(
+        'KYC verification is under review',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    return this.telegramLoggerService.trackAction(
+      '🪪 KYC started (CeyPass)',
+      user,
+      async () => {
+        try {
+          return await this.ceypassKyc.start(member.id, linkId);
+        } catch (error) {
+          if (
+            error instanceof CeyPassApiError &&
+            error.status === 403 &&
+            error.code === 'insufficient_scope'
+          ) {
+            // Linked before KYC was asked for: connecting again asks for it
+            throw new ConflictException({
+              code: 'ceypass_consent_required',
+              message:
+                'Allow Bitcoin Deepa on CeyPass to verify your identity.',
+            });
+          }
+          throw new ServiceUnavailableException({
+            code: 'ceypass_unavailable',
+            message: 'Verification is not available right now. Try again soon.',
+          });
+        }
+      },
+    );
   }
 }

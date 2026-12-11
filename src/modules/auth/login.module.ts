@@ -4,7 +4,7 @@ import { AuthController } from './auth.controller';
 import { AuthRateLimiter } from './auth-rate-limiter';
 import { TelegramOidcService } from './telegram-oidc.service';
 import { CeyPassOidcService } from './ceypass-oidc.service';
-import { CeyPassApiService } from './ceypass-api.service';
+import { CeyPassModule } from '../ceypass/ceypass.module';
 import { CeyPassMiniAppService } from './ceypass-miniapp.service';
 import { SessionCleanupService } from './session-cleanup.service';
 import { UserModule } from '../user/user.module';
@@ -20,12 +20,12 @@ import { TelegramLoggerModule } from '../telegram-logger/telegram-logger.module'
     P2pModule,
     PasskeyModule,
     TelegramLoggerModule,
+    CeyPassModule,
   ],
   controllers: [AuthController],
   providers: [
     TelegramOidcService,
     CeyPassOidcService,
-    CeyPassApiService,
     CeyPassMiniAppService,
     AuthRateLimiter,
     SessionCleanupService,

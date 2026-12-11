@@ -161,6 +161,7 @@ describe('DiditController webhook', () => {
       expect(userService.updateKycStatus).toHaveBeenCalledWith('u1', {
         kyc_status: KycStatus.APPROVED,
         kyc_verified_at: expect.any(Date),
+        kyc_provider: 'didit',
         kyc_rejection_reason: null,
         kyc_full_name: 'Freja Nielsen',
       });

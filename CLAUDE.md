@@ -72,6 +72,7 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - CoinMarketCap (`COINMARKETCAP_API_KEY`) is display only: the wallet's `24_hr_change` (`getBitcoin24HrChange()`, cached `BTC_PRICE_CACHE_TTL`, 0 when unavailable). Never use it for a price
 
 9. **Didit KYC Module** (`src/modules/didit/`)
+   - **KYC through CeyPass** (`src/modules/ceypass/`, on with `CEYPASS_CLIENT_ID` + `CEYPASS_API_KEY`; everything below about Didit applies only while it is off): CeyPass runs the verification. `POST /user/kyc/initiate` needs `user.ceypass_link_id` (409 `ceypass_required`: connect CeyPass first; 409 `ceypass_consent_required` when they linked before KYC was asked for: connecting again shows CeyPass's consent page) and answers CeyPass's session `{ session_id, url }` (`POST /v1/kyc/session`; the URL is never stored or logged). `CeyPassKycService.sync` reads `GET /v1/kyc` and writes `kyc_status`. `user.kyc_provider` (`didit`|`ceypass`) says who runs a member's KYC: Didit writes `didit` (every member who started before has it), CeyPass's session start and any CeyPass status other than `NOT_STARTED` write `ceypass`. While it is `didit`, CeyPass's `NOT_STARTED` changes nothing (a Didit review goes on), a Didit approval is kept until CeyPass verifies them, and Didit webhooks still apply (a reviewer's decision, `Kyc Expired`); once it is `ceypass`, Didit webhooks are ignored. A Didit-approved member's CeyPay originator record and ID name come from Didit until CeyPass verifies them. An unknown CeyPass status is read as `NOT_STARTED` with a warning. It writes (VERIFIED→APPROVED, PENDING→IN_PROGRESS, IN_REVIEW, FAILED→DECLINED, NOT_STARTED), `kyc_verified_at`, `kyc_rejection_reason` and `kyc_full_name` (from `kyc.profile`, for the bank name check), so `KycVerifiedGuard` is unchanged. It runs on CeyPass's webhook `POST /ceypass/webhook` (`kyc.updated`; `x-ceypass-signature` = hex HMAC-SHA256 of `<x-ceypass-timestamp>.<raw body>` with `CEYPASS_WEBHOOK_SECRET`, ±5 min; 401 when it doesn't check out, 503 when CeyPass can't be read so it retries; other events ignored) and on `GET /user/kyc/status` (at most every 10 s per member, Redis `dca:ceypass-kyc-sync:<id>`; a failure keeps the stored status; `session_id`/`url` are null). CeyPay's originator record is built from CeyPass's `kyc.profile` + `kyc.document` + `kyc.address` (`originatorFromCeyPass`: ISO alpha-3 `nationality_code` → alpha-2 (null when CeyPass didn't read the nationality: refused as missing), the ID's address (top-level `address`, its own scope) else the profile's, `cddReference` = `ceypass:<link id>`); the ID number is read for that call only, never stored. Default `CEYPASS_SCOPE` is `openid contact kyc.status kyc.profile kyc.address kyc.document` (BitcoinDeepa's CeyPass product must be allowed `kyc.address`; the Mini App launch check wants all of them, so a member who allowed less is sent to CeyPass's consent page)
    - KYC (Know Your Customer) verification integration via Didit API
    - Verification session management and webhook handling
    - ID verification, liveness detection, face matching, and AML screening
@@ -236,7 +237,8 @@ WEBAUTHN_RP_ID=  # Optional: domain passkeys are bound to (default APP_URL's hos
 APP_COOKIE_SAME_SITE=  # dev/staging only: 'none' when the app and API are on different sites
 TELEGRAM_OIDC_CLIENT_ID=8219648988  # bot ID; required in production
 TELEGRAM_OIDC_CLIENT_SECRET=...  # BotFather > Login Widget; required in production
-CEYPASS_API_KEY=  # Optional: CeyPass server API key (ak_live_<id>.sk_live_<secret>); with CEYPASS_CLIENT_ID, links known members at Mini App launch
+CEYPASS_API_KEY=  # Optional: CeyPass server API key (ak_live_<id>.sk_live_<secret>); with CEYPASS_CLIENT_ID, links known members at Mini App launch and moves KYC to CeyPass
+CEYPASS_WEBHOOK_SECRET=  # CeyPass webhook signing secret (webhook URL BASE_URL/ceypass/webhook)
 TRUST_PROXY=1  # proxy hops (or IPs/CIDRs) in front of us, for req.ip; required in production
 LEGACY_JWT_ISSUE=true  # false = legacy JWT logins answer 410
 JWT_SECRET=your_jwt_secret_key  # Required until the legacy JWT path is removed
@@ -320,7 +322,7 @@ PORT=3000
 - `GET /auth/telegram/start`, `GET /auth/telegram/callback` - web login (OIDC redirect), sets the session cookie
 - `POST /auth/passkey/options`, `POST /auth/passkey/login { attempt_id, response }` - web sign-in with a passkey (sets the session cookie; 400 `challenge_expired` / `passkey_not_verified`, 503 `passkey_unavailable` without `APP_URL`)
 - `POST /auth/telegram/miniapp` - Mini App login: initData → session token. Both logins auto-register/refresh a minimal user row (`id`, `first_name`, `last_name`) and link the bot wallet
-- `GET /auth/ceypass` - `{ enabled }`: whether Sign in with CeyPass is on (`CEYPASS_CLIENT_ID` set); public, the app shows its buttons only then
+- `GET /auth/ceypass` - `{ enabled, kyc }`: Sign in with CeyPass is on (`CEYPASS_CLIENT_ID` set); `kyc` = verification runs on CeyPass (`CEYPASS_API_KEY` too); public, the app shows only what works
 - `GET /auth/ceypass/start?return_to=`, `GET /auth/ceypass/callback` - Sign in with CeyPass (OIDC redirect), sets the session cookie
 - `POST /auth/ceypass/connect { return_to }` → `{ url }` - connect CeyPass to the signed-in member (unlocked web session, or a Mini App session: then `url` is a one-time `GET /auth/ceypass/miniapp-start?ticket=` link to open in its webview); `DELETE /auth/ceypass` - disconnect it and end the other sessions (409 `ceypass_only_sign_in` without Telegram); `POST /auth/ceypass/admin-disconnect/:userId` - support does it (`x-admin-key`)
 - `GET /auth/me` - current user (`id`, `telegram_id` = the same member id under its old name, `account_id`, `username`) and session kind (authenticated)
@@ -357,6 +359,7 @@ PORT=3000
 
 ### KYC Verification
 - `POST /didit/webhook` - Didit webhook for KYC status updates (public)
+- `POST /ceypass/webhook` - CeyPass webhook (`kyc.updated`; public, HMAC-signed)
 
 ### Admin dashboard
 - `/api/admin-auth/*` - Better Auth endpoints (`sign-in/email`, `sign-out`, `get-session`, ...)
