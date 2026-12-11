@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { usernameUnavailableReason } from './username';
-import { accountIdForTelegramId, isTelegramId } from './member-id';
+import { accountIdForTelegramId, telegramIdOfMember } from './member-id';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { KnexService } from '../knex/knex.service';
@@ -123,46 +123,85 @@ export class UserService {
     private readonly configService: ConfigService,
   ) {}
 
-  async upsertTelegramUser(profile: TelegramProfile): Promise<void> {
+  /**
+   * The member with this Telegram ID: by `user.telegram_id`, else a row from
+   * before that column whose `user.id` is still the Telegram ID. Never by
+   * `user.id` alone: after the re-key `user.id` is the account ID.
+   */
+  async findTelegramMember(telegramId: string): Promise<User | undefined> {
+    if (!/^[1-9][0-9]{0,18}$/.test(telegramId)) return undefined;
+    return (
+      this.knexService
+        .knex<User>('user')
+        .where('telegram_id', telegramId)
+        .orWhere((q) => {
+          void q.where('id', telegramId).whereNull('telegram_id');
+        })
+        // Both can't match two rows (telegram_id is unique, and a row whose id
+        // is a Telegram ID has that telegram_id or none); prefer the column
+        .orderByRaw('(telegram_id IS NULL)')
+        .first()
+    );
+  }
+
+  /**
+   * A Telegram login: the member with this Telegram ID (their names and
+   * Telegram username refreshed), else a new one whose `user.id` is their
+   * account ID (uuidv5 of the Telegram ID, member-id.ts). Returns the member.
+   */
+  async upsertTelegramUser(profile: TelegramProfile): Promise<User> {
     const tgUsername = cleanTgUsername(profile.tg_username);
-    await this.knexService
-      .knex('user')
-      .insert({
-        id: profile.id,
-        first_name: profile.first_name,
-        last_name: profile.last_name ?? null,
-        tg_username: tgUsername,
-        account_id: accountIdForTelegramId(profile.id),
-        telegram_id: profile.id,
-      })
-      .onConflict('id')
-      .merge({
-        first_name: profile.first_name,
-        last_name: profile.last_name ?? null,
-      })
-      // Once the user completes their profile (legal name used for PayHere
-      // billing), stop overwriting it with their Telegram display name.
-      .whereNull('user.email');
+    const knex = this.knexService.knex;
+    let member = await this.findTelegramMember(profile.id);
+    if (!member) {
+      const accountId = accountIdForTelegramId(profile.id);
+      // Two first logins racing (or the previous release inserting the same
+      // person with their Telegram ID as id): the unique indexes decide, and
+      // the loser reads the winner's row below
+      await knex('user')
+        .insert({
+          id: accountId,
+          account_id: accountId,
+          telegram_id: profile.id,
+          first_name: profile.first_name,
+          last_name: profile.last_name ?? null,
+          tg_username: tgUsername,
+        })
+        .onConflict()
+        .ignore();
+      member = await this.findTelegramMember(profile.id);
+      if (!member) throw new Error('Telegram member was not created');
+      return member;
+    }
+    // Once the member completes their profile (legal name used for PayHere
+    // billing), stop overwriting it with their Telegram display name
+    if (!member.email) {
+      await knex('user')
+        .where('id', member.id)
+        .whereNull('email')
+        .update({
+          first_name: profile.first_name,
+          last_name: profile.last_name ?? null,
+        });
+    }
     // The Telegram username follows Telegram on every login, profile or not
-    // (a rename, or removing it, clears the old one). A separate statement on
-    // purpose: the insert above covers new users, but its merge() stops at
-    // the whereNull('user.email') guard, so for members with a completed
-    // profile only this one updates it. Don't fold it into the merge.
-    await this.knexService
-      .knex('user')
-      .where('id', profile.id)
+    // (a rename, or removing it, clears the old one)
+    await knex('user')
+      .where('id', member.id)
       .whereRaw('tg_username IS DISTINCT FROM ?', [tgUsername])
       .update({ tg_username: tgUsername });
-    // Members who signed up before these columns (or through the previous
-    // release while the migration ran) get them on their next login.
-    await this.knexService
-      .knex('user')
-      .where('id', profile.id)
-      .whereNull('account_id')
-      .update({
-        account_id: accountIdForTelegramId(profile.id),
-        telegram_id: profile.id,
-      });
+    // Rows written before these columns get them on their next login
+    if (!member.account_id || !member.telegram_id) {
+      await knex('user')
+        .where('id', member.id)
+        .whereNull('account_id')
+        .update({ account_id: accountIdForTelegramId(profile.id) });
+      await knex('user')
+        .where('id', member.id)
+        .whereNull('telegram_id')
+        .update({ telegram_id: profile.id });
+    }
+    return (await this.getUserById(member.id)) ?? member;
   }
 
   /** The member signed in to CeyPass with this link (CeyPass's per-app id) */
@@ -237,7 +276,7 @@ export class UserService {
   ): Promise<'disconnected' | 'not_connected' | 'only_sign_in'> {
     const user = await this.getUserOrThrow(userId);
     if (!user.ceypass_link_id) return 'not_connected';
-    if (!isTelegramId(user.id)) return 'only_sign_in';
+    if (!telegramIdOfMember(user)) return 'only_sign_in';
     const updated = await this.knexService
       .knex('user')
       .where({ id: userId, ceypass_link_id: user.ceypass_link_id })
@@ -247,7 +286,7 @@ export class UserService {
 
   /**
    * Remember the web login's OIDC `sub` (unique when set). Accounts link on
-   * the Telegram ID (user.id), so this is a record only: a clash with another
+   * the Telegram ID (user.telegram_id), so this is a record only: a clash with another
    * row is logged and ignored, never used to pick an account.
    */
   async setTelegramSub(id: string, sub: string | undefined): Promise<void> {
@@ -339,9 +378,9 @@ export class UserService {
     return user;
   }
 
-  async userExists(id: string): Promise<boolean> {
-    const user = await this.getUserById(id);
-    return !!user;
+  /** Whether someone with this Telegram ID has signed up */
+  async telegramMemberExists(telegramId: string): Promise<boolean> {
+    return !!(await this.findTelegramMember(telegramId));
   }
 
   isProfileComplete(user: User): user is UserWithCompleteProfile {

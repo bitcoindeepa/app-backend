@@ -1,4 +1,5 @@
 import * as request from 'supertest';
+import { rekeyMember } from '../src/modules/user/rekey-members';
 import {
   createTestApp,
   resetData,
@@ -349,6 +350,16 @@ describe('Sign in with CeyPass (e2e)', () => {
     ]) {
       expect((await connect(init)).body.code).toBe('miniapp_reopen_required');
     }
+  });
+
+  it("a re-keyed member's Mini App connect checks initData against their telegram_id", async () => {
+    await rekeyMember(ctx.knex, USER, { execute: true });
+    const res = await http()
+      .post('/auth/ceypass/connect')
+      .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
+      .send({ return_to: '/dashboard/profile', init_data: signedInitData() })
+      .expect(200);
+    expect(res.body.url).toContain('/auth/ceypass/miniapp-start?ticket=');
   });
 
   it('stops a Mini App connect once its session ended, and refuses a legacy JWT', async () => {

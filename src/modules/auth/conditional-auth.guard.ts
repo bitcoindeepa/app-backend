@@ -93,14 +93,20 @@ export class ConditionalAuthGuard implements CanActivate {
   ): Promise<RequestWithUser['user'] | null> {
     if (looksLikeSessionToken(token)) return this.sessions.validate(token);
     // Legacy 7-day JWT (issued before sessions); removed once they expired
+    let payload: JwtPayload;
     try {
-      const { id, username } = this.jwtService.verify<JwtPayload>(token);
-      // A legacy JWT carries the Telegram username, never the app's
-      return { id, tgUsername: username, sessionKind: 'legacy' };
+      payload = this.jwtService.verify<JwtPayload>(token);
     } catch (error) {
       this.logger.debug(`Legacy JWT rejected: ${errorMessage(error)}`);
       return null;
     }
+    // A legacy JWT carries the Telegram username, never the app's, and names
+    // the member by Telegram ID (their user.id before the re-key)
+    return {
+      id: await this.sessions.memberIdForLegacyId(payload.id),
+      tgUsername: payload.username,
+      sessionKind: 'legacy',
+    };
   }
 
   /** CSRF: a cookie-authenticated write must come from the app's origin */

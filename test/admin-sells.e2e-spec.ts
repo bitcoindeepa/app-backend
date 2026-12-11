@@ -116,6 +116,7 @@ describe('Admin sells and sell analytics (e2e)', () => {
       failureReason: null,
       user: {
         id: USER,
+        telegramId: USER,
         name: 'Test User',
         tgUsername: null,
         username: null,
@@ -150,6 +151,7 @@ describe('Admin sells and sell analytics (e2e)', () => {
     expect(body.total).toBe(3);
     expect(body.items[0].user).toEqual({
       id: USER,
+      telegramId: USER,
       name: 'Test User',
       tgUsername: 'Test_TG',
       username: 'satoshi_fan',

@@ -24,6 +24,7 @@ import { P2pBotClient } from '../../src/modules/p2p/p2p-bot.client';
 import { TelegramLoggerService } from '../../src/modules/telegram-logger/telegram-logger.service';
 import { hashToken } from '../../src/modules/auth/session.service';
 import { EmailService } from '../../src/modules/email/email.service';
+import { accountIdForTelegramId } from '../../src/modules/user/member-id';
 
 /**
  * Fixed market data so satoshi amounts are deterministic: Ceylon Cash BTC/USD
@@ -319,7 +320,11 @@ export async function resetData(ctx: TestContext): Promise<void> {
   };
   await knex('user').insert([
     {
+      // Old-shape members (user.id = Telegram ID, as before rekey:members),
+      // with the columns migration 20261214000001 filled in
       id: USER,
+      account_id: accountIdForTelegramId(USER),
+      telegram_id: USER,
       first_name: 'Test',
       last_name: 'User',
       ...profile,
@@ -329,6 +334,8 @@ export async function resetData(ctx: TestContext): Promise<void> {
     },
     {
       id: OTHER_USER,
+      account_id: accountIdForTelegramId(OTHER_USER),
+      telegram_id: OTHER_USER,
       first_name: 'Other',
       last_name: 'User',
       ...profile,

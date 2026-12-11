@@ -1,3 +1,4 @@
+import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import * as request from 'supertest';
 import { createHash, createHmac } from 'crypto';
 import { UnauthorizedException } from '@nestjs/common';
@@ -84,7 +85,7 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
         .send({ initData })
         .expect(201);
       expect(res.body).toMatchObject({
-        user: { telegram_id: '555' },
+        user: { telegram_id: accountIdForTelegramId('555') },
         isRegistered: false,
       });
       await http()
@@ -133,11 +134,14 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
           .expect(201);
         expect(verify).toHaveBeenLastCalledWith('good', 'client-1');
         expect(res.body).toMatchObject({
-          user: { telegram_id: '777', username: 'webuser' },
+          user: {
+            telegram_id: accountIdForTelegramId('777'),
+            username: 'webuser',
+          },
           isRegistered: false,
         });
         expect(
-          await ctx.knex('user').where({ id: '777' }).first(),
+          await ctx.knex('user').where({ telegram_id: '777' }).first(),
         ).toMatchObject({ first_name: 'Web' });
         await http()
           .get('/user/me')
@@ -162,7 +166,10 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
       await http().post(url).expect(403);
       await http().post(url).set('x-admin-key', 'wrong').expect(403);
       // past the guard: unknown payment
-      await http().post(url).set('x-admin-key', 'test-admin-key-0123456789').expect(404);
+      await http()
+        .post(url)
+        .set('x-admin-key', 'test-admin-key-0123456789')
+        .expect(404);
     });
   });
 

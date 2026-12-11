@@ -1,3 +1,4 @@
+import { stableMemberRef } from '../user/member-id';
 import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
@@ -15,6 +16,8 @@ import {
 
 interface MemberRow {
   id: string;
+  /** CeyPay's externalUserId is stableMemberRef: kept across the re-key */
+  telegram_id: string | null;
   kyc_status: string;
   kyc_session_id: string | null;
   ceypass_link_id: string | null;
@@ -44,6 +47,7 @@ export async function postCeyPayOriginator(
     .where('id', userId)
     .first(
       'id',
+      'telegram_id',
       'kyc_status',
       'kyc_session_id',
       'ceypass_link_id',
@@ -66,7 +70,10 @@ export async function postCeyPayOriginator(
         throw error;
       });
     if (kyc?.status === 'VERIFIED') {
-      return ceyPay.upsertUser(member.id, originatorFromCeyPass(kyc, member));
+      return ceyPay.upsertUser(
+        stableMemberRef(member),
+        originatorFromCeyPass(kyc, member),
+      );
     }
     // Verified by Didit before CeyPass ran KYC: that decision is the record
     if (!member.kyc_session_id) {
@@ -84,7 +91,7 @@ export async function postCeyPayOriginator(
     member.kyc_session_id,
     member,
   );
-  return ceyPay.upsertUser(member.id, originator);
+  return ceyPay.upsertUser(stableMemberRef(member), originator);
 }
 
 @Injectable()
