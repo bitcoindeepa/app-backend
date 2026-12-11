@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import {
+  adminRetired,
   adminTelegramId,
   orWhereMemberMatches,
   type Page,
@@ -32,6 +33,10 @@ export interface AdminTransaction {
     id: string;
     /** Telegram ID; null for a member without Telegram */
     telegramId: string | null;
+    /** Retired (folded into another member by the CeyPass switchover): when; null = active */
+    retiredAt: string | null;
+    /** The member it was folded into */
+    retiredInto: string | null;
     name: string;
     tgUsername: string | null;
     username: string | null;
@@ -51,6 +56,8 @@ type Row = {
   satoshis_purchased: string | null;
   user_id: string | null;
   telegram_id: string | null;
+  retired_at: Date | null;
+  retired_into: string | null;
   first_name: string | null;
   last_name: string | null;
   tg_username: string | null;
@@ -112,6 +119,8 @@ export class AdminTransactionsService {
           't.satoshis_purchased',
           'u.id as user_id',
           'u.telegram_id',
+          'u.retired_at',
+          'u.retired_into',
           'u.first_name',
           'u.last_name',
           'u.tg_username',
@@ -141,6 +150,7 @@ export class AdminTransactionsService {
         ? {
             id: row.user_id,
             telegramId: adminTelegramId(row.user_id, row.telegram_id),
+            ...adminRetired(row),
             name: [row.first_name, row.last_name].filter(Boolean).join(' '),
             tgUsername: row.tg_username,
             username: row.username,

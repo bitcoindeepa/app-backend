@@ -4,6 +4,7 @@ import { KnexService } from '../../knex/knex.service';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import { BankAccountStatus } from '../../bank-account/bank-account.constants';
 import {
+  adminRetired,
   adminTelegramId,
   likeEscape,
   orWhereMemberMatches,
@@ -17,6 +18,10 @@ export interface AdminBankReview {
   userId: string;
   /** The member's Telegram ID; null for a member without Telegram */
   telegramId: string | null;
+  /** Retired (folded into another member by the CeyPass switchover): when; null = active */
+  retiredAt: string | null;
+  /** The member it was folded into */
+  retiredInto: string | null;
   /** Telegram profile name: chosen by the member, not proof of identity */
   memberName: string;
   /** Name Didit read from the member's ID: what the statement must match */
@@ -39,6 +44,8 @@ type Row = {
   id: string;
   user_id: string;
   telegram_id: string | null;
+  retired_at: Date | null;
+  retired_into: string | null;
   first_name: string | null;
   last_name: string | null;
   kyc_full_name: string | null;
@@ -105,6 +112,8 @@ export class AdminBankReviewsService {
           'b.id',
           'b.user_id',
           'u.telegram_id',
+          'u.retired_at',
+          'u.retired_into',
           'u.first_name',
           'u.last_name',
           'u.kyc_full_name',
@@ -129,6 +138,7 @@ export class AdminBankReviewsService {
       id: row.id,
       userId: row.user_id,
       telegramId: adminTelegramId(row.user_id, row.telegram_id),
+      ...adminRetired(row),
       memberName: [row.first_name, row.last_name].filter(Boolean).join(' '),
       verifiedName: row.kyc_full_name,
       kycStatus: row.kyc_status,
