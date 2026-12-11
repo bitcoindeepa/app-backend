@@ -55,6 +55,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       user: { telegram_id: string };
       isRegistered: boolean;
       walletLinked: boolean;
+      walletJoinError: string | null;
       ceypass: Record<string, unknown>;
     };
   const member = (id: string) => ctx.knex('user').where({ id }).first();
@@ -168,6 +169,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(res.user.telegram_id).toBe(web.id);
       expect(res.isRegistered).toBe(true);
       expect(res.walletLinked).toBe(true);
+      expect(res.walletJoinError).toBeNull();
       expect(res.ceypass).toEqual({ status: 'connected' });
       expect(ceypassCalls).toBe(1); // asked once, not again by the check
       expect(await member(web.id)).toMatchObject({
@@ -212,22 +214,46 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     it('a refused or failed join never blocks login, and is tried again next launch', async () => {
       const web = await webMember();
       answers.push(signedIn());
-      const refusals = [
-        { status: 409, body: { code: 'telegram_wallet_busy', message: 'x' } },
-        { status: 403, body: { code: 'sender_not_allowed', message: 'x' } },
-        { status: 409, body: { code: 'telegram_in_use', message: 'x' } },
-        { status: 404, body: { error: 'Not Found' } }, // older bot
-        { status: 503, body: { code: 'wallet_unavailable', message: 'x' } },
+      // Each refusal is answered as walletJoinError, so the app can explain it
+      const refusals: [{ status: number; body: unknown }, string][] = [
+        [
+          { status: 409, body: { code: 'telegram_wallet_busy', message: 'x' } },
+          'telegram_wallet_busy',
+        ],
+        [
+          { status: 403, body: { code: 'sender_not_allowed', message: 'x' } },
+          'sender_not_allowed',
+        ],
+        [
+          { status: 409, body: { code: 'telegram_in_use', message: 'x' } },
+          'telegram_in_use',
+        ],
+        [
+          { status: 409, body: { code: 'account_has_telegram', message: 'x' } },
+          'account_has_telegram',
+        ],
+        [
+          { status: 404, body: { code: 'account_not_found', message: 'x' } },
+          'account_not_found',
+        ],
+        [{ status: 404, body: { error: 'Not Found' } }, 'unavailable'], // older bot
+        [
+          { status: 503, body: { code: 'wallet_unavailable', message: 'x' } },
+          'wallet_unavailable',
+        ],
       ];
-      for (const refusal of refusals) {
+      for (const [refusal, code] of refusals) {
         ctx.p2pBot.request.mockResolvedValueOnce(refusal);
         const res = await launch(signedInitData(NEW_TG));
         expect(res.token).toBeTruthy();
         expect(res.user.telegram_id).toBe(web.id);
         expect(res.walletLinked).toBe(false);
+        expect(res.walletJoinError).toBe(code);
       }
       ctx.p2pBot.request.mockRejectedValueOnce(new Error('socket hang up'));
-      expect((await launch(signedInitData(NEW_TG))).walletLinked).toBe(false);
+      const noAnswer = await launch(signedInitData(NEW_TG));
+      expect(noAnswer.walletLinked).toBe(false);
+      expect(noAnswer.walletJoinError).toBe('unavailable');
       expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(
         refusals.length + 1,
       );
@@ -276,6 +302,8 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         .first();
       expect(created.id[14]).toBe('5');
       expect(res.ceypass).toEqual({ status: 'connect_required' });
+      // No join tried: no join error
+      expect(res.walletJoinError).toBeNull();
       expect(botCalls('/api/v1/init')).toHaveLength(1);
       expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(0);
     });
@@ -482,6 +510,15 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         (await http().get('/auth/ceypass').expect(200)).body.required,
       ).toBe(false);
       await http().get('/transaction/list').set(bearer()).expect(200);
+    });
+
+    it('off with a client ID but no API key (the login reports ceypass: off)', async () => {
+      delete process.env.CEYPASS_API_KEY;
+      expect(
+        (await http().get('/auth/ceypass').expect(200)).body.required,
+      ).toBe(false);
+      await http().get('/transaction/list').set(bearer()).expect(200);
+      await http().get('/bank-accounts').set(bearer()).expect(200);
     });
 
     it('a Mini App member without CeyPass may only see who they are, log out and connect', async () => {

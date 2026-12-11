@@ -20,6 +20,7 @@ const crossSite = () =>
 export const sessionCookieName = (): string =>
   isProduction() ? '__Host-sid' : 'sid';
 
+/** The removed Telegram web login's attempt cookie: only cleared now */
 export const attemptCookieName = (): string =>
   isProduction() ? '__Host-tg_attempt' : 'tg_attempt';
 

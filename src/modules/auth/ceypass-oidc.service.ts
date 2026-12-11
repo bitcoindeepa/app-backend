@@ -16,7 +16,7 @@ import {
   LoginError,
   type LoginErrorCode,
   safeReturnTo,
-} from './telegram-oidc.service';
+} from './login-redirect';
 
 const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
 /** `contact` adds the member's email (and email_verified) to the ID token */

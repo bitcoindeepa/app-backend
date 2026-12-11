@@ -7,8 +7,6 @@ import {
   TestContext,
   USER,
 } from './support/test-app';
-import { AuthService } from '../src/modules/auth/auth.service';
-import type { TelegramOidcClaims } from '../src/modules/auth/auth.service';
 import { AUTH_RATE_LIMITS } from '../src/modules/auth/auth-rate-limiter';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { SessionService } from '../src/modules/auth/session.service';
@@ -76,14 +74,12 @@ describe('User sessions (e2e)', () => {
     for (const key of [
       'APP_URL',
       'TELEGRAM_OIDC_CLIENT_ID',
-      'TELEGRAM_OIDC_CLIENT_SECRET',
       'LEGACY_JWT_ISSUE',
     ]) {
       env[key] = process.env[key];
     }
     process.env.APP_URL = APP;
     process.env.TELEGRAM_OIDC_CLIENT_ID = CLIENT_ID;
-    process.env.TELEGRAM_OIDC_CLIENT_SECRET = 'secret';
   });
   afterEach(() => {
     jest.restoreAllMocks();
@@ -109,6 +105,7 @@ describe('User sessions (e2e)', () => {
         isRegistered: false,
         walletLinked: true,
         canMessage: false,
+        walletJoinError: null,
       });
       expect(res.body.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
       expect(JSON.stringify(res.body)).not.toContain(initData);
@@ -220,67 +217,24 @@ describe('User sessions (e2e)', () => {
     });
   });
 
-  describe('web: Log In with Telegram (OIDC redirect + PKCE)', () => {
-    const startLogin = async (returnTo = '/wallet') => {
-      const res = await http()
-        .get('/auth/telegram/start')
-        .query({ return_to: returnTo, ref: 'PROMO2024' })
-        .expect(302);
-      const url = new URL(res.headers.location);
-      return { res, url, attempt: cookieFrom(res, 'tg_attempt') };
-    };
-
-    const mockTelegram = (claims: Partial<TelegramOidcClaims> = {}) => {
-      // A new Response per call: a body can only be read once
-      const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(() =>
-        Promise.resolve(
-          new Response(JSON.stringify({ id_token: 'tg.id.token' }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          }),
-        ),
-      );
-      const verify = jest
-        .spyOn(ctx.app.get(AuthService), 'verifyTelegramOidcIdToken')
-        .mockResolvedValue({
-          id: USER,
-          sub: 'sub-abc',
-          given_name: 'Web',
-          preferred_username: 'web_tg_name',
-          ...claims,
-        } as TelegramOidcClaims);
-      return { fetchSpy, verify };
-    };
-
-    it('start sends the browser to Telegram with PKCE S256 and a single-use attempt cookie', async () => {
-      const { res, url, attempt } = await startLogin();
-      expect(url.origin + url.pathname).toBe('https://oauth.telegram.org/auth');
-      expect(Object.fromEntries(url.searchParams)).toMatchObject({
-        client_id: CLIENT_ID,
-        redirect_uri: 'https://example.test/auth/telegram/callback',
-        response_type: 'code',
-        scope: 'openid profile',
-        code_challenge_method: 'S256',
-      });
-      expect(url.searchParams.get('state')).toBeTruthy();
-      expect(url.searchParams.get('code_challenge')).toBeTruthy();
-      expect(attempt).toBeTruthy();
-      const setCookie = String(res.headers['set-cookie']);
-      expect(setCookie).toContain('HttpOnly');
-      expect(setCookie).toContain('SameSite=Lax');
-      expect(setCookie).not.toContain('Domain=');
-    });
-
-    it('APP_COOKIE_SAME_SITE=none makes the cookies SameSite=None; Secure (cross-site dev)', async () => {
-      process.env.APP_COOKIE_SAME_SITE = 'none';
-      try {
-        const { res } = await startLogin();
-        const setCookie = String(res.headers['set-cookie']);
-        expect(setCookie).toContain('SameSite=None');
-        expect(setCookie).toContain('Secure');
-      } finally {
-        delete process.env.APP_COOKIE_SAME_SITE;
+  describe('web: Log In with Telegram (removed)', () => {
+    it('old start/callback links go back to the app with telegram_web_login_removed', async () => {
+      const fetchSpy = jest.spyOn(global, 'fetch');
+      for (const path of ['/auth/telegram/start', '/auth/telegram/callback']) {
+        const res = await http()
+          .get(path)
+          .query({ return_to: '/wallet', code: 'c', state: 's' })
+          .set('Cookie', 'tg_attempt=00000000-0000-4000-8000-000000000000')
+          .expect(302);
+        expect(res.headers.location).toBe(
+          `${APP}/?login_error=telegram_web_login_removed`,
+        );
+        // The old attempt cookie is cleared, no session is set
+        expect(cookieFrom(res, 'tg_attempt')).toBe('tg_attempt=');
+        expect(cookieFrom(res, 'sid')).toBeUndefined();
       }
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
     });
 
     it('gives the app origin credentialed CORS, other origins none', async () => {
@@ -291,144 +245,6 @@ describe('User sessions (e2e)', () => {
         .get('/package')
         .set('Origin', 'https://evil.example');
       expect(other.headers['access-control-allow-credentials']).toBeUndefined();
-    });
-
-    it('callback: exchanges the code, links the wallet with the id_token, sets the session cookie, returns', async () => {
-      const { url, attempt } = await startLogin('/wallet?tab=send');
-      const { fetchSpy, verify } = mockTelegram();
-
-      const res = await http()
-        .get('/auth/telegram/callback')
-        .query({ code: 'the-code', state: url.searchParams.get('state') })
-        .set('Cookie', attempt!)
-        .expect(302);
-      expect(res.headers.location).toBe(`${APP}/wallet?tab=send`);
-
-      const [tokenUrl, init] = fetchSpy.mock.calls[0];
-      expect(tokenUrl).toBe('https://oauth.telegram.org/token');
-      const body = new URLSearchParams(init?.body as URLSearchParams);
-      expect(body.get('code')).toBe('the-code');
-      expect(body.get('code_verifier')).toBeTruthy();
-      expect((init?.headers as Record<string, string>).Authorization).toBe(
-        `Basic ${Buffer.from(`${CLIENT_ID}:secret`).toString('base64')}`,
-      );
-      expect(verify).toHaveBeenCalledWith('tg.id.token', CLIENT_ID);
-      expect(ctx.p2pBot.request).toHaveBeenCalledWith(
-        'POST',
-        '/api/v1/init',
-        { kind: 'idToken', value: 'tg.id.token' },
-        { referral_code: 'PROMO2024' },
-        LOGIN_INIT_TIMEOUT_MS,
-      );
-
-      const sid = cookieFrom(res, 'sid');
-      expect(sid).toBeTruthy();
-      const me = await http().get('/auth/me').set('Cookie', sid!).expect(200);
-      expect(me.body.session.kind).toBe('web');
-      expect(await ctx.knex('user').where({ id: USER }).first()).toMatchObject({
-        telegram_sub: 'sub-abc',
-        tg_username: 'web_tg_name',
-      });
-    });
-
-    it('an attempt works once; a wrong state or a missing id claim fails to the login page', async () => {
-      const first = await startLogin();
-      mockTelegram();
-      const state = first.url.searchParams.get('state');
-      await http()
-        .get('/auth/telegram/callback')
-        .query({ code: 'c', state })
-        .set('Cookie', first.attempt!)
-        .expect(302);
-      const replay = await http()
-        .get('/auth/telegram/callback')
-        .query({ code: 'c', state })
-        .set('Cookie', first.attempt!)
-        .expect(302);
-      expect(replay.headers.location).toBe(
-        `${APP}/?login_error=attempt_expired`,
-      );
-
-      const second = await startLogin();
-      const bad = await http()
-        .get('/auth/telegram/callback')
-        .query({ code: 'c', state: 'not-the-state' })
-        .set('Cookie', second.attempt!)
-        .expect(302);
-      expect(bad.headers.location).toBe(`${APP}/?login_error=bad_state`);
-
-      jest.restoreAllMocks();
-      ctx.p2pBot.request.mockClear();
-      const third = await startLogin();
-      jest
-        .spyOn(global, 'fetch')
-        .mockResolvedValue(
-          new Response(JSON.stringify({ id_token: 't' }), { status: 200 }),
-        );
-      jest
-        .spyOn(ctx.app.get(AuthService), 'verifyTelegramOidcIdToken')
-        .mockRejectedValue(
-          Object.assign(new Error('x'), {
-            response: { code: 'missing_telegram_id' },
-          }),
-        );
-      const users = await ctx.knex('user').count<{ count: string }[]>();
-      const noId = await http()
-        .get('/auth/telegram/callback')
-        .query({ code: 'c', state: third.url.searchParams.get('state') })
-        .set('Cookie', third.attempt!)
-        .expect(302);
-      expect(noId.headers.location).toBe(
-        `${APP}/?login_error=missing_telegram_id`,
-      );
-      expect(await ctx.knex('user').count<{ count: string }[]>()).toEqual(
-        users,
-      );
-      expect(cookieFrom(noId, 'sid')).toBeUndefined();
-      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
-    });
-
-    it('a rate-limited start goes back to the login page, not a JSON 429', async () => {
-      for (let i = 0; i < AUTH_RATE_LIMITS.start; i++) await startLogin();
-      const res = await http().get('/auth/telegram/start').expect(302);
-      expect(res.headers.location).toBe(`${APP}/?login_error=rate_limited`);
-    });
-
-    it("logging in again ends the browser's previous session", async () => {
-      const first = await startLogin();
-      mockTelegram();
-      const one = await http()
-        .get('/auth/telegram/callback')
-        .query({ code: 'c', state: first.url.searchParams.get('state') })
-        .set('Cookie', first.attempt!)
-        .expect(302);
-      const oldSid = cookieFrom(one, 'sid')!;
-      const second = await startLogin();
-      await http()
-        .get('/auth/telegram/callback')
-        .query({ code: 'c', state: second.url.searchParams.get('state') })
-        .set('Cookie', [second.attempt!, oldSid])
-        .expect(302)
-        .expect('Location', `${APP}/wallet`);
-      await http().get('/auth/me').set('Cookie', oldSid).expect(401);
-    });
-
-    it('never returns to another site', async () => {
-      for (const evil of [
-        '//evil.example',
-        'https://evil.example',
-        '/\\evil',
-      ]) {
-        const { url, attempt } = await startLogin(evil);
-        mockTelegram();
-        const res = await http()
-          .get('/auth/telegram/callback')
-          .query({ code: 'c', state: url.searchParams.get('state') })
-          .set('Cookie', attempt!)
-          .expect(302);
-        expect(res.headers.location).toBe(`${APP}/`);
-        jest.restoreAllMocks();
-      }
     });
   });
 
