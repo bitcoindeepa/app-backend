@@ -66,7 +66,10 @@ import {
   type CeyPassMiniAppResult,
   type CeyPassTelegramSignIn,
 } from './ceypass-miniapp.service';
-import { CeyPassApiService } from '../ceypass/ceypass-api.service';
+import {
+  CeyPassApiError,
+  CeyPassApiService,
+} from '../ceypass/ceypass-api.service';
 import { AdminKeyGuard } from './admin-key.guard';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 import { AllowWithoutCeyPass, isCeyPassRequired } from './ceypass-required';
@@ -75,6 +78,8 @@ import { TelegramLoggerService } from '../telegram-logger/telegram-logger.servic
 import {
   CeyPassConnectError,
   CeyPassOidcService,
+  codeChallengeOf,
+  newCodeVerifier,
   withQueryParam,
 } from './ceypass-oidc.service';
 import {
@@ -96,6 +101,12 @@ interface MiniAppConnectTicket {
   userId: string;
   sessionId: string;
   returnTo: string;
+  /**
+   * Set when CeyPass took a Telegram link ticket for this connect: the PKCE
+   * verifier whose challenge it was sent with (single use, 2 min, like the
+   * ticket itself), so the attempt uses that challenge and asks for consent.
+   */
+  codeVerifier?: string;
 }
 
 const MINIAPP_CONNECT_TICKET_TTL_SECONDS = 120;
@@ -285,6 +296,7 @@ export class AuthController {
         userId: user.id,
         sessionId: user.sessionId,
         returnTo: safeReturnTo(body.return_to),
+        codeVerifier: await this.telegramLinkTicket(body.init_data),
       };
       await this.redis.set(ticketKey(ticket), pending, {
         ttl: MINIAPP_CONNECT_TICKET_TTL_SECONDS,
@@ -330,6 +342,8 @@ export class AuthController {
         returnTo: pending.returnTo,
         linkUserId: pending.userId,
         linkSessionId: pending.sessionId,
+        codeVerifier: pending.codeVerifier,
+        forceConsent: !!pending.codeVerifier,
       });
       res.cookie(
         ceypassAttemptCookieName(),
@@ -839,6 +853,39 @@ export class AuthController {
    * A Mini App connect: this launch's initData, for the session's member
    * (their `telegram_id`, never `user.id`, which is their account ID)
    */
+  /**
+   * Before a Mini App connect: asks CeyPass to offer linking this Telegram
+   * account (this launch's initData, already checked) on its consent screen.
+   * Answers the PKCE verifier the ticket is bound to, or undefined when
+   * CeyPass's API isn't set up or said no (`identity_in_use`, no answer, ...):
+   * the connect then goes on exactly as without it.
+   */
+  private async telegramLinkTicket(
+    initData: string | undefined,
+  ): Promise<string | undefined> {
+    if (!initData || !this.ceypassApi.isEnabled()) return undefined;
+    const codeVerifier = newCodeVerifier();
+    try {
+      await this.ceypassApi.telegramLinkTicket(
+        initData,
+        codeChallengeOf(codeVerifier),
+      );
+      return codeVerifier;
+    } catch (error) {
+      const code =
+        error instanceof CeyPassApiError
+          ? `${error.status} ${error.code}`
+          : errorMessage(error);
+      // An account already on another CeyPass account is expected: debug only
+      if (error instanceof CeyPassApiError && error.status === 409) {
+        this.logger.debug(`No Telegram link ticket: ${code}`);
+      } else {
+        this.logger.warn(`No Telegram link ticket: ${code}`);
+      }
+      return undefined;
+    }
+  }
+
   private async assertSameMiniAppUser(
     userId: string,
     initData?: string,
