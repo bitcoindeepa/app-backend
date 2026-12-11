@@ -265,7 +265,6 @@ async function pushKyc(
     .whereNull('ceypass_kyc_import')
     .update({
       ceypass_kyc_import: recorded,
-      ceypass_kyc_imported_at: new Date(),
     });
   deps.log(`KYC push for ${member.id}: ${recorded}`);
   return recorded;
@@ -288,7 +287,6 @@ async function pushBank(
     try {
       await update.clone().update({
         ceypass_import: value,
-        ceypass_imported_at: new Date(),
         ...(ceypassId ? { ceypass_bank_account_id: ceypassId } : {}),
       });
     } catch (error) {
@@ -297,10 +295,7 @@ async function pushBank(
       if (!ceypassId || (error as { code?: string }).code !== '23505') {
         throw error;
       }
-      await update.clone().update({
-        ceypass_import: value,
-        ceypass_imported_at: new Date(),
-      });
+      await update.clone().update({ ceypass_import: value });
     }
     deps.log(`Bank account ${bank.id} push for ${memberId}: ${value}`);
     return value;
@@ -344,11 +339,7 @@ async function pushBank(
         data: statement.body,
       },
     });
-    if (
-      answer.status === 'conflict' ||
-      answer.status === 'limit' ||
-      answer.status === 'name_mismatch'
-    ) {
+    if (answer.status === 'limit' || answer.status === 'name_mismatch') {
       result.notices.push({
         code: `bank_${answer.status}`,
         message: `CeyPass didn't attach bank account ${bank.id} of member ${memberId}: ${answer.status}`,

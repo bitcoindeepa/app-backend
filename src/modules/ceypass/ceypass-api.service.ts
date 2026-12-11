@@ -72,13 +72,11 @@ export type KycImport = 'attached' | 'already_verified' | 'conflict';
 export type BankImportStatus =
   | 'attached'
   | 'duplicate'
-  | 'conflict'
   | 'limit'
   | 'name_mismatch';
 const BANK_IMPORT_STATUSES: BankImportStatus[] = [
   'attached',
   'duplicate',
-  'conflict',
   'limit',
   'name_mismatch',
 ];
