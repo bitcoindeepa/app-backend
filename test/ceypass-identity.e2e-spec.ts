@@ -1,4 +1,5 @@
 import * as request from 'supertest';
+import { Logger } from '@nestjs/common';
 import { createHash, randomUUID } from 'crypto';
 import {
   createTestApp,
@@ -12,6 +13,9 @@ import { signedInitData } from './support/init-data';
 import { hashToken } from '../src/modules/auth/session.service';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import { PayHereService } from '../src/modules/payhere/payhere.service';
+import { RedisService } from '../src/modules/redis/redis.service';
+import * as backfillQuestion from '../src/migrations/20261214000006_backfill_telegram_question';
 
 const APP = 'https://app.example.test';
 const CEYPASS = 'https://pass.example.test';
@@ -232,6 +236,36 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(botCalls('/api/v1/init')).toHaveLength(0);
     });
 
+    it('warns about a failed join at most hourly per reason, and still tries every launch', async () => {
+      const redis = ctx.app.get(RedisService);
+      await redis.del('dca:warn:wallet-join:409_telegram_wallet_busy');
+      await redis.del('dca:warn:wallet-join:403_sender_not_allowed');
+      const web = await webMember();
+      answers.push(signedIn());
+      const warn = jest.spyOn(Logger.prototype, 'warn');
+      const busy = {
+        status: 409,
+        body: { code: 'telegram_wallet_busy', message: 'x' },
+      };
+      const notAllowed = {
+        status: 403,
+        body: { code: 'sender_not_allowed', message: 'x' },
+      };
+      for (const answer of [busy, busy, notAllowed, busy, notAllowed]) {
+        ctx.p2pBot.request.mockResolvedValueOnce(answer);
+        const res = await launch(signedInitData(NEW_TG));
+        expect(res.user.telegram_id).toBe(web.id);
+        expect(res.walletLinked).toBe(false);
+      }
+      expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(5);
+      const joinWarnings = warn.mock.calls
+        .map((c) => String(c[0]))
+        .filter((m) => m.includes('bot wallet join failed'));
+      expect(joinWarnings).toHaveLength(2);
+      expect(joinWarnings[0]).toContain('409 telegram_wallet_busy');
+      expect(joinWarnings[1]).toContain('403 sender_not_allowed');
+    });
+
     it('creates a Telegram member as before when the link is nobody, or already has Telegram', async () => {
       // CeyPass doesn't know them
       answers.push({
@@ -260,10 +294,34 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
 
   describe('switchover at Mini App launch (the link is a web member without Telegram)', () => {
     it('Telegram member has data, web member empty: the link moves, the web member is retired', async () => {
-      const web = await webMember();
+      const web = await webMember({ username: 'webname' });
+      await ctx.knex('user').where({ id: USER }).update({ username: null });
+      await ctx.knex('user_passkey').insert([
+        {
+          user_id: web.id,
+          credential_id: 'cred-web',
+          public_key: Buffer.from('x'),
+          name: 'Phone',
+        },
+        {
+          user_id: USER,
+          credential_id: 'cred-tg',
+          public_key: Buffer.from('y'),
+          name: 'Phone',
+        },
+      ]);
       answers.push(signedIn());
       const res = await launch(); // USER: KYC approved = has data
       expect(res.ceypass).toEqual({ status: 'connected' });
+      // The kept member had no @username: they get the retired one's
+      expect((await member(USER)).username).toBe('webname');
+      expect((await member(web.id)).username).toBeNull();
+      // The retired member's passkeys are gone, the kept member's stay
+      expect(
+        (await ctx.knex('user_passkey').select('credential_id')).map(
+          (p: { credential_id: string }) => p.credential_id,
+        ),
+      ).toEqual(['cred-tg']);
       expect(res.user.telegram_id).toBe(USER);
       expect((await member(USER)).ceypass_link_id).toBe(LINK);
       const retired = await member(web.id);
@@ -284,7 +342,20 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('Telegram member empty, web member has data: Telegram moves to the web member, who is signed in', async () => {
-      const web = await webMember({ kyc_status: 'APPROVED' });
+      const web = await webMember({
+        kyc_status: 'APPROVED',
+        username: 'webname',
+      });
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ username: 'tgname' });
+      await ctx.knex('user_passkey').insert({
+        user_id: OTHER_USER,
+        credential_id: 'cred-tg',
+        public_key: Buffer.from('y'),
+        name: 'Phone',
+      });
       answers.push(signedIn());
       ctx.p2pBot.request.mockImplementation((_m: string, path: string) =>
         Promise.resolve(
@@ -305,7 +376,13 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(await member(OTHER_USER)).toMatchObject({
         telegram_id: null,
         retired_into: web.id,
+        // The kept member has their own @username: the retired one's is freed
+        username: null,
       });
+      expect((await member(web.id)).username).toBe('webname');
+      expect(
+        await ctx.knex('user_passkey').where({ user_id: OTHER_USER }),
+      ).toHaveLength(0);
       // The new session is the web member's; the old one is gone
       const me = await http()
         .get('/auth/me')
@@ -414,8 +491,6 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         (await http().get('/auth/ceypass').expect(200)).body.required,
       ).toBe(true);
       for (const [method, path] of [
-        ['get', '/transaction/list'],
-        ['get', '/subscription/current'],
         ['get', '/user/kyc/status'],
         ['post', '/user/kyc/initiate'],
         ['get', '/bank-accounts'],
@@ -448,6 +523,94 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(res.ceypass).toEqual({ status: 'connect_required' });
     });
 
+    it('still lets a gated member cancel their plan or a sale and read their money, nothing more', async () => {
+      process.env.CEYPASS_REQUIRED = 'true';
+      const [bank] = await ctx
+        .knex('user_bank_account')
+        .insert({
+          user_id: USER,
+          bank_code: 7010,
+          bank_name: 'Bank of Ceylon',
+          account_number: '0012345678',
+          account_name: 'Test User',
+          status: 'VERIFIED',
+          statement_key: `statements/${USER}/s.pdf`,
+        })
+        .returning('id');
+      const saleId = randomUUID();
+      await ctx.knex('sell_order').insert({
+        id: saleId,
+        user_id: USER,
+        user_bank_account_id: bank.id,
+        status: 'QUOTED',
+        sats: 20000,
+        fee_basis_points: 100,
+        btc_lkr_buying_rate: 21450000,
+        gross_lkr: 4290,
+        fee_lkr: 43,
+        bank_charge_lkr: 30,
+        amount_lkr: 4217,
+        expires_at: new Date(Date.now() + 60_000),
+      });
+      await ctx.knex('subscription').insert({
+        payhere_sub_id: 'S1',
+        user_id: USER,
+        package_id: PACKAGE_WEEKLY,
+        is_active: true,
+      });
+
+      // Money-moving and data-changing routes stay shut
+      for (const [method, path, body] of [
+        ['post', '/buy/payhere-link', { amount_lkr: 1000 }],
+        ['post', '/subscription/payhere-link', { package_id: PACKAGE_WEEKLY }],
+        ['post', '/sell/quote', { sats: 20000 }],
+        ['post', `/sell/orders/${saleId}/confirm`, {}],
+        ['post', `/sell/orders/${saleId}/pay`, {}],
+        ['post', '/p2p/send', {}],
+        ['post', '/p2p/resolve', { to: 'someone' }],
+        ['get', '/bank-accounts', undefined],
+      ] as const) {
+        const res = await http()
+          [method](path)
+          .set(bearer())
+          .send(body)
+          .expect(403);
+        expect(res.body).toMatchObject({ code: 'ceypass_required' });
+      }
+      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
+
+      // Reads of their balance, history, plan and orders
+      ctx.p2pBot.request.mockResolvedValueOnce({
+        status: 200,
+        body: { balance: 1234, limits: {} },
+      });
+      expect(
+        (await http().get('/p2p/me').set(bearer()).expect(200)).body.balance,
+      ).toBe(1234);
+      await http().get('/transaction/list').set(bearer()).expect(200);
+      await http().get('/transaction/dca-summary').set(bearer()).expect(200);
+      await http().get('/transaction/bot-history').set(bearer()).expect(200);
+      // 404 = no payment yet, past the gate
+      await http().get('/transaction/latest').set(bearer()).expect(404);
+      await http().get('/subscription/current').set(bearer()).expect(200);
+      await http().get('/sell/orders').set(bearer()).expect(200);
+      await http().get(`/sell/orders/${saleId}`).set(bearer()).expect(200);
+      await http().get(`/buy/orders/${randomUUID()}`).set(bearer()).expect(404);
+
+      // ... and the two cancels
+      const sale = await http()
+        .post(`/sell/orders/${saleId}/cancel`)
+        .set(bearer())
+        .expect(200);
+      expect(sale.body.status).toBe('EXPIRED');
+      // (afterEach restores every spy, test-app's PayHere stub included)
+      const payHereCancel = jest
+        .spyOn(ctx.app.get(PayHereService), 'cancelSubscription')
+        .mockResolvedValue({ status: 1, msg: 'Successfully cancelled' });
+      await http().post('/subscription/cancel').set(bearer()).expect(201);
+      expect(payHereCancel).toHaveBeenCalledWith('S1');
+    });
+
     it('lets linked Mini App members and web sessions through; KYC keeps its 409', async () => {
       process.env.CEYPASS_REQUIRED = 'true';
       await ctx
@@ -470,6 +633,60 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
   });
 
   describe('the "do you use Telegram?" question', () => {
+    it('backfill (migration 20261214000006) marks only web-only CeyPass members not asked yet', async () => {
+      const web = randomUUID();
+      const asked = randomUUID();
+      const retired = randomUUID();
+      const noLink = randomUUID();
+      await ctx.knex('user').insert([
+        {
+          id: web,
+          account_id: web,
+          first_name: 'W',
+          ceypass_link_id: 'lnk_web',
+        },
+        {
+          id: asked,
+          account_id: asked,
+          first_name: 'A',
+          ceypass_link_id: 'lnk_asked',
+          telegram_question: 'pending',
+        },
+        {
+          id: retired,
+          account_id: retired,
+          first_name: 'R',
+          ceypass_link_id: 'lnk_retired',
+          retired_at: new Date(),
+          retired_into: USER,
+        },
+        { id: noLink, account_id: noLink, first_name: 'N' },
+      ]);
+      // USER has Telegram; OTHER_USER is an old-shape row (id = Telegram ID)
+      await ctx
+        .knex('user')
+        .where({ id: USER })
+        .update({ ceypass_link_id: 'lnk_tg', telegram_question: null });
+      await ctx.knex('user').where({ id: OTHER_USER }).update({
+        ceypass_link_id: 'lnk_old',
+        telegram_id: null,
+        telegram_question: null,
+      });
+
+      await ctx.knex.transaction((trx) => backfillQuestion.up(trx));
+      const question = async (id: string) =>
+        (await member(id)).telegram_question as string | null;
+      expect(await question(web)).toBe('pending');
+      expect(await question(asked)).toBe('pending');
+      expect(await question(retired)).toBeNull();
+      expect(await question(noLink)).toBeNull();
+      expect(await question(USER)).toBeNull();
+      expect(await question(OTHER_USER)).toBeNull();
+      // down() is a no-op
+      await backfillQuestion.down();
+      expect(await question(web)).toBe('pending');
+    });
+
     it('is pending for a CeyPass member until they answer; null for everyone else', async () => {
       const web = await webMember();
       const auth = { Cookie: `sid=${web.token}` };
