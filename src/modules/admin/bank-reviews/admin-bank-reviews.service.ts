@@ -3,12 +3,20 @@ import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import { BankAccountStatus } from '../../bank-account/bank-account.constants';
-import { likeEscape, type Page, toPage } from '../common/pagination';
+import {
+  adminTelegramId,
+  likeEscape,
+  orWhereMemberMatches,
+  type Page,
+  toPage,
+} from '../common/pagination';
 import type { ListBankReviewsQueryDto } from './dto/bank-reviews.dto';
 
 export interface AdminBankReview {
   id: string;
   userId: string;
+  /** The member's Telegram ID; null for a member without Telegram */
+  telegramId: string | null;
   /** Telegram profile name: chosen by the member, not proof of identity */
   memberName: string;
   /** Name Didit read from the member's ID: what the statement must match */
@@ -30,6 +38,7 @@ export interface AdminBankReview {
 type Row = {
   id: string;
   user_id: string;
+  telegram_id: string | null;
   first_name: string | null;
   last_name: string | null;
   kyc_full_name: string | null;
@@ -68,11 +77,7 @@ export class AdminBankReviewsService {
         if (q) {
           const like = `%${likeEscape(q)}%`;
           qb.where((w) => {
-            void w
-              .where('u.id', q)
-              .orWhereRaw("concat_ws(' ', u.first_name, u.last_name) ilike ?", [
-                like,
-              ])
+            void orWhereMemberMatches(w, q)
               .orWhereILike('u.kyc_full_name', like)
               .orWhereILike('b.account_name', like)
               .orWhereILike('b.account_number', like);
@@ -99,6 +104,7 @@ export class AdminBankReviewsService {
         .select(
           'b.id',
           'b.user_id',
+          'u.telegram_id',
           'u.first_name',
           'u.last_name',
           'u.kyc_full_name',
@@ -122,6 +128,7 @@ export class AdminBankReviewsService {
     const items = rows.map((row) => ({
       id: row.id,
       userId: row.user_id,
+      telegramId: adminTelegramId(row.user_id, row.telegram_id),
       memberName: [row.first_name, row.last_name].filter(Boolean).join(' '),
       verifiedName: row.kyc_full_name,
       kycStatus: row.kyc_status,

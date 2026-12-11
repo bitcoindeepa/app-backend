@@ -32,7 +32,10 @@ describe('P2pService', () => {
   const bot = { isConfigured: jest.fn(), request: jest.fn() };
   const redis = { setIfAbsent: jest.fn(), del: jest.fn() };
   const telegramLogger = { logAlert: jest.fn().mockResolvedValue(undefined) };
-  const users = { getUserByUsername: jest.fn() };
+  const users = {
+    getUserByUsername: jest.fn(),
+    findTelegramMember: jest.fn().mockResolvedValue(undefined),
+  };
   const prices = { getLoggedRateAt: jest.fn() };
   const service = new P2pService(
     bot as unknown as P2pBotClient,

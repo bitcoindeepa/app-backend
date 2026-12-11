@@ -11,12 +11,15 @@ import {
   stoppedSettlementsQuery,
 } from '../../settlement/review-queues';
 import { describeFailure } from '../../settlement/settlement-failure';
+import { adminTelegramId } from '../common/pagination';
 
 /** Rows returned per queue; `total` says how many are waiting */
 const LISTED = 100;
 
 interface Member {
   id: string;
+  /** Telegram ID; null for a member without Telegram */
+  telegramId: string | null;
   name: string;
   /** Telegram username at the last login */
   tgUsername: string | null;
@@ -101,6 +104,7 @@ export interface SettlementReviews {
 
 type MemberColumns = {
   user_id: string | null;
+  telegram_id: string | null;
   first_name: string | null;
   last_name: string | null;
   tg_username: string | null;
@@ -111,6 +115,7 @@ const memberOf = (row: MemberColumns): Member | null =>
   row.user_id
     ? {
         id: row.user_id,
+        telegramId: adminTelegramId(row.user_id, row.telegram_id),
         name:
           [row.first_name, row.last_name].filter(Boolean).join(' ') ||
           row.user_id,
@@ -226,6 +231,7 @@ export class AdminSettlementReviewsService {
       .leftJoin('user as u', 'u.id', userColumn)
       .select(
         `${userColumn} as user_id`,
+        'u.telegram_id',
         'u.first_name',
         'u.last_name',
         'u.tg_username',

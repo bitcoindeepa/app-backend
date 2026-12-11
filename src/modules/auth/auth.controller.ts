@@ -67,7 +67,12 @@ import {
   CeyPassOidcService,
   withQueryParam,
 } from './ceypass-oidc.service';
-import { accountIdOf, isAccountId, isMemberId } from '../user/member-id';
+import {
+  accountIdOf,
+  isAppAccountId,
+  isMemberId,
+  telegramIdOfMember,
+} from '../user/member-id';
 
 interface TelegramUser {
   id: number;
@@ -167,17 +172,15 @@ export class AuthController {
       await this.rateLimiter.hit('callback', clientIp(req));
       const login = await this.oidc.callback({ attemptId, code, state, error });
       const { claims } = login;
-      const telegramId = claims.id;
-
-      await this.userService.upsertTelegramUser({
-        id: telegramId,
+      const member = await this.userService.upsertTelegramUser({
+        id: claims.id,
         first_name: claims.given_name || claims.name || 'Telegram User',
         last_name: claims.family_name,
         tg_username: claims.preferred_username,
       });
-      await this.userService.setTelegramSub(telegramId, claims.sub);
+      await this.userService.setTelegramSub(member.id, claims.sub);
       await this.linkWallet(
-        telegramId,
+        member.id,
         { kind: 'idToken', value: login.idToken },
         login.referralCode,
       );
@@ -187,7 +190,7 @@ export class AuthController {
       const previous = readCookie(req, sessionCookieName());
       if (previous) await this.sessions.revokeToken(previous);
 
-      const session = await this.sessions.create(telegramId, 'web', {
+      const session = await this.sessions.create(member.id, 'web', {
         userAgent: req.header('user-agent'),
         ip: req.ip,
       });
@@ -196,7 +199,7 @@ export class AuthController {
         session.token,
         cookieOptions(SESSION_POLICY.web.absoluteMs),
       );
-      this.logger.log(`Web login for user ${telegramId}`);
+      this.logger.log(`Web login for user ${member.id}`);
       res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
     } catch (err) {
       this.loginFailed(res, err);
@@ -294,7 +297,7 @@ export class AuthController {
       });
     }
     if (user.sessionKind === 'miniapp') {
-      this.assertSameMiniAppUser(user.id, body.init_data);
+      await this.assertSameMiniAppUser(user.id, body.init_data);
       const base = process.env.BASE_URL?.replace(/\/$/, '');
       // The ticket lives in Redis: without it the link would always fail
       if (!base || !user.sessionId || !this.redis.isEnabled()) {
@@ -518,7 +521,11 @@ export class AuthController {
           linkId,
           name: login.claims.name,
         }));
-      if (isAccountId(member.id)) await this.ensureAppWallet(member.id);
+      // A member without Telegram has an app wallet (v4 account ID); a
+      // Telegram member's wallet comes from /init at their Telegram login
+      if (!telegramIdOfMember(member) && isAppAccountId(member.id)) {
+        await this.ensureAppWallet(member.id);
+      }
 
       // This browser's previous session ends here, as with the Telegram login
       const previous = readCookie(req, sessionCookieName());
@@ -565,15 +572,12 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     await this.rateLimiter.hit('passkey', clientIp(req));
-    const telegramId = await this.passkeys.login(
-      body.attempt_id,
-      body.response,
-    );
+    const memberId = await this.passkeys.login(body.attempt_id, body.response);
 
     // This browser's previous session ends here, as with the Telegram login
     const previous = readCookie(req, sessionCookieName());
     if (previous) await this.sessions.revokeToken(previous);
-    const session = await this.sessions.create(telegramId, 'web', {
+    const session = await this.sessions.create(memberId, 'web', {
       userAgent: req.header('user-agent'),
       ip: req.ip,
     });
@@ -583,8 +587,9 @@ export class AuthController {
       session.token,
       cookieOptions(SESSION_POLICY.web.absoluteMs),
     );
-    this.logger.log(`Passkey web login for user ${telegramId}`);
-    return { user: { telegram_id: telegramId } };
+    this.logger.log(`Passkey web login for user ${memberId}`);
+    // `telegram_id` is the member id under its old name (the app reads it)
+    return { user: { telegram_id: memberId } };
   }
 
   // ---- Mini App: initData exchanged once at launch ----
@@ -599,9 +604,10 @@ export class AuthController {
     const userData = this.verifiedMiniAppUser(body.initData);
     const telegramId = userData.id.toString();
     await this.rateLimiter.hit('miniappUser', telegramId);
-    const isRegistered = await this.userService.userExists(telegramId);
+    const isRegistered =
+      await this.userService.telegramMemberExists(telegramId);
 
-    await this.userService.upsertTelegramUser({
+    const member = await this.userService.upsertTelegramUser({
       id: telegramId,
       first_name: userData.first_name || 'Telegram User',
       last_name: userData.last_name,
@@ -610,31 +616,32 @@ export class AuthController {
     // The bot's /init and the CeyPass check don't depend on each other
     const [link, ceypass] = await Promise.all([
       this.linkWallet(
-        telegramId,
+        member.id,
         { kind: 'initData', value: body.initData },
         body.referral_code ?? null,
       ),
       // Nothing here may fail the login
       this.ceypassMiniApp
-        .afterLogin(telegramId, body.initData)
+        .afterLogin(member.id, body.initData)
         .catch((error: unknown) => {
           this.logger.warn(
-            `CeyPass check after Mini App login failed for ${telegramId}: ${errorMessage(error)}`,
+            `CeyPass check after Mini App login failed for ${member.id}: ${errorMessage(error)}`,
           );
           return { status: 'unavailable' as const };
         }),
     ]);
-    const session = await this.sessions.create(telegramId, 'miniapp', {
+    const session = await this.sessions.create(member.id, 'miniapp', {
       userAgent: req.header('user-agent'),
       ip: req.ip,
     });
-    this.logger.log(`Mini App login for user ${telegramId}`);
+    this.logger.log(`Mini App login for user ${member.id}`);
 
     return {
       token: session.token,
       expiresAt: session.idleExpiresAt.toISOString(),
       absoluteExpiresAt: session.absoluteExpiresAt.toISOString(),
-      user: { telegram_id: telegramId },
+      // The member id under its old name (the app reads `telegram_id`)
+      user: { telegram_id: member.id },
       isRegistered,
       ...link,
       ceypass,
@@ -722,8 +729,14 @@ export class AuthController {
 
   // ---- helpers ----
 
-  /** A Mini App connect: this launch's initData, for the session's member */
-  private assertSameMiniAppUser(userId: string, initData?: string): void {
+  /**
+   * A Mini App connect: this launch's initData, for the session's member
+   * (their `telegram_id`, never `user.id`, which is their account ID)
+   */
+  private async assertSameMiniAppUser(
+    userId: string,
+    initData?: string,
+  ): Promise<void> {
     let telegramId: string | null = null;
     try {
       if (initData)
@@ -731,8 +744,11 @@ export class AuthController {
     } catch {
       telegramId = null;
     }
+    const member = telegramId
+      ? await this.userService.getUserById(userId)
+      : undefined;
     // Never 401: that signs the app out
-    if (telegramId !== userId) {
+    if (!telegramId || !member || telegramIdOfMember(member) !== telegramId) {
       throw new ForbiddenException({
         code: 'miniapp_reopen_required',
         message: 'Close and reopen the app, then try again.',
@@ -777,14 +793,14 @@ export class AuthController {
    * relogin_required until a later login links them.
    */
   private async linkWallet(
-    telegramId: string,
+    memberId: string,
     credential: P2pLoginCredential,
     referralCode: string | null,
   ): Promise<WalletLink> {
     if (!isP2pEnabled()) return { walletLinked: false, canMessage: null };
     try {
       const result = await this.p2p.init(
-        telegramId,
+        memberId,
         credential,
         referralCode ? { referral_code: referralCode } : {},
       );
@@ -797,7 +813,7 @@ export class AuthController {
       };
     } catch (error) {
       this.logger.warn(
-        `Login for ${telegramId}: bot /init failed, wallet not linked (${errorMessage(error)})`,
+        `Login for ${memberId}: bot /init failed, wallet not linked (${errorMessage(error)})`,
       );
       return { walletLinked: false, canMessage: null };
     }
@@ -862,17 +878,19 @@ export class AuthController {
     firstName: string | undefined,
     lastName: string | undefined,
   ) {
-    const isRegistered = await this.userService.userExists(telegramId);
-    await this.userService.upsertTelegramUser({
+    const isRegistered =
+      await this.userService.telegramMemberExists(telegramId);
+    const member = await this.userService.upsertTelegramUser({
       id: telegramId,
       first_name: firstName || 'Telegram User',
       last_name: lastName,
       tg_username: username,
     });
-    const payload: JwtPayload = { id: telegramId, username };
+    const payload: JwtPayload = { id: member.id, username };
     return {
       token: this.authService.generateJwt(payload),
-      user: { telegram_id: telegramId, username },
+      // The member id under its old name
+      user: { telegram_id: member.id, username },
       isRegistered,
     };
   }

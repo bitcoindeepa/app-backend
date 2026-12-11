@@ -3,7 +3,12 @@ import type { Knex } from 'knex';
 import { toApiNumber } from '../../../common/money';
 import { KnexService } from '../../knex/knex.service';
 import { SellStatus } from '../../sell/sell.constants';
-import { orWhereMemberMatches, type Page, toPage } from '../common/pagination';
+import {
+  adminTelegramId,
+  orWhereMemberMatches,
+  type Page,
+  toPage,
+} from '../common/pagination';
 import type { ListSellsQueryDto } from './dto/list-sells.dto';
 
 const TZ = 'Asia/Colombo';
@@ -28,6 +33,8 @@ export interface AdminSell {
   /** tgUsername: Telegram username at the last login; username: Bitcoin Deepa @username */
   user: {
     id: string;
+    /** Telegram ID; null for a member without Telegram */
+    telegramId: string | null;
     name: string;
     tgUsername: string | null;
     username: string | null;
@@ -50,6 +57,7 @@ type Row = {
   btc_lkr_buying_rate: string;
   failure_reason: string | null;
   user_id: string | null;
+  telegram_id: string | null;
   first_name: string | null;
   last_name: string | null;
   tg_username: string | null;
@@ -114,6 +122,7 @@ export class AdminSellsService {
           'o.btc_lkr_buying_rate',
           'o.failure_reason',
           'u.id as user_id',
+          'u.telegram_id',
           'u.first_name',
           'u.last_name',
           'u.tg_username',
@@ -149,6 +158,7 @@ export class AdminSellsService {
         user: row.user_id
           ? {
               id: row.user_id,
+              telegramId: adminTelegramId(row.user_id, row.telegram_id),
               name: [row.first_name, row.last_name].filter(Boolean).join(' '),
               tgUsername: row.tg_username,
               username: row.username,

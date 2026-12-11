@@ -56,6 +56,7 @@ describe('UserIdentityService', () => {
       id: '1',
       telegram: 'rayaanr',
       app: 'yaka',
+      telegramId: '1',
     });
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -104,6 +105,7 @@ describe('UserIdentityService', () => {
       id: '1',
       telegram: undefined,
       app: 'yaka',
+      telegramId: '1',
     });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(updates).toEqual([]);

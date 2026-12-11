@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'crypto';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import type { JwtPayload } from './auth.service';
+import { isTelegramId } from '../user/member-id';
 
 export type SessionKind = 'web' | 'miniapp';
 
@@ -176,6 +177,20 @@ export class SessionService {
         now.getTime(),
       ),
     };
+  }
+
+  /**
+   * The member a legacy 7-day JWT names. Those carry the Telegram ID as
+   * `id`, which stops being the member's `user.id` once they are re-keyed
+   * (`rekey:members`): a Telegram ID is looked up by `user.telegram_id`.
+   * Anything else (or a Telegram ID nobody has) is returned unchanged.
+   */
+  async memberIdForLegacyId(id: string): Promise<string> {
+    if (!isTelegramId(id)) return id;
+    const row = await this.knex('user')
+      .where('telegram_id', id)
+      .first<{ id: string } | undefined>('id');
+    return row?.id ?? id;
   }
 
   /** Whether the member's session `sessionId` is still live (not revoked or expired) */

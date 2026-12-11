@@ -484,12 +484,23 @@ export class TelegramLoggerService {
 
   /**
    * Direct message to a member through the bot (best effort; never throws).
-   * Takes their user.id; members without Telegram get nothing (false).
-   * `text` is HTML - escape user-supplied parts with escapeHtml().
+   * Takes their user.id and sends to their `user.telegram_id`; members
+   * without Telegram get nothing (false). `text` is HTML - escape
+   * user-supplied parts with escapeHtml().
    */
   async notifyUser(userId: string, text: string): Promise<boolean> {
     if (!this.botToken) return false;
-    const telegramId = telegramIdOf(userId);
+    let telegramId: string | null;
+    try {
+      telegramId = this.identities
+        ? await this.identities.telegramChatId(userId)
+        : telegramIdOf(userId);
+    } catch (error) {
+      this.logger.warn(
+        `Telegram message to user ${userId} not sent: lookup failed (${(error as Error).message})`,
+      );
+      return false;
+    }
     if (!telegramId) return false;
     try {
       const response = await fetch(

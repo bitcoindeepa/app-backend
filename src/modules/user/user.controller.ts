@@ -17,7 +17,7 @@ import {
 import { UserService, type User } from './user.service';
 import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { CeyPassApiError } from '../ceypass/ceypass-api.service';
-import { telegramIdOf } from './member-id';
+import { telegramIdOfMember } from './member-id';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
@@ -73,9 +73,9 @@ export class UserController {
 
     return {
       ...currentUser,
-      // Rows the previous release wrote have no telegram_id until the next
-      // login: derive it, so null only ever means "joined without Telegram"
-      telegram_id: currentUser.telegram_id ?? telegramIdOf(currentUser.id),
+      // Rows from before the column have none until the next login: an
+      // old-shape id is the Telegram ID, so null only means "no Telegram"
+      telegram_id: telegramIdOfMember(currentUser),
       is_profile_complete: this.userService.isProfileComplete(currentUser),
     };
   }
@@ -112,7 +112,7 @@ export class UserController {
 
   @Get('exists/:telegramId')
   async checkUserExists(@Param('telegramId') telegramId: string) {
-    const exists = await this.userService.userExists(telegramId);
+    const exists = await this.userService.telegramMemberExists(telegramId);
     return { registered: exists };
   }
 

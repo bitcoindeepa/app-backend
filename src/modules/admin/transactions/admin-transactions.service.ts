@@ -2,7 +2,12 @@ import { toApiNumberOrNull } from '../../../common/money';
 import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
-import { orWhereMemberMatches, type Page, toPage } from '../common/pagination';
+import {
+  adminTelegramId,
+  orWhereMemberMatches,
+  type Page,
+  toPage,
+} from '../common/pagination';
 import type {
   ListTransactionsQueryDto,
   TransactionKind,
@@ -25,6 +30,8 @@ export interface AdminTransaction {
   /** tgUsername: Telegram username at the last login; username: Bitcoin Deepa @username */
   user: {
     id: string;
+    /** Telegram ID; null for a member without Telegram */
+    telegramId: string | null;
     name: string;
     tgUsername: string | null;
     username: string | null;
@@ -43,6 +50,7 @@ type Row = {
   net_amount: string | null;
   satoshis_purchased: string | null;
   user_id: string | null;
+  telegram_id: string | null;
   first_name: string | null;
   last_name: string | null;
   tg_username: string | null;
@@ -103,6 +111,7 @@ export class AdminTransactionsService {
           't.net_amount',
           't.satoshis_purchased',
           'u.id as user_id',
+          'u.telegram_id',
           'u.first_name',
           'u.last_name',
           'u.tg_username',
@@ -131,6 +140,7 @@ export class AdminTransactionsService {
       user: row.user_id
         ? {
             id: row.user_id,
+            telegramId: adminTelegramId(row.user_id, row.telegram_id),
             name: [row.first_name, row.last_name].filter(Boolean).join(' '),
             tgUsername: row.tg_username,
             username: row.username,
