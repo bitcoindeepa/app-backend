@@ -2,6 +2,7 @@ import * as request from 'supertest';
 import { rekeyMember } from '../src/modules/user/rekey-members';
 import {
   createTestApp,
+  OTHER_USER,
   resetData,
   TestContext,
   USER,
@@ -334,6 +335,165 @@ describe('Sign in with CeyPass (e2e)', () => {
     );
   });
 
+  it('maps CeyPass OAuth errors: access_denied is cancelled, anything else ceypass_unavailable with an alert', async () => {
+    const alert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined as never);
+    const denied = await http()
+      .get('/auth/ceypass/callback')
+      .query({ error: 'access_denied' })
+      .expect(302);
+    expect(denied.headers.location).toBe(`${APP}/?login_error=cancelled`);
+    expect(alert).not.toHaveBeenCalled();
+
+    const refused = await http()
+      .get('/auth/ceypass/callback')
+      .query({ error: 'invalid_scope', error_description: 'kyc.address' })
+      .expect(302);
+    expect(refused.headers.location).toBe(
+      `${APP}/?login_error=ceypass_unavailable`,
+    );
+    expect(alert).toHaveBeenCalledWith(
+      'CeyPass',
+      expect.any(String),
+      expect.objectContaining({
+        fields: expect.arrayContaining([
+          ['Error', 'invalid_scope', 'code'],
+          ['Description', 'kyc.address'],
+        ]) as unknown,
+      }),
+    );
+
+    // A connect goes back to its page with the same code
+    const token = ctx.tokenFor(USER);
+    await ctx.knex('user_session').update({ kind: 'web' });
+    const start = await startConnect(`sid=${token}`, '/dashboard/profile');
+    const back = await http()
+      .get('/auth/ceypass/callback')
+      .query({ error: 'server_error' })
+      .set('Cookie', cookieFrom(start, 'ceypass_attempt') ?? '')
+      .expect(302);
+    expect(back.headers.location).toBe(
+      `${APP}/dashboard/profile?ceypass_error=ceypass_unavailable`,
+    );
+  });
+
+  describe('connect switchover (the link is a web member without Telegram)', () => {
+    const webMember = async (kyc = 'NOT_STARTED') => {
+      const id = '7f0c3b52-1a2b-4c3d-8e4f-0123456789ab';
+      await ctx.knex('user').insert({
+        id,
+        account_id: id,
+        ceypass_link_id: LINK,
+        first_name: 'Web',
+        kyc_status: kyc,
+        telegram_question: 'pending',
+      });
+      return id;
+    };
+    /** The Mini App connect of `memberId`, back from CeyPass */
+    const miniAppConnect = async (memberId: string, telegramId: string) => {
+      const auth = { Authorization: `Bearer ${ctx.tokenFor(memberId)}` };
+      const connect = await http()
+        .post('/auth/ceypass/connect')
+        .set(auth)
+        .send({
+          return_to: '/dashboard/profile',
+          init_data: signedInitData(telegramId),
+        })
+        .expect(200);
+      const link = new URL(connect.body.url);
+      const start = await http()
+        .get(link.pathname + link.search)
+        .expect(302);
+      const url = new URL(start.headers.location);
+      mockCeyPass(idToken());
+      return http()
+        .get('/auth/ceypass/callback')
+        .query({ code: 'the-code', state: url.searchParams.get('state') })
+        .set('Cookie', cookieFrom(start, 'ceypass_attempt')!)
+        .expect(302);
+    };
+
+    it('Telegram member with data, web member empty: connected, the web member retired', async () => {
+      const web = await webMember();
+      const back = await miniAppConnect(USER, USER); // USER: KYC approved
+      expect(back.headers.location).toBe(
+        `${APP}/dashboard/profile?ceypass=connected`,
+      );
+      expect(
+        (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
+      ).toBe(LINK);
+      expect(await ctx.knex('user').where({ id: web }).first()).toMatchObject({
+        ceypass_link_id: null,
+        retired_into: USER,
+      });
+    });
+
+    it('Telegram member empty, web member with data: Telegram moves over; the Mini App signs in again as them', async () => {
+      const web = await webMember('APPROVED');
+      const back = await miniAppConnect(OTHER_USER, OTHER_USER);
+      expect(back.headers.location).toBe(
+        `${APP}/dashboard/profile?ceypass=connected`,
+      );
+      expect(cookieFrom(back, 'sid')).toBeUndefined();
+      expect(await ctx.knex('user').where({ id: web }).first()).toMatchObject({
+        telegram_id: OTHER_USER,
+        telegram_question: null,
+      });
+      expect(
+        await ctx.knex('user').where({ id: OTHER_USER }).first(),
+      ).toMatchObject({ telegram_id: null, retired_into: web });
+      // The old Mini App session ended (the app re-exchanges its initData)
+      await http()
+        .get('/auth/me')
+        .set('Authorization', `Bearer ${ctx.tokenFor(OTHER_USER)}`)
+        .expect(401);
+      const relogin = await http()
+        .post('/auth/telegram/miniapp')
+        .send({ initData: signedInitData(OTHER_USER) })
+        .expect(200);
+      expect(relogin.body.user.telegram_id).toBe(web);
+      expect(ctx.p2pBot.request).toHaveBeenCalledWith(
+        'POST',
+        '/api/v1/wallet/telegram',
+        { kind: 'initData', value: expect.any(String) as unknown },
+        { account_id: web },
+        LOGIN_INIT_TIMEOUT_MS,
+      );
+    });
+
+    it('from the web: carries on signed in as the web member', async () => {
+      const web = await webMember('APPROVED');
+      const token = ctx.tokenFor(OTHER_USER);
+      await ctx.knex('user_session').update({ kind: 'web' });
+      mockCeyPass(idToken());
+      const { back, session } = await signIn({
+        cookie: `sid=${token}`,
+        connect: true,
+      });
+      expect(back.headers.location).toBe(`${APP}/dashboard?ceypass=connected`);
+      expect(session).toBeDefined();
+      const me = await http()
+        .get('/auth/me')
+        .set('Cookie', session!)
+        .expect(200);
+      expect(me.body.user.id).toBe(web);
+      await http().get('/auth/me').set('Cookie', `sid=${token}`).expect(401);
+    });
+
+    it('both hold data: ceypass_in_use as before', async () => {
+      const web = await webMember('APPROVED');
+      const back = await miniAppConnect(USER, USER);
+      expect(back.headers.location).toBe(
+        `${APP}/dashboard/profile?ceypass_error=ceypass_in_use`,
+      );
+      expect(
+        (await ctx.knex('user').where({ id: web }).first()).retired_at,
+      ).toBeNull();
+    });
+  });
+
   it("refuses a Mini App connect without this member's fresh initData", async () => {
     const auth = { Authorization: `Bearer ${ctx.tokenFor(USER)}` };
     const connect = (init_data?: string) =>
@@ -620,14 +780,16 @@ describe('Sign in with CeyPass (e2e)', () => {
       enabled: true,
       kyc: !!process.env.CEYPASS_API_KEY,
       bank_accounts: !!process.env.CEYPASS_API_KEY,
+      required: !!process.env.CEYPASS_API_KEY,
     });
-    // Without an API key: sign-in only
+    // Without an API key: sign-in only, and no Mini App gate
     delete process.env.CEYPASS_API_KEY;
     const on = await http().get('/auth/ceypass').expect(200);
     expect(on.body).toEqual({
       enabled: true,
       kyc: false,
       bank_accounts: false,
+      required: false,
     });
     delete process.env.CEYPASS_CLIENT_ID;
     const off = await http().get('/auth/ceypass').expect(200);
@@ -635,6 +797,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       enabled: false,
       kyc: false,
       bank_accounts: false,
+      required: false,
     });
   });
 

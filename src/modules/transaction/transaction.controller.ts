@@ -25,6 +25,7 @@ import { JwtPayload } from '../auth/auth.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { BitcoinDeepaService } from '../bitcoindeepa/bitcoindeepa.service';
 import { errorMessage } from '../../common/error-message';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 
 /** Parse a positive integer query param, clamped to [min, max]. */
 function parseIntParam(
@@ -197,6 +198,7 @@ export class TransactionController {
 
   @Get('list')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   async getUserTransactions(
     @CurrentUser() user: JwtPayload,
     @Query('page') page?: string,
@@ -217,6 +219,7 @@ export class TransactionController {
 
   @Get('latest')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   async getLatestTransaction(@CurrentUser() user: JwtPayload) {
     const transaction =
       await this.transactionService.getLatestTransactionForUser(user.id);
@@ -229,6 +232,7 @@ export class TransactionController {
 
   @Get('bot-history')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   async getBotTransactionHistory(
     @CurrentUser() user: JwtPayload,
     @Query('limit') limit?: string,
@@ -261,6 +265,7 @@ export class TransactionController {
 
   @Get('dca-summary')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   async getDCASummary(@CurrentUser() user: JwtPayload) {
     return this.transactionService.getDCASummaryForUser(user.id);
   }

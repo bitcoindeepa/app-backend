@@ -104,3 +104,12 @@ export const adminTelegramId = (
   telegramId: string | number | null | undefined,
 ): string | null =>
   userId ? telegramIdOfMember({ id: userId, telegram_id: telegramId }) : null;
+
+/** `retiredAt` / `retiredInto` for an admin view (the "Retired" badge) */
+export const adminRetired = (row: {
+  retired_at?: Date | string | null;
+  retired_into?: string | null;
+}): { retiredAt: string | null; retiredInto: string | null } => ({
+  retiredAt: row.retired_at ? new Date(row.retired_at).toISOString() : null,
+  retiredInto: row.retired_into ?? null,
+});

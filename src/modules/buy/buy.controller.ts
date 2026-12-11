@@ -17,6 +17,7 @@ import {
 } from '../telegram-logger/telegram-logger.service';
 import { BuyService } from './buy.service';
 import { BuyLinkDto } from './dto/buy.dto';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 
 /** One-time BTC buys: a single PayHere checkout for a custom LKR amount. */
 @Controller('buy')
@@ -44,6 +45,7 @@ export class BuyController {
 
   @Get('orders/:orderId')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   getOrder(
     @CurrentUser() user: JwtPayload,
     @Param('orderId', new ParseUUIDPipe()) orderId: string,

@@ -21,6 +21,7 @@ import { UserService } from '../user/user.service';
 import { randomUUID } from 'crypto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { PayHereLinkDto } from './dto/payhere-link.dto';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 
 @Controller('subscription')
 export class SubscriptionController {
@@ -36,6 +37,7 @@ export class SubscriptionController {
 
   @Get('current')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   async getCurrentSubscription(
     @CurrentUser() user: JwtPayload,
   ): Promise<SubscriptionDetails> {
@@ -127,6 +129,7 @@ export class SubscriptionController {
 
   @Post('cancel')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   async cancelCurrentSubscription(@CurrentUser() user: JwtPayload) {
     return this.telegramLoggerService.trackAction(
       '📅 Subscription cancelled',

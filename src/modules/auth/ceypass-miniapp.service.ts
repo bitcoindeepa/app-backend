@@ -7,6 +7,7 @@ import {
 } from '../ceypass/ceypass-api.service';
 import { ceypassScopes } from './ceypass-oidc.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 
 /**
  * Where the member is with CeyPass after a Mini App launch, for the app:
@@ -25,10 +26,34 @@ export type CeyPassMiniAppState =
     };
 
 /**
+ * CeyPass's answer to the Mini App's initData (`POST /v1/auth/telegram`):
+ * - signed_in: CeyPass knows this Telegram account and the member allowed
+ *   every scope we ask for: their link
+ * - connect_required: unknown to CeyPass, or allowed less (its consent page
+ *   asks for the rest)
+ * - unavailable: no answer
+ */
+export type CeyPassTelegramSignIn =
+  | { kind: 'signed_in'; linkId: string }
+  | { kind: 'connect_required' | 'unavailable' };
+
+/** The state for the app, and the member to sign in as when it changed */
+export type CeyPassMiniAppResult = CeyPassMiniAppState & {
+  /** A switchover moved this Telegram account to another member: sign in as them */
+  switchedTo?: string;
+};
+
+const CONNECTED_DM =
+  "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.";
+
+/**
  * At Mini App launch, links members CeyPass already knows by their Telegram
  * account (e.g. migrated members) without a screen: DCA passes the initData
- * it verified to CeyPass and saves the `link_id`. Anyone else connects on
- * CeyPass's own pages (email, code, consent). Never blocks the DCA login.
+ * it verified to CeyPass and saves the `link_id`. When that link is a web
+ * member's (joined with Sign in with CeyPass, no Telegram), the two are one
+ * person: CeyPassSwitchoverService folds the one without data into the other.
+ * Anyone else connects on CeyPass's own pages (email, code, consent). Never
+ * blocks the DCA login.
  */
 @Injectable()
 export class CeyPassMiniAppService {
@@ -38,43 +63,69 @@ export class CeyPassMiniAppService {
     private readonly api: CeyPassApiService,
     private readonly userService: UserService,
     private readonly telegramLogger: TelegramLoggerService,
+    private readonly switchover: CeyPassSwitchoverService,
   ) {}
 
+  isEnabled(): boolean {
+    return this.api.isEnabled();
+  }
+
+  /** Ask CeyPass who this Telegram account is (never throws) */
+  async signIn(initData: string): Promise<CeyPassTelegramSignIn> {
+    let result: CeyPassSignIn;
+    try {
+      result = await this.api.signInWithTelegram(initData);
+    } catch (error) {
+      this.logger.warn(`CeyPass Mini App check failed: ${describe(error)}`);
+      return { kind: 'unavailable' };
+    }
+    if (result.status !== 'signed_in') return { kind: 'connect_required' };
+    // Allowed less than we ask for: CeyPass's consent page asks for the rest
+    const missing = ceypassScopes().filter((s) => !result.scopes.includes(s));
+    if (missing.length > 0) return { kind: 'connect_required' };
+    return { kind: 'signed_in', linkId: result.linkId };
+  }
+
+  /**
+   * After the member is known: link them to CeyPass when it knows them.
+   * `known` is CeyPass's answer when the login already asked (not asked
+   * twice).
+   */
   async afterLogin(
     userId: string,
     initData: string,
-  ): Promise<CeyPassMiniAppState> {
+    known?: CeyPassTelegramSignIn,
+  ): Promise<CeyPassMiniAppResult> {
     if (!this.api.isEnabled()) return { status: 'off' };
     const user = await this.userService.getUserOrThrow(userId);
     // Linked already (here, or on CeyPass's pages): nothing to ask
     if (user.ceypass_link_id) return { status: 'connected' };
 
-    let result: CeyPassSignIn;
-    try {
-      result = await this.api.signInWithTelegram(initData);
-    } catch (error) {
-      this.logger.warn(
-        `CeyPass Mini App check failed for user ${userId}: ${describe(error)}`,
-      );
-      return { status: 'unavailable' };
-    }
-    if (result.status !== 'signed_in') return { status: 'connect_required' };
-    // Allowed less than we ask for: CeyPass's consent page asks for the rest
-    const missing = ceypassScopes().filter((s) => !result.scopes.includes(s));
-    if (missing.length > 0) return { status: 'connect_required' };
+    const signIn = known ?? (await this.signIn(initData));
+    if (signIn.kind === 'unavailable') return { status: 'unavailable' };
+    if (signIn.kind !== 'signed_in') return { status: 'connect_required' };
 
-    const linked = await this.userService.connectCeyPass(userId, result.linkId);
+    const linked = await this.userService.connectCeyPass(userId, signIn.linkId);
     if (linked === 'connected') {
       this.logger.log(`CeyPass linked to user ${userId} at Mini App launch`);
       // Like a connect: every new way to sign in is told to the member
-      void this.telegramLogger.notifyUser(
-        userId,
-        "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.",
-      );
+      void this.telegramLogger.notifyUser(userId, CONNECTED_DM);
       return { status: 'connected' };
     }
+    if (linked === 'in_use') {
+      const switched = await this.switchover.resolve(userId, signIn.linkId);
+      if (
+        switched.kind === 'kept_telegram' ||
+        switched.kind === 'moved_to_web'
+      ) {
+        void this.telegramLogger.notifyUser(switched.memberId, CONNECTED_DM);
+        return switched.kind === 'moved_to_web'
+          ? { status: 'connected', switchedTo: switched.memberId }
+          : { status: 'connected' };
+      }
+    }
     this.logger.warn(
-      `CeyPass link ${result.linkId} not saved for ${userId}: ${linked}`,
+      `CeyPass link ${signIn.linkId} not saved for ${userId}: ${linked}`,
     );
     return {
       status: 'conflict',

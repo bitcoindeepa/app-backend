@@ -104,6 +104,33 @@ describe('Admin analytics (e2e)', () => {
     });
   });
 
+  it('leaves retired members out of member counts', async () => {
+    const id = '7d1c2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b';
+    await ctx.knex('user').insert({
+      id,
+      account_id: id,
+      first_name: 'Retired',
+      kyc_status: 'NOT_STARTED',
+      retired_at: new Date(),
+      retired_into: USER,
+    });
+    const { body } = await get('/admin/analytics/summary').expect(200);
+    expect(body.users).toEqual({ total: 2, kycApproved: 1, newLast30Days: 2 });
+    const daily = await get('/admin/analytics/daily?days=7').expect(200);
+    expect(
+      (daily.body as { newUsers: number }[]).reduce(
+        (sum, d) => sum + d.newUsers,
+        0,
+      ),
+    ).toBe(2);
+    const breakdowns = await get('/admin/analytics/breakdowns').expect(200);
+    const kyc = breakdowns.body.kyc as {
+      status: string;
+      count: number;
+    }[];
+    expect(kyc.reduce((sum, k) => sum + k.count, 0)).toBe(2);
+  });
+
   it('returns a zero-filled daily series', async () => {
     const { body } = await get('/admin/analytics/daily?days=7').expect(200);
     expect(body).toHaveLength(7);

@@ -16,7 +16,7 @@ import {
   LoginError,
   type LoginErrorCode,
   safeReturnTo,
-} from './telegram-oidc.service';
+} from './login-redirect';
 
 const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
 /** `contact` adds the member's email (and email_verified) to the ID token */
@@ -285,7 +285,14 @@ export class CeyPassOidcService {
     attempt: Attempt | null,
     params: { code: unknown; state: unknown; error: unknown },
   ): Promise<CeyPassLoginResult> {
-    if (params.error) throw new LoginError('cancelled');
+    if (params.error) {
+      // Only access_denied is the member saying no. Anything else
+      // (invalid_scope, unauthorized_client, server_error, ...) is CeyPass
+      // refusing our request: the controller alerts on it
+      throw new LoginError(
+        params.error === 'access_denied' ? 'cancelled' : 'ceypass_unavailable',
+      );
+    }
     if (!attempt || attempt.expiresAt <= Date.now()) {
       throw new LoginError('attempt_expired');
     }

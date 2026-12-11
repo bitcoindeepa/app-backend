@@ -151,6 +151,11 @@ describe('Bank accounts through CeyPass (e2e)', () => {
   });
 
   it('asks a member without CeyPass to connect it first', async () => {
+    // A web session: a Mini App one is stopped first by the CeyPass gate (403)
+    await ctx
+      .knex('user_session')
+      .where({ user_id: USER })
+      .update({ kind: 'web' });
     const res = await asUser(ctx, USER)
       .post('/bank-accounts/ceypass-session', { returnTo: '/settings' })
       .expect(409);

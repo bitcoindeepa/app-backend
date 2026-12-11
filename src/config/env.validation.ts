@@ -270,28 +270,14 @@ class EnvironmentVariables {
   @Validate(NotNoneInProduction)
   APP_COOKIE_SAME_SITE?: string;
 
-  // Log In with Telegram (OIDC redirect flow). Client ID = the bot ID,
-  // secret from BotFather > Login Widget. Redirect URI defaults to
-  // BASE_URL + /auth/telegram/callback and must be registered there.
-  @ValidateIf(presentOrProduction('TELEGRAM_OIDC_CLIENT_ID'))
+  // Bot ID, only for the legacy POST /auth/telegram-oidc (7-day JWT) until
+  // LEGACY_JWT_ISSUE=false. The web Telegram login (redirect flow) was
+  // removed, so TELEGRAM_OIDC_CLIENT_SECRET / _REDIRECT_URI / _SCOPE are no
+  // longer read.
+  @ValidateIf(whenSet('TELEGRAM_OIDC_CLIENT_ID'))
   @IsString()
   @Matches(/^\d+$/)
   TELEGRAM_OIDC_CLIENT_ID?: string;
-
-  @ValidateIf(presentOrProduction('TELEGRAM_OIDC_CLIENT_ID'))
-  @IsString()
-  @IsNotEmpty()
-  TELEGRAM_OIDC_CLIENT_SECRET?: string;
-
-  @IsOptional()
-  @IsUrl({ require_tld: false, require_protocol: true })
-  TELEGRAM_OIDC_REDIRECT_URI?: string;
-
-  // Defaults to 'openid profile' (profile carries the numeric id we link on)
-  @IsOptional()
-  @IsString()
-  @Matches(/(^| )profile( |$)/)
-  TELEGRAM_OIDC_SCOPE?: string;
 
   // Sign in with CeyPass (the shared Ceylon Cash account). Off until
   // CEYPASS_CLIENT_ID is set: the app's client ID from CeyPass (a public

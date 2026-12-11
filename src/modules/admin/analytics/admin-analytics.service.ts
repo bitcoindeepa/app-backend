@@ -74,7 +74,8 @@ const amount = (value: unknown): number =>
  * SUCCESS payments (the member got their sats). SUCCESS payments not settled
  * (awaiting payout, never confirmed by PayHere, stopped) are reported apart,
  * so a forged or stuck payment never inflates revenue. Chargebacks, pending
- * and failed payments are excluded.
+ * and failed payments are excluded. Member counts leave out retired members
+ * (folded into another by the CeyPass switchover; they never hold data).
  */
 @Injectable()
 export class AdminAnalyticsService {
@@ -89,9 +90,9 @@ export class AdminAnalyticsService {
       rows: Record<string, string | null>[];
     }>(`
       select
-        (select count(*) from "user") as users_total,
-        (select count(*) from "user" where kyc_status = 'APPROVED') as users_kyc_approved,
-        (select count(*) from "user" where created_at >= now() - interval '30 days') as users_new_30d,
+        (select count(*) from "user" where retired_at is null) as users_total,
+        (select count(*) from "user" where retired_at is null and kyc_status = 'APPROVED') as users_kyc_approved,
+        (select count(*) from "user" where retired_at is null and created_at >= now() - interval '30 days') as users_new_30d,
         (select count(*) from subscription where is_active) as subs_active,
         (select count(*) from subscription) as subs_total,
         s.*,
@@ -194,7 +195,8 @@ export class AdminAnalyticsService {
       users as (
         select (created_at at time zone :tz)::date as date, count(*) as new_users
         from "user"
-        where created_at >= now() - make_interval(days => :days::int + 1)
+        where retired_at is null
+          and created_at >= now() - make_interval(days => :days::int + 1)
         group by 1
       ),
       sales as (
@@ -242,6 +244,7 @@ export class AdminAnalyticsService {
     const knex = this.knex;
     const [kyc, plans, sells] = await Promise.all([
       knex('user')
+        .whereNull('retired_at')
         .select(knex.raw("coalesce(kyc_status::text, 'NOT_STARTED') as status"))
         .count('* as count')
         .groupByRaw('1') as unknown as Promise<

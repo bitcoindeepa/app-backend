@@ -35,7 +35,7 @@ import {
   type CeyPassBankAccount,
 } from '../ceypass/ceypass-api.service';
 import { CeyPassEventsService } from '../ceypass/ceypass-events.service';
-import { safeReturnTo } from '../auth/telegram-oidc.service';
+import { safeReturnTo } from '../auth/login-redirect';
 import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
 import { OriginatorUnavailableError } from '../ceypay/originator';
 import { errorMessage } from '../../common/error-message';

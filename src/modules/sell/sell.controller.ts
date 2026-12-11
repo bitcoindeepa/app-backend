@@ -35,6 +35,7 @@ import {
 } from './dto/ceypay-webhook.dto';
 import { SellEnabledGuard } from '../../common/sell-enabled';
 import { P2pEnabledGuard } from '../../common/p2p-enabled';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 
 @Controller('sell')
 export class SellController {
@@ -106,6 +107,7 @@ export class SellController {
   /** Withdraw a sale the user hasn't paid yet */
   @Post('orders/:id/cancel')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   @HttpCode(HttpStatus.OK)
   cancel(
     @CurrentUser() user: JwtPayload,
@@ -116,12 +118,14 @@ export class SellController {
 
   @Get('orders')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   listOrders(@CurrentUser() user: JwtPayload) {
     return this.sellService.listOrders(user.id);
   }
 
   @Get('orders/:id')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   getOrder(
     @CurrentUser() user: JwtPayload,
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,

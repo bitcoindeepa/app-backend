@@ -13,6 +13,8 @@ import {
   HttpStatus,
   ConflictException,
   ServiceUnavailableException,
+  HttpCode,
+  Logger,
 } from '@nestjs/common';
 import { UserService, type User } from './user.service';
 import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
@@ -21,8 +23,10 @@ import { telegramIdOfMember } from './member-id';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { SetAvatarDto } from './dto/set-avatar.dto';
+import { TelegramQuestionDto } from './dto/telegram-question.dto';
 import { ClaimUsernameDto, UsernameQueryDto } from './dto/claim-username.dto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { DiditService } from '../didit/didit.service';
@@ -30,6 +34,8 @@ import { KycStatus } from './enums/kyc-status.enum';
 
 @Controller('user')
 export class UserController {
+  private readonly logger = new Logger(UserController.name);
+
   constructor(
     private readonly userService: UserService,
     private readonly telegramLoggerService: TelegramLoggerService,
@@ -67,17 +73,49 @@ export class UserController {
   }
 
   @Get('me')
+  @AllowWithoutCeyPass()
   @UseGuards(ConditionalAuthGuard)
   async getMe(@CurrentUser() user: JwtPayload) {
     const currentUser = await this.userService.getUserOrThrow(user.id);
+    // Internal (a retired member can't sign in anyway)
+    const profile: Partial<User> = { ...currentUser };
+    delete profile.retired_at;
+    delete profile.retired_into;
 
     return {
-      ...currentUser,
+      ...profile,
       // Rows from before the column have none until the next login: an
       // old-shape id is the Telegram ID, so null only means "no Telegram"
       telegram_id: telegramIdOfMember(currentUser),
+      // 'pending': ask whether they also use Telegram (POST
+      // /user/telegram-question answers it); never asked once they have it
+      telegram_question:
+        currentUser.telegram_question === 'pending' &&
+        !telegramIdOfMember(currentUser)
+          ? 'pending'
+          : null,
       is_profile_complete: this.userService.isProfileComplete(currentUser),
     };
+  }
+
+  /**
+   * The answer to "do you also use Telegram?" (asked of members who joined
+   * with Sign in with CeyPass). Either answer clears the question. Returns
+   * the profile like GET /user/me.
+   */
+  @Post('telegram-question')
+  @UseGuards(ConditionalAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async answerTelegramQuestion(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: TelegramQuestionDto,
+  ) {
+    await this.userService.getUserOrThrow(user.id);
+    await this.userService.answerTelegramQuestion(user.id);
+    this.logger.log(
+      `Member ${user.id} answered the Telegram question: ${body.answer}`,
+    );
+    return this.getMe(user);
   }
 
   /** Save the user's avatar seed (the app draws the picture). Returns the profile like GET /user/me. */

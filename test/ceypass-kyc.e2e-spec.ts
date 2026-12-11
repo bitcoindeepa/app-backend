@@ -135,6 +135,11 @@ describe('KYC through CeyPass (e2e)', () => {
   });
 
   it('asks a member without CeyPass to connect it first, and never calls Didit', async () => {
+    // A web session: a Mini App one is stopped first by the CeyPass gate (403)
+    await ctx
+      .knex('user_session')
+      .where({ user_id: USER })
+      .update({ kind: 'web' });
     const res = await http().post('/user/kyc/initiate').set(auth()).expect(409);
     expect(res.body.code).toBe('ceypass_required');
     expect(ctx.didit.createVerificationSession).not.toHaveBeenCalled();
