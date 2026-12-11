@@ -63,6 +63,22 @@ export interface CeyPassKyc {
   document?: { type: string | null; number: string | null };
 }
 
+export type CeyPassBankStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
+
+/** A bank account on CeyPass, as this app may see it (never the full number) */
+export interface CeyPassBankAccount {
+  id: string;
+  bankCode: number;
+  bankName: string;
+  /** Like ••••4567 */
+  accountNumberMasked: string;
+  holderName: string;
+  status: CeyPassBankStatus;
+  /** We sent it (through CeyPass's page): we see it in review and rejected too */
+  submittedByUs: boolean;
+  rejectionReason: string | null;
+}
+
 /** A CeyPass webhook event (POST /ceypass/webhook) */
 export interface CeyPassWebhookEvent {
   id: string;
@@ -193,6 +209,70 @@ export class CeyPassApiService {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * A one-time link to CeyPass's Add a bank account page for the member (15
+   * minutes). CeyPass sends them back to `returnUrl` with `?bank=submitted`
+   * or `?bank=cancelled`. Never store or log the link.
+   */
+  async createBankAccountSession(
+    linkId: string,
+    returnUrl: string,
+  ): Promise<{ url: string }> {
+    const body = await this.request('POST', '/v1/bank-account/session', {
+      link_id: linkId,
+      return_url: returnUrl,
+    });
+    return { url: String(body.url) };
+  }
+
+  /** The member's verified accounts (bank.read), plus every one we submitted */
+  async listBankAccounts(linkId: string): Promise<CeyPassBankAccount[]> {
+    const body = await this.request(
+      'GET',
+      `/v1/bank-account/list?link_id=${encodeURIComponent(linkId)}`,
+    );
+    // Never read an odd answer as "no accounts": that would retire them all
+    if (!Array.isArray(body.bank_accounts)) {
+      throw new CeyPassApiError(
+        502,
+        'unexpected_response',
+        'CeyPass answered the bank account list without a list',
+      );
+    }
+    const rows = body.bank_accounts as Json[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      bankCode: Number(row.bank_code),
+      bankName: String(row.bank_name),
+      accountNumberMasked: String(row.account_number_masked),
+      holderName: String(row.holder_name),
+      status: String(row.status) as CeyPassBankStatus,
+      submittedByUs: row.submitted_by_this_product === true,
+      rejectionReason:
+        typeof row.rejection_reason === 'string' ? row.rejection_reason : null,
+    }));
+  }
+
+  /**
+   * The full number of a verified account (bank.payout), only to register it
+   * with CeyPay. Never store or log it.
+   */
+  async getPayoutDetail(
+    linkId: string,
+    bankAccountId: string,
+  ): Promise<{ bankCode: number; accountNumber: string; holderName: string }> {
+    const body = await this.request(
+      'GET',
+      `/v1/bank-account/${encodeURIComponent(bankAccountId)}/payout-detail?link_id=${encodeURIComponent(linkId)}`,
+    );
+    const row = (body.bank_account ?? {}) as Json;
+    return {
+      bankCode: Number(row.bank_code),
+      accountNumber: String(row.account_number),
+      holderName: String(row.holder_name),
+    };
   }
 
   private post(path: string, payload: Json, timeoutMs = TIMEOUT_MS) {

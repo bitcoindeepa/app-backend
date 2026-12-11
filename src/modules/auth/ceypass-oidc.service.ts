@@ -22,9 +22,9 @@ const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
 /** `contact` adds the member's email (and email_verified) to the ID token */
 /** The email, and the verified ID for KYC, bank and CeyPay's originator record */
 const DEFAULT_SCOPE =
-  'openid contact kyc.status kyc.profile kyc.address kyc.document';
+  'openid contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout';
 
-/** What we ask CeyPass for (CEYPASS_SCOPE, default `openid contact kyc.status kyc.profile kyc.address kyc.document`) */
+/** What we ask CeyPass for (CEYPASS_SCOPE, default `openid contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout`) */
 export function ceypassScopes(): string[] {
   return (process.env.CEYPASS_SCOPE || DEFAULT_SCOPE)
     .split(/\s+/)

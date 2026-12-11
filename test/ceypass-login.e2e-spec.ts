@@ -152,7 +152,8 @@ describe('Sign in with CeyPass (e2e)', () => {
       client_id: CLIENT_ID,
       redirect_uri: 'https://example.test/auth/ceypass/callback',
       response_type: 'code',
-      scope: 'openid contact kyc.status kyc.profile kyc.address kyc.document',
+      scope:
+        'openid contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout',
       code_challenge_method: 'S256',
     });
     expect(cookieFrom(start, 'ceypass_attempt')).toBeDefined();
@@ -607,14 +608,23 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect((await http().get('/auth/ceypass').expect(200)).body).toEqual({
       enabled: true,
       kyc: !!process.env.CEYPASS_API_KEY,
+      bank_accounts: !!process.env.CEYPASS_API_KEY,
     });
     // Without an API key: sign-in only
     delete process.env.CEYPASS_API_KEY;
     const on = await http().get('/auth/ceypass').expect(200);
-    expect(on.body).toEqual({ enabled: true, kyc: false });
+    expect(on.body).toEqual({
+      enabled: true,
+      kyc: false,
+      bank_accounts: false,
+    });
     delete process.env.CEYPASS_CLIENT_ID;
     const off = await http().get('/auth/ceypass').expect(200);
-    expect(off.body).toEqual({ enabled: false, kyc: false });
+    expect(off.body).toEqual({
+      enabled: false,
+      kyc: false,
+      bank_accounts: false,
+    });
   });
 
   it('is off without a client ID', async () => {
