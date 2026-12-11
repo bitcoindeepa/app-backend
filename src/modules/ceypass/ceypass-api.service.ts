@@ -54,10 +54,11 @@ export interface CeyPassKyc {
     fullName: string;
     dateOfBirth: string | null;
     nationality: string | null;
-    /** ISO 3166-1 alpha-3 */
+    /** ISO 3166-1 alpha-3; null when CeyPass didn't read the holder's nationality */
     nationalityCode: string | null;
-    address: string | null;
   };
+  /** kyc.address, once verified: the address on the ID, one line */
+  address?: string | null;
   /** kyc.document, once verified. Never store it */
   document?: { type: string | null; number: string | null };
 }
@@ -116,10 +117,10 @@ export class CeyPassApiService {
               dateOfBirth: textOrNull(profile.date_of_birth),
               nationality: textOrNull(profile.nationality),
               nationalityCode: textOrNull(profile.nationality_code),
-              address: textOrNull(profile.address),
             },
           }
         : {}),
+      ...('address' in body ? { address: textOrNull(body.address) } : {}),
       ...(document
         ? {
             document: {

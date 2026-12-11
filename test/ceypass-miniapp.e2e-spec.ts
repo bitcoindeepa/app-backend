@@ -36,7 +36,14 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
         .first<{ ceypass_link_id: string | null }>('ceypass_link_id')
     )?.ceypass_link_id ?? null;
   const signedIn = (
-    scopes = ['openid', 'contact', 'kyc.status', 'kyc.profile', 'kyc.document'],
+    scopes = [
+      'openid',
+      'contact',
+      'kyc.status',
+      'kyc.profile',
+      'kyc.address',
+      'kyc.document',
+    ],
   ) => ({
     body: {
       status: 'signed_in',

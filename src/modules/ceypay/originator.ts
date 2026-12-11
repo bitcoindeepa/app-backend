@@ -243,8 +243,9 @@ export function originatorFromDecision(
 
 /**
  * The originator record for a member whose KYC CeyPass runs, from its
- * GET /v1/kyc (kyc.profile + kyc.document; the ID number is read for this
- * call only, never stored). The address is the ID's, else the profile's.
+ * GET /v1/kyc (kyc.profile + kyc.document, and kyc.address; the ID number is
+ * read for this call only, never stored). The address is the ID's, else the
+ * profile's.
  * Throws OriginatorUnavailableError naming what is missing.
  */
 export function originatorFromCeyPass(
@@ -263,7 +264,7 @@ export function originatorFromCeyPass(
   const dateOfBirth = text(kyc.profile.dateOfBirth);
   const nationality = alpha2(kyc.profile.nationalityCode);
   const address = addressOf(
-    { formatted_address: kyc.profile.address },
+    { formatted_address: kyc.address ?? null },
     profile,
   );
   const missing = [
