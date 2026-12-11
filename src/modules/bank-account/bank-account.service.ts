@@ -717,9 +717,18 @@ export class BankAccountService implements OnModuleInit {
   private async assertHolderIsMember(
     userId: string,
     holderName: string,
+    { unreadable = 'refuse' }: { unreadable?: 'refuse' | 'later' } = {},
   ): Promise<void> {
     const user = await this.userService.getUserOrThrow(userId);
     const kycName = await this.verifiedNameFor(user);
+    // No verified name to compare with (KYC not approved right now, or
+    // CeyPass/Didit couldn't be read): not a mismatch. The sync tries again
+    // later (409, no alert) instead of rejecting the account for good
+    if (!kycName && unreadable === 'later') {
+      throw new ConflictException(
+        "We couldn't check the name on this bank account yet. Try again later.",
+      );
+    }
     if (!kycName || !matchAccountName(holderName, kycName).isMatch) {
       throw new UnprocessableEntityException({
         code: 'holder_name_mismatch',
@@ -739,7 +748,9 @@ export class BankAccountService implements OnModuleInit {
       .first();
     if (row) {
       try {
-        await this.assertHolderIsMember(row.user_id, row.account_name);
+        await this.assertHolderIsMember(row.user_id, row.account_name, {
+          unreadable: 'later',
+        });
       } catch (error) {
         if (error instanceof UnprocessableEntityException) {
           await this.refuseCeyPassAccount(

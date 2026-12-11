@@ -424,6 +424,34 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     expect(logAlert).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves an account pending when the member's verified name can't be read, and uses it later", async () => {
+    await link();
+    await ctx.knex('user').where('id', USER).update({ kyc_full_name: null });
+    const logAlert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined);
+    answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount({ status: 'VERIFIED' })),
+    ];
+    answers['GET /v1/kyc'] = [new Error('CeyPass is down')];
+    await webhook().expect(200);
+    const [row] = await rows();
+    // Not a mismatch: no rejection, no alert, no DM
+    expect(row).toMatchObject({ status: 'PENDING_REVIEW', approving_at: null });
+    expect(logAlert).not.toHaveBeenCalled();
+    expect(ctx.notifyUser).not.toHaveBeenCalled();
+
+    // The name can be read again: the next sync uses it
+    answers['GET /v1/bank-account/list'] = [
+      list(ceypassAccount({ status: 'VERIFIED' })),
+    ];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [payoutDetail];
+    answers['GET /v1/kyc'] = [kyc, kyc, kyc];
+    await webhook().expect(200);
+    const [verified] = await rows();
+    expect(verified.status).toBe('VERIFIED');
+  });
+
   it('refuses an account CeyPass has not verified', async () => {
     await link();
     answers['GET /v1/bank-account/list'] = [list(ceypassAccount())];
