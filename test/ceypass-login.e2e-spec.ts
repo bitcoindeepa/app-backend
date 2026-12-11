@@ -14,6 +14,10 @@ import { SessionService } from '../src/modules/auth/session.service';
 import { isAccountId } from '../src/modules/user/member-id';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import {
+  CeyPassApiError,
+  CeyPassApiService,
+} from '../src/modules/ceypass/ceypass-api.service';
 
 type Jose = typeof import('jose');
 
@@ -283,6 +287,52 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(cancelled.headers.location).toBe(
       `${APP}/dashboard/profile?ceypass_error=cancelled`,
     );
+  });
+
+  describe('import claim (BD → CeyPass verification import)', () => {
+    let claim: jest.SpyInstance;
+    beforeEach(() => {
+      process.env.CEYPASS_API_KEY = 'ak_live_0123456789abcdef.sk_live_x';
+      claim = jest
+        .spyOn(ctx.app.get(CeyPassApiService), 'claimImport')
+        .mockResolvedValue({ claimed: true, kyc: true, bankAccounts: 1 });
+    });
+
+    it('claims for a member created by Sign in with CeyPass; a failure never blocks it', async () => {
+      claim.mockRejectedValue(
+        new CeyPassApiError(0, 'timeout', 'CeyPass did not answer in time'),
+      );
+      mockCeyPass(idToken({ name: 'Nimal Silva' }));
+      const { back, session } = await signIn();
+      expect(back.headers.location).toBe(`${APP}/dashboard`);
+      expect(session).toBeDefined();
+      const member = await ctx
+        .knex('user')
+        .where({ ceypass_link_id: LINK })
+        .first();
+      expect(claim).toHaveBeenCalledWith(LINK, member.id);
+
+      // Signing in again links nothing new: not claimed again
+      mockCeyPass(idToken());
+      await signIn();
+      expect(claim).toHaveBeenCalledTimes(1);
+    });
+
+    it('claims after a connect, for the member connected', async () => {
+      const token = ctx.tokenFor(USER);
+      await ctx.knex('user_session').update({ kind: 'web' });
+      mockCeyPass(idToken());
+      const { back } = await signIn({ cookie: `sid=${token}`, connect: true });
+      expect(back.headers.location).toBe(`${APP}/dashboard?ceypass=connected`);
+      expect(claim).toHaveBeenCalledWith(LINK, USER);
+    });
+
+    it('never claims while the CeyPass API is off', async () => {
+      delete process.env.CEYPASS_API_KEY;
+      mockCeyPass(idToken());
+      await signIn();
+      expect(claim).not.toHaveBeenCalled();
+    });
   });
 
   it('connects from the Mini App through a one-time link opened in its webview', async () => {

@@ -44,6 +44,8 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
   /** CeyPass's next answers to POST /v1/auth/telegram */
   let answers: Answer[];
   let ceypassCalls: number;
+  /** What was sent to POST /v1/import/claim */
+  let claims: Record<string, string>[];
 
   const signedIn = () => ({
     body: { status: 'signed_in', link_id: LINK, scopes: SCOPES },
@@ -135,10 +137,18 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
 
     answers = [];
     ceypassCalls = 0;
+    claims = [];
     const realFetch = global.fetch;
     jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input instanceof Request ? input.url : input);
       if (!url.startsWith(CEYPASS)) return realFetch(input, init);
+      if (url === `${CEYPASS}/v1/import/claim`) {
+        claims.push(JSON.parse(init?.body as string) as Record<string, string>);
+        return new Response(
+          JSON.stringify({ claimed: false, kyc: false, bank_accounts: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       expect(url).toBe(`${CEYPASS}/v1/auth/telegram`);
       ceypassCalls++;
       const answer = answers.shift();
@@ -350,6 +360,8 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       ).toEqual(['cred-tg']);
       expect(res.user.telegram_id).toBe(USER);
       expect((await member(USER)).ceypass_link_id).toBe(LINK);
+      // CeyPass attaches what it imported from us for the member kept
+      expect(claims).toEqual([{ link_id: LINK, member_id: USER }]);
       const retired = await member(web.id);
       expect(retired.ceypass_link_id).toBeNull();
       expect(retired.retired_at).not.toBeNull();

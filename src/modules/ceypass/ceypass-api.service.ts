@@ -275,6 +275,32 @@ export class CeyPassApiService {
     };
   }
 
+  /**
+   * Attach what CeyPass imported from our database for this member (their
+   * Didit KYC, verified bank accounts) to the CeyPass account behind
+   * `linkId`. Idempotent on CeyPass's side; it then sends its usual webhooks.
+   */
+  async claimImport(
+    linkId: string,
+    memberId: string,
+  ): Promise<{ claimed: boolean; kyc: boolean; bankAccounts: number }> {
+    const body = await this.post(
+      '/v1/import/claim',
+      { link_id: linkId, member_id: memberId },
+      SIGN_IN_TIMEOUT_MS,
+    );
+    const banks = body.bank_accounts;
+    return {
+      claimed: body.claimed === true,
+      kyc: !!body.kyc,
+      bankAccounts: Array.isArray(banks)
+        ? banks.length
+        : typeof banks === 'number'
+          ? banks
+          : 0,
+    };
+  }
+
   private post(path: string, payload: Json, timeoutMs = TIMEOUT_MS) {
     return this.request('POST', path, payload, timeoutMs);
   }

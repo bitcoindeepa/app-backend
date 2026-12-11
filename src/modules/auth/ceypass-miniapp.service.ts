@@ -8,6 +8,7 @@ import {
 import { ceypassScopes } from './ceypass-oidc.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
+import { CeyPassImportService } from '../ceypass/ceypass-import.service';
 
 /**
  * Where the member is with CeyPass after a Mini App launch, for the app:
@@ -64,6 +65,7 @@ export class CeyPassMiniAppService {
     private readonly userService: UserService,
     private readonly telegramLogger: TelegramLoggerService,
     private readonly switchover: CeyPassSwitchoverService,
+    private readonly ceypassImport: CeyPassImportService,
   ) {}
 
   isEnabled(): boolean {
@@ -99,7 +101,11 @@ export class CeyPassMiniAppService {
     if (!this.api.isEnabled()) return { status: 'off' };
     const user = await this.userService.getUserOrThrow(userId);
     // Linked already (here, or on CeyPass's pages): nothing to ask
-    if (user.ceypass_link_id) return { status: 'connected' };
+    if (user.ceypass_link_id) {
+      // A claim that never got an answer is tried again (hourly)
+      void this.ceypassImport.retryPending(userId);
+      return { status: 'connected' };
+    }
 
     const signIn = known ?? (await this.signIn(initData));
     if (signIn.kind === 'unavailable') return { status: 'unavailable' };
@@ -110,6 +116,8 @@ export class CeyPassMiniAppService {
       this.logger.log(`CeyPass linked to user ${userId} at Mini App launch`);
       // Like a connect: every new way to sign in is told to the member
       void this.telegramLogger.notifyUser(userId, CONNECTED_DM);
+      // What CeyPass imported from us for this member (never blocks)
+      void this.ceypassImport.claim(signIn.linkId, userId);
       return { status: 'connected' };
     }
     if (linked === 'in_use') {
@@ -119,6 +127,7 @@ export class CeyPassMiniAppService {
         switched.kind === 'moved_to_web'
       ) {
         void this.telegramLogger.notifyUser(switched.memberId, CONNECTED_DM);
+        void this.ceypassImport.claim(signIn.linkId, switched.memberId);
         return switched.kind === 'moved_to_web'
           ? { status: 'connected', switchedTo: switched.memberId }
           : { status: 'connected' };

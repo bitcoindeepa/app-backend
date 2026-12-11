@@ -9,6 +9,7 @@ import {
 } from './support/test-app';
 import { signedInitData } from './support/init-data';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import { RedisService } from '../src/modules/redis/redis.service';
 
 const CEYPASS = 'https://pass.example.test';
 const KEY_ID = 'ak_live_0123456789abcdef';
@@ -24,6 +25,9 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
   /** CeyPass's next answers to POST /v1/auth/telegram, and what it was sent */
   let answers: Answer[];
   let calls: { raw: string; headers: Record<string, string> }[];
+  /** What was sent to POST /v1/import/claim */
+  let claims: Record<string, string>[];
+  let claimAnswer: Answer;
 
   const launch = async (initData = signedInitData()) =>
     (await http().post('/auth/telegram/miniapp').send({ initData }).expect(200))
@@ -83,10 +87,20 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
 
     answers = [];
     calls = [];
+    claims = [];
+    claimAnswer = { body: { claimed: false, kyc: false, bank_accounts: [] } };
     const realFetch = global.fetch;
     jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input instanceof Request ? input.url : input);
       if (!url.startsWith(CEYPASS)) return realFetch(input, init);
+      if (url === `${CEYPASS}/v1/import/claim`) {
+        claims.push(JSON.parse(init?.body as string) as Record<string, string>);
+        if (claimAnswer instanceof Error) throw claimAnswer;
+        return new Response(JSON.stringify(claimAnswer.body), {
+          status: claimAnswer.status ?? 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       expect(url).toBe(`${CEYPASS}/v1/auth/telegram`);
       calls.push({
         raw: typeof init?.body === 'string' ? init.body : '',
@@ -148,6 +162,137 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
     // Linked: the next launch doesn't call CeyPass
     expect((await launch()).ceypass).toEqual({ status: 'connected' });
     expect(calls).toHaveLength(1);
+  });
+
+  it('asks CeyPass for what it imported from us once the member is linked', async () => {
+    jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+      .mockResolvedValue(true);
+    claimAnswer = {
+      body: { claimed: true, kyc: true, bank_accounts: [{ id: 'bac_1' }] },
+    };
+    answers.push(signedIn());
+    expect((await launch()).ceypass).toEqual({ status: 'connected' });
+    expect(claims).toEqual([{ link_id: LINK, member_id: USER }]);
+    // Linked already: not asked again at the next launch
+    await launch();
+    expect(claims).toHaveLength(1);
+  });
+
+  it('a claim CeyPass refuses or never answers never blocks the login', async () => {
+    jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+      .mockResolvedValue(true);
+    claimAnswer = { status: 500, body: { error: 'server_error' } };
+    answers.push(signedIn());
+    const res = await launch();
+    expect(res.token).toBeTruthy();
+    expect(res.ceypass).toEqual({ status: 'connected' });
+    expect(claims).toHaveLength(1);
+
+    await ctx.knex('user').where('id', USER).update({ ceypass_link_id: null });
+    claimAnswer = new TypeError('fetch failed');
+    answers.push(signedIn());
+    expect((await launch()).ceypass).toEqual({ status: 'connected' });
+    expect(claims).toHaveLength(2);
+  });
+
+  describe('claim retry (the import script runs once)', () => {
+    const claimedAt = async () =>
+      (
+        await ctx.knex('user').where('id', USER).first<{
+          ceypass_import_claimed_at: Date | null;
+        }>('ceypass_import_claimed_at')
+      )?.ceypass_import_claimed_at ?? null;
+    /** The hour between retries has passed */
+    const anHourLater = () =>
+      ctx.app.get(RedisService).delByPattern('dca:ceypass-import-claim:*');
+    const waitForClaims = async (count: number) => {
+      for (let i = 0; i < 50 && claims.length < count; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(claims).toHaveLength(count);
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 200));
+
+    beforeEach(() => {
+      jest
+        .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+        .mockResolvedValue(true);
+    });
+
+    it('records an answered claim, whatever CeyPass says, and never claims again', async () => {
+      answers.push(signedIn());
+      await launch();
+      await waitForClaims(1);
+      await settle();
+      expect(await claimedAt()).not.toBeNull();
+
+      await anHourLater();
+      await launch();
+      await settle();
+      expect(claims).toHaveLength(1);
+    });
+
+    it('retries a failed claim at a later launch, at most hourly', async () => {
+      claimAnswer = { status: 503, body: { error: 'unavailable' } };
+      answers.push(signedIn());
+      await launch();
+      await waitForClaims(1);
+      await settle();
+      expect(await claimedAt()).toBeNull();
+
+      // Within the hour: not again
+      await launch();
+      await settle();
+      expect(claims).toHaveLength(1);
+
+      // An hour later it's tried again, and answered this time
+      await anHourLater();
+      claimAnswer = { body: { claimed: true, kyc: true, bank_accounts: [] } };
+      await launch();
+      await waitForClaims(2);
+      expect(claims[1]).toEqual({ link_id: LINK, member_id: USER });
+      await settle();
+      expect(await claimedAt()).not.toBeNull();
+    });
+
+    it('retries from GET /auth/me too (web)', async () => {
+      await ctx
+        .knex('user')
+        .where('id', USER)
+        .update({ ceypass_link_id: LINK });
+      await http()
+        .get('/auth/me')
+        .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
+        .expect(200);
+      await waitForClaims(1);
+      await settle();
+      expect(await claimedAt()).not.toBeNull();
+
+      // Not linked: nothing to claim
+      await ctx
+        .knex('user')
+        .where('id', OTHER_USER)
+        .update({ ceypass_import_claimed_at: null });
+      await http()
+        .get('/auth/me')
+        .set('Authorization', `Bearer ${ctx.tokenFor(OTHER_USER)}`)
+        .expect(200);
+      await settle();
+      expect(claims).toHaveLength(1);
+    });
+  });
+
+  it('never claims while CeyPass is off or the member was not linked', async () => {
+    delete process.env.CEYPASS_API_KEY;
+    await launch();
+    process.env.CEYPASS_API_KEY = `${KEY_ID}.${KEY_SECRET}`;
+    answers.push({
+      body: { status: 'email_required', login_token: 'lt', expires_in: 600 },
+    });
+    await launch();
+    expect(claims).toHaveLength(0);
   });
 
   it('sends everyone else to CeyPass: unknown, not allowed, or allowed less', async () => {
