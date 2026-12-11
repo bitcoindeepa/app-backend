@@ -118,6 +118,12 @@ export interface KycStatusInfo {
   session_id?: string;
 }
 
+/** A CeyPass member's name until CeyPass shares one (`profile` scope) */
+export const DEFAULT_MEMBER_NAME = 'Bitcoin Deepa member';
+
+const cleanName = (name?: string): string | undefined =>
+  name?.trim().slice(0, 100) || undefined;
+
 @Injectable()
 export class UserService {
   private readonly logger = new Logger(UserService.name);
@@ -280,8 +286,7 @@ export class UserService {
         ceypass_link_id: profile.linkId,
         // The app asks whether they also use Telegram (GET /user/me)
         telegram_question: 'pending',
-        first_name:
-          profile.name?.trim().slice(0, 100) || 'Bitcoin Deepa member',
+        first_name: cleanName(profile.name) ?? DEFAULT_MEMBER_NAME,
       })
       .onConflict('ceypass_link_id')
       .ignore()
@@ -289,6 +294,25 @@ export class UserService {
     const user = created ?? (await this.getUserByCeyPassLink(profile.linkId));
     if (!user) throw new Error('CeyPass member was not created');
     return user;
+  }
+
+  /**
+   * The name a member asked CeyPass to call them (`profile` scope), for a
+   * member still on the default name. A name they already have (Telegram's,
+   * or one set earlier) is never replaced.
+   */
+  async adoptCeyPassName(userId: string, name?: string): Promise<void> {
+    const clean = cleanName(name);
+    if (!clean) return;
+    await this.knexService
+      .knex('user')
+      .where('id', userId)
+      .where((q) => {
+        void q
+          .whereNull('first_name')
+          .orWhere('first_name', DEFAULT_MEMBER_NAME);
+      })
+      .update({ first_name: clean, last_name: null });
   }
 
   /**

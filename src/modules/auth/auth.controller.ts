@@ -503,6 +503,7 @@ export class AuthController {
           );
         }
         this.logger.log(`CeyPass connected to user ${memberId}`);
+        await this.adoptCeyPassName(memberId, login.claims.name);
         void this.telegramLogger.notifyUser(
           memberId,
           "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.",
@@ -534,6 +535,7 @@ export class AuthController {
           linkId,
           name: login.claims.name,
         }));
+      await this.adoptCeyPassName(member.id, login.claims.name);
       // A member without Telegram has an app wallet (v4 account ID); a
       // Telegram member's wallet comes from /init at their Telegram login
       if (!telegramIdOfMember(member) && isAppAccountId(member.id)) {
@@ -834,6 +836,15 @@ export class AuthController {
   }
 
   // ---- helpers ----
+
+  /** The CeyPass name for a member still on the default one; never fails a login */
+  private async adoptCeyPassName(memberId: string, name?: string) {
+    await this.userService.adoptCeyPassName(memberId, name).catch((err) => {
+      this.logger.warn(
+        `CeyPass name not saved for ${memberId}: ${errorMessage(err)}`,
+      );
+    });
+  }
 
   /**
    * A Mini App connect: this launch's initData, for the session's member

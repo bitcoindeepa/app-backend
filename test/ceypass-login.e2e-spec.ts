@@ -155,7 +155,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       redirect_uri: 'https://example.test/auth/ceypass/callback',
       response_type: 'code',
       scope:
-        'openid contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout',
+        'openid profile contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout',
       code_challenge_method: 'S256',
     });
     expect(cookieFrom(start, 'ceypass_attempt')).toBeDefined();
@@ -210,6 +210,41 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(
       await ctx.knex('user').where({ ceypass_link_id: LINK }),
     ).toHaveLength(1);
+  });
+
+  it('takes the CeyPass name for a member still on the default one, never over a name they have', async () => {
+    mockCeyPass(idToken());
+    await signIn();
+    const where = { ceypass_link_id: LINK };
+    expect((await ctx.knex('user').where(where).first()).first_name).toBe(
+      'Bitcoin Deepa member',
+    );
+
+    // Allowed `profile` later: the default name is replaced
+    mockCeyPass(idToken({ name: '  Test User ' }));
+    await signIn();
+    expect((await ctx.knex('user').where(where).first()).first_name).toBe(
+      'Test User',
+    );
+
+    // A name they already have stays
+    mockCeyPass(idToken({ name: 'Someone Else' }));
+    await signIn();
+    expect((await ctx.knex('user').where(where).first()).first_name).toBe(
+      'Test User',
+    );
+  });
+
+  it('connecting never renames a Telegram member', async () => {
+    const before = (await ctx.knex('user').where({ id: USER }).first())
+      .first_name;
+    const token = ctx.tokenFor(USER);
+    await ctx.knex('user_session').update({ kind: 'web' });
+    mockCeyPass(idToken({ name: 'Test User' }));
+    await signIn({ cookie: `sid=${token}`, connect: true });
+    const after = await ctx.knex('user').where({ id: USER }).first();
+    expect(after.ceypass_link_id).toBe(LINK);
+    expect(after.first_name).toBe(before);
   });
 
   it('signs in a Telegram member who connected CeyPass, with no app wallet', async () => {
