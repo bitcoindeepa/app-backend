@@ -226,7 +226,7 @@ export class AuthController {
    * - kyc: identity verification runs on CeyPass (`CEYPASS_API_KEY` too)
    * - bank_accounts: linked members add bank accounts on CeyPass (same)
    * - required: Mini App members must connect CeyPass first
-   *   (CEYPASS_REQUIRED; until they do, 403 ceypass_required)
+   *   (whenever `enabled`; until they do, 403 ceypass_required)
    */
   @Get('ceypass')
   ceypassStatus(): {

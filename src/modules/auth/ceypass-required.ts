@@ -1,7 +1,8 @@
 import { ForbiddenException, SetMetadata } from '@nestjs/common';
 
 /**
- * CEYPASS_REQUIRED=true: every Mini App member must connect CeyPass. Until
+ * Whenever Sign in with CeyPass is on (CEYPASS_CLIENT_ID set), every Mini App
+ * member must connect CeyPass. Until
  * they do, a `miniapp` session gets 403 `ceypass_required` on every
  * authenticated route except those marked @AllowWithoutCeyPass(): what the
  * app needs to show the Connect CeyPass screen and run the connect (who am I,
@@ -12,8 +13,7 @@ import { ForbiddenException, SetMetadata } from '@nestjs/common';
  * ConditionalAuthGuard.
  */
 export const isCeyPassRequired = (): boolean =>
-  process.env.CEYPASS_REQUIRED?.trim().toLowerCase() === 'true' &&
-  // Never lock members out of a CeyPass they can't reach
+  // Never lock members out of a CeyPass we aren't set up for
   !!process.env.CEYPASS_CLIENT_ID;
 
 export const ALLOW_WITHOUT_CEYPASS = 'allowWithoutCeyPass';

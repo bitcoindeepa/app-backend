@@ -35,7 +35,7 @@ export interface SessionUser extends JwtPayload {
    * passkeys can't run (Telegram's webview).
    */
   locked: boolean;
-  /** The member has connected CeyPass (`user.ceypass_link_id`): the CEYPASS_REQUIRED gate */
+  /** The member has connected CeyPass (`user.ceypass_link_id`): the Mini App CeyPass gate */
   ceypassLinked: boolean;
 }
 

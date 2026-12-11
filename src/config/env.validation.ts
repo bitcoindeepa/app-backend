@@ -324,15 +324,6 @@ class EnvironmentVariables {
   })
   CEYPASS_API_KEY?: string;
 
-  // 'true': a Mini App session whose member hasn't connected CeyPass gets 403
-  // ceypass_required on every authenticated route but the few that let them
-  // connect it (ceypass-required.ts). Default false.
-  @ValidateIf(whenSet('CEYPASS_REQUIRED'))
-  @Matches(/^\s*(true|false)\s*$/i, {
-    message: 'CEYPASS_REQUIRED must be true or false',
-  })
-  CEYPASS_REQUIRED?: string;
-
   // CeyPass webhook signing secret (the app's webhook in CeyPass, URL
   // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current.
   // Required in production once the API key is set (else every event is 401)

@@ -76,7 +76,7 @@ export class ConditionalAuthGuard implements CanActivate {
     return true;
   }
 
-  /** CEYPASS_REQUIRED: a Mini App member without CeyPass may only connect it */
+  /** CeyPass gate (ceypass-required.ts): a Mini App member without CeyPass may only connect it */
   private checkCeyPassRequired(
     context: ExecutionContext,
     user: RequestWithUser['user'],

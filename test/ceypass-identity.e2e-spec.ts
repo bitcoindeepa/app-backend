@@ -119,7 +119,6 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       'CEYPASS_CLIENT_ID',
       'CEYPASS_API_KEY',
       'CEYPASS_SCOPE',
-      'CEYPASS_REQUIRED',
       'APP_URL',
     ]) {
       env[key] = process.env[key];
@@ -128,7 +127,6 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     process.env.CEYPASS_CLIENT_ID = 'bd-client';
     process.env.CEYPASS_API_KEY = `${KEY_ID}.sk_live_test-secret`;
     delete process.env.CEYPASS_SCOPE;
-    delete process.env.CEYPASS_REQUIRED;
     process.env.APP_URL = APP;
     jest
       .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
@@ -473,12 +471,13 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
   });
 
-  describe('CEYPASS_REQUIRED gate', () => {
+  describe('Mini App CeyPass gate', () => {
     const bearer = (id = USER) => ({
       Authorization: `Bearer ${ctx.tokenFor(id)}`,
     });
 
-    it('off by default: nothing gated, required: false', async () => {
+    it('off while CeyPass is not set up: nothing gated, required: false', async () => {
+      delete process.env.CEYPASS_CLIENT_ID;
       expect(
         (await http().get('/auth/ceypass').expect(200)).body.required,
       ).toBe(false);
@@ -486,7 +485,6 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('a Mini App member without CeyPass may only see who they are, log out and connect', async () => {
-      process.env.CEYPASS_REQUIRED = 'true';
       expect(
         (await http().get('/auth/ceypass').expect(200)).body.required,
       ).toBe(true);
@@ -524,7 +522,6 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('still lets a gated member cancel their plan or a sale and read their money, nothing more', async () => {
-      process.env.CEYPASS_REQUIRED = 'true';
       const [bank] = await ctx
         .knex('user_bank_account')
         .insert({
@@ -612,7 +609,6 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('lets linked Mini App members and web sessions through; KYC keeps its 409', async () => {
-      process.env.CEYPASS_REQUIRED = 'true';
       await ctx
         .knex('user')
         .where({ id: USER })

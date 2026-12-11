@@ -780,7 +780,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       enabled: true,
       kyc: !!process.env.CEYPASS_API_KEY,
       bank_accounts: !!process.env.CEYPASS_API_KEY,
-      required: false,
+      required: true,
     });
     // Without an API key: sign-in only
     delete process.env.CEYPASS_API_KEY;
@@ -789,7 +789,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       enabled: true,
       kyc: false,
       bank_accounts: false,
-      required: false,
+      required: true,
     });
     delete process.env.CEYPASS_CLIENT_ID;
     const off = await http().get('/auth/ceypass').expect(200);
