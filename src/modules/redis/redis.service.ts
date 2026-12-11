@@ -191,6 +191,19 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     return value;
   }
 
+  /** Read and delete `key` in one step (single use); null when missing or without Redis */
+  async take<T>(key: string): Promise<T | null> {
+    if (!this.redis) return null;
+    try {
+      const results = await this.redis.multi().get(key).del(key).exec();
+      const raw = results?.[0]?.[1];
+      return typeof raw === 'string' ? (JSON.parse(raw) as T) : null;
+    } catch (error) {
+      this.logger.warn(`Cache TAKE failed for ${key}: ${String(error)}`);
+      return null;
+    }
+  }
+
   async del(key: string): Promise<void> {
     if (!this.redis) return;
     try {

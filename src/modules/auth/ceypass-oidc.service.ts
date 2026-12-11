@@ -21,6 +21,13 @@ import {
 const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
 /** `contact` adds the member's email (and email_verified) to the ID token */
 const DEFAULT_SCOPE = 'openid contact';
+
+/** What we ask CeyPass for (CEYPASS_SCOPE, default `openid contact`) */
+export function ceypassScopes(): string[] {
+  return (process.env.CEYPASS_SCOPE || DEFAULT_SCOPE)
+    .split(/\s+/)
+    .filter(Boolean);
+}
 const TOKEN_TIMEOUT_MS = 10_000;
 const JWKS_TTL_MS = 10 * 60 * 1000;
 /** CeyPass's per-app id for a person (`lnk_` + base64url) */
@@ -76,6 +83,8 @@ export interface CeyPassLoginResult {
   returnTo: string;
   /** Set when a signed-in member is connecting CeyPass to their account */
   linkUserId: string | null;
+  /** Set when that connect started in the Mini App: its session (no cookie to check) */
+  linkSessionId: string | null;
 }
 
 /** A sign-in in progress, kept only in the browser's attempt cookie */
@@ -84,6 +93,8 @@ interface Attempt {
   codeVerifier: string;
   returnTo: string;
   linkUserId: string | null;
+  /** The Mini App session a connect started from (null on the web) */
+  linkSessionId?: string | null;
   /** ms since the epoch */
   expiresAt: number;
 }
@@ -171,7 +182,8 @@ export class CeyPassOidcService {
         typeof value.codeVerifier !== 'string' ||
         typeof value.returnTo !== 'string' ||
         typeof value.expiresAt !== 'number' ||
-        (value.linkUserId !== null && typeof value.linkUserId !== 'string')
+        (value.linkUserId !== null && typeof value.linkUserId !== 'string') ||
+        (value.linkSessionId != null && typeof value.linkSessionId !== 'string')
       ) {
         return null;
       }
@@ -216,6 +228,7 @@ export class CeyPassOidcService {
   start(params: {
     returnTo: unknown;
     linkUserId?: string | null;
+    linkSessionId?: string | null;
   }): CeyPassLoginStart {
     if (!this.isConfigured()) throw new LoginError('not_configured');
     const state = randomBytes(32).toString('base64url');
@@ -229,6 +242,7 @@ export class CeyPassOidcService {
       codeVerifier,
       returnTo: safeReturnTo(params.returnTo),
       linkUserId: params.linkUserId ?? null,
+      linkSessionId: params.linkSessionId ?? null,
       expiresAt: Date.now() + LOGIN_ATTEMPT_TTL_MS,
     });
 
@@ -236,7 +250,7 @@ export class CeyPassOidcService {
     url.searchParams.set('client_id', this.clientId as string);
     url.searchParams.set('redirect_uri', this.redirectUri() as string);
     url.searchParams.set('response_type', 'code');
-    url.searchParams.set('scope', process.env.CEYPASS_SCOPE || DEFAULT_SCOPE);
+    url.searchParams.set('scope', ceypassScopes().join(' '));
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
@@ -289,6 +303,7 @@ export class CeyPassOidcService {
       claims,
       returnTo: attempt.returnTo,
       linkUserId: attempt.linkUserId,
+      linkSessionId: attempt.linkSessionId ?? null,
     };
   }
 
