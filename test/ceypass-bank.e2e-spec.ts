@@ -419,6 +419,83 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     expect(old).toMatchObject({ is_active: true, status: 'VERIFIED' });
   });
 
+  const oldReviewedHere = async (status: 'VERIFIED' | 'PENDING_REVIEW') => {
+    const [row] = await ctx
+      .knex('user_bank_account')
+      .insert({
+        user_id: USER,
+        bank_code: 7010,
+        bank_name: 'Bank of Ceylon',
+        account_number: '1111222233',
+        account_name: 'TEST USER',
+        status,
+        statement_key: 'bank-statements/x/old.pdf',
+        ceypay_user_bank_id:
+          status === 'VERIFIED' ? '00000000-0000-4000-8000-000000000001' : null,
+      })
+      .returning<{ id: string }[]>('id');
+    return row.id;
+  };
+
+  it.each(['VERIFIED', 'PENDING_REVIEW'] as const)(
+    'chooses a CeyPass account over an active %s account reviewed here, which goes inactive',
+    async (status) => {
+      await link();
+      const oldId = await oldReviewedHere(status);
+      answers['GET /v1/bank-account/list'] = [list(BAC_1()), list(BAC_1())];
+      answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+        detail('bac_1', '1234567890'),
+      ];
+      const items = await picker();
+      expect(items.map((a) => [a.ceypassId, a.chosen])).toEqual([
+        ['bac_1', true],
+      ]);
+      const all = await rows();
+      expect(all.find((r) => r.id === oldId)).toMatchObject({
+        is_active: false,
+        status,
+      });
+      expect(
+        all.filter((r) => r.is_active).map((r) => r.ceypass_bank_account_id),
+      ).toEqual(['bac_1']);
+    },
+  );
+
+  it('keeps the old account while a sale to it is in flight', async () => {
+    await link();
+    const oldId = await oldReviewedHere('VERIFIED');
+    await ctx.knex('sell_order').insert({
+      id: '6f1b6a4e-1d1a-4c3e-9a51-3f0e7a1b2c3d',
+      user_id: USER,
+      user_bank_account_id: oldId,
+      status: 'COLLECTING',
+      sats: 20000,
+      fee_basis_points: 100,
+      btc_lkr_buying_rate: 21450000,
+      gross_lkr: 4290,
+      fee_lkr: 43,
+      bank_charge_lkr: 30,
+      amount_lkr: 4217,
+      expires_at: new Date(Date.now() + 60_000),
+    });
+    answers['GET /v1/bank-account/list'] = [list(BAC_1()), list(BAC_1())];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    // The read doesn't fail: nothing is chosen yet
+    const items = await picker();
+    expect(items.map((a) => [a.ceypassId, a.chosen])).toEqual([
+      ['bac_1', false],
+    ]);
+    const res = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_1')
+      .expect(409);
+    expect(res.body.message).toContain('in progress');
+    const all = await rows();
+    expect(all.find((r) => r.id === oldId)).toMatchObject({ is_active: true });
+    expect(all.filter((r) => r.is_active)).toHaveLength(1);
+  });
+
   it("skips a default whose holder isn't the person on the member's verified ID", async () => {
     await link();
     const theirs = verified('bac_4', {

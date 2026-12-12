@@ -758,9 +758,10 @@ export class BankAccountService implements OnModuleInit {
       const chosen = row;
       await this.knex.transaction(async (trx) => {
         await trx('user').where('id', userId).forNoKeyUpdate().first();
+        // Every other active row, older ones reviewed here too: one current
+        // account per member (uq_user_bank_account_current)
         const others = await trx<BankAccountRow>('user_bank_account')
           .where({ user_id: userId, is_active: true })
-          .whereNotNull('ceypass_bank_account_id')
           .whereNot('id', chosen.id)
           .pluck('id');
         const inFlight = await trx('sell_order')

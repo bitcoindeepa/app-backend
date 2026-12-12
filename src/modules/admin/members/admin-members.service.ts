@@ -1,10 +1,11 @@
 import { toApiNumber } from '../../../common/money';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import { MemberContactService } from '../../ceypass/member-contact.service';
 import { CeyPassKycService } from '../../ceypass/ceypass-kyc.service';
 import { mapLimit } from '../../../common/map-limit';
+import { errorMessage } from '../../../common/error-message';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import {
   adminRetired,
@@ -34,7 +35,10 @@ export interface AdminMember {
   phone: string | null;
   city: string | null;
   country: string | null;
-  kycStatus: KycStatus;
+  /** null when CeyPass couldn't be read for this member (`liveUnavailable`) */
+  kycStatus: KycStatus | null;
+  /** CeyPass didn't answer for this member: email, city, country and KYC are null */
+  liveUnavailable: boolean;
   joinedAt: string;
   /** Plan of the newest active subscription, if any */
   activePlan: string | null;
@@ -76,6 +80,8 @@ const hasActiveSubscription = (knex: Knex) =>
 
 @Injectable()
 export class AdminMembersService {
+  private readonly logger = new Logger(AdminMembersService.name);
+
   constructor(
     private readonly knexService: KnexService,
     private readonly memberContact: MemberContactService,
@@ -162,14 +168,31 @@ export class AdminMembersService {
 
     // Contact details and KYC live in CeyPass (plus the phone we keep):
     // read per row
-    const live = await mapLimit(rows, 8, async (row) => ({
-      contact:
-        row.ceypass_link_id || !this.memberContact.isOn()
-          ? await this.memberContact.contactFor(row)
-          : null,
-      kyc: await this.ceypassKyc.kycFor(row),
-    }));
-    const contacts = live.map((one) => one.contact);
+    // read per row. One member CeyPass can't read leaves their fields empty,
+    // never the whole page
+    let failed = 0;
+    let lastError = '';
+    const live = await mapLimit(rows, 8, async (row) => {
+      try {
+        return {
+          contact:
+            row.ceypass_link_id || !this.memberContact.isOn()
+              ? await this.memberContact.contactFor(row)
+              : null,
+          kyc: await this.ceypassKyc.kycFor(row),
+        };
+      } catch (error) {
+        failed += 1;
+        lastError = errorMessage(error);
+        return null;
+      }
+    });
+    if (failed) {
+      this.logger.warn(
+        `Admin members: CeyPass unreadable for ${failed} of ${rows.length} rows (${lastError})`,
+      );
+    }
+    const contacts = live.map((one) => one?.contact ?? null);
     const items = rows.map((row, index) => ({
       id: row.id,
       telegramId: adminTelegramId(row.id, row.telegram_id),
@@ -182,7 +205,8 @@ export class AdminMembersService {
       phone: row.phone,
       city: contacts[index]?.city ?? null,
       country: contacts[index]?.country ?? null,
-      kycStatus: live[index].kyc.status,
+      kycStatus: live[index]?.kyc.status ?? null,
+      liveUnavailable: live[index] === null,
       joinedAt: new Date(row.created_at).toISOString(),
       activePlan: row.active_plan,
       // Summed in SQL (numeric); API serialization only

@@ -1,6 +1,7 @@
 import * as request from 'supertest';
 import {
   createTestApp,
+  OTHER_USER,
   PACKAGE_WEEKLY,
   resetData,
   TestContext,
@@ -24,6 +25,8 @@ describe('Contact details from CeyPass (e2e)', () => {
   /** CeyPass's answer per path (query left out); the same every time */
   let answers: Record<string, { status?: number; body: unknown }>;
   let calls: string[];
+  /** A link CeyPass fails for (500) */
+  let failLink: string | null;
 
   const ceyPassUser = (over: Record<string, unknown> = {}) => ({
     body: {
@@ -73,12 +76,16 @@ describe('Contact details from CeyPass (e2e)', () => {
 
     answers = { '/v1/user': ceyPassUser(), '/v1/kyc': ceyPassKyc() };
     calls = [];
+    failLink = null;
     const realFetch = global.fetch;
     jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input instanceof Request ? input.url : input);
       if (!url.startsWith(CEYPASS)) return realFetch(input, init);
       const path = url.slice(CEYPASS.length).split('?')[0];
       calls.push(`${init?.method ?? 'GET'} ${path}`);
+      if (failLink && url.includes(failLink)) {
+        return new Response('{}', { status: 500 });
+      }
       const answer = answers[path];
       if (!answer) throw new Error(`No CeyPass answer for ${path}`);
       return new Response(JSON.stringify(answer.body), {
@@ -206,6 +213,40 @@ describe('Contact details from CeyPass (e2e)', () => {
       phone: '0771234567',
       city: 'Colombo 03',
       country: 'Sri Lanka',
+    });
+  });
+
+  it('still lists members when CeyPass fails for one of them', async () => {
+    const OTHER_LINK = 'lnk_ZyXwVuTsRqPoNmLk';
+    await ctx
+      .knex('user')
+      .where('id', OTHER_USER)
+      .update({ ceypass_link_id: OTHER_LINK });
+    failLink = OTHER_LINK;
+    const cookies = await signInAdmin(ctx);
+    const res = await http()
+      .get('/admin/members')
+      .set('Cookie', cookies)
+      .set('Origin', ADMIN_ORIGIN)
+      .expect(200);
+    const byId = new Map(
+      (res.body.items as Record<string, unknown>[]).map((item) => [
+        item.id,
+        item,
+      ]),
+    );
+    expect(byId.get(USER)).toMatchObject({
+      email: 'nimal@example.com',
+      kycStatus: 'APPROVED',
+      liveUnavailable: false,
+    });
+    expect(byId.get(OTHER_USER)).toMatchObject({
+      email: null,
+      city: null,
+      country: null,
+      kycStatus: null,
+      phone: '0771234567',
+      liveUnavailable: true,
     });
   });
 });
