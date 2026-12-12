@@ -65,8 +65,22 @@ export interface CeyPassKyc {
   document?: { type: string | null; number: string | null };
 }
 
-/** CeyPass's answer to a KYC import */
-export type KycImport = 'attached' | 'already_verified' | 'conflict';
+/**
+ * CeyPass's answer to a KYC import. `in_progress`: their own CeyPass
+ * verification is under way (ask again); `in_review`: CeyPass holds it for an
+ * admin (no ID number read, or an open review); `declined`: Didit declined
+ * them on CeyPass; `expired`: too old to attach.
+ */
+export const KYC_IMPORT_ANSWERS = [
+  'attached',
+  'already_verified',
+  'conflict',
+  'expired',
+  'in_progress',
+  'in_review',
+  'declined',
+] as const;
+export type KycImport = (typeof KYC_IMPORT_ANSWERS)[number];
 
 /** CeyPass's answer to a bank account import */
 export type BankImportStatus =
@@ -312,14 +326,10 @@ export class CeyPassApiService {
       IMPORT_TIMEOUT_MS,
     );
     const kyc = body.kyc;
-    if (
-      kyc !== 'attached' &&
-      kyc !== 'already_verified' &&
-      kyc !== 'conflict'
-    ) {
+    if (!KYC_IMPORT_ANSWERS.includes(kyc as KycImport)) {
       throw unexpected('the KYC import');
     }
-    return kyc;
+    return kyc as KycImport;
   }
 
   /**

@@ -125,6 +125,59 @@ export const diditKycToPush = (q: Knex.QueryBuilder, alias = 'user') =>
     })
     .whereNull(`${alias}.ceypass_kyc_import`);
 
+/** KYC answers after which CeyPass holds a verified identity: banks may go */
+const KYC_VERIFIED_ANSWERS = ['attached', 'already_verified'];
+
+/** Final KYC answers a human should hear about */
+const KYC_NOTICES: Record<string, string> = {
+  conflict: 'its ID number is verified on another CeyPass account',
+  expired:
+    'the verification is too old; the member should verify again on CeyPass',
+  declined: 'Didit declined this person on CeyPass',
+};
+
+/** A member whose Didit KYC is still to be pushed (same rule as diditKycToPush) */
+const kycStillDue = (m: MemberRow): boolean =>
+  m.kyc_status === KycStatus.APPROVED &&
+  !!m.kyc_session_id &&
+  (m.kyc_provider === 'didit' || m.kyc_provider === null) &&
+  m.ceypass_kyc_import === null;
+
+/**
+ * Whether the member's bank accounts may go: CeyPass checks the holder
+ * against a verified identity, so only once it has one. Our KYC push was
+ * attached (or they were already verified there), our sync shows CeyPass
+ * verified them, or there was no KYC of ours to push. Otherwise (a conflict,
+ * expired, declined, in review, refused) they wait unrecorded, and go once a
+ * later sync shows the member verified on CeyPass.
+ */
+export const banksMayGo = (m: MemberRow): boolean =>
+  (m.ceypass_kyc_import !== null &&
+    KYC_VERIFIED_ANSWERS.includes(m.ceypass_kyc_import)) ||
+  (m.kyc_provider === 'ceypass' && m.kyc_status === KycStatus.APPROVED) ||
+  (m.ceypass_kyc_import === null && !kycStillDue(m));
+
+/** banksMayGo as SQL, on the member row `"<alias>"` */
+const banksMayGoSql = (knex: Knex, alias = 'user') =>
+  knex.raw(
+    `(??.ceypass_kyc_import in ('attached', 'already_verified')
+      or (??.kyc_provider = 'ceypass' and ??.kyc_status = ?)
+      or (??.ceypass_kyc_import is null and not (
+        coalesce(??.kyc_status::text, '') = ? and ??.kyc_session_id is not null
+        and coalesce(??.kyc_provider, 'didit') = 'didit')))`,
+    [
+      alias,
+      alias,
+      alias,
+      KycStatus.APPROVED,
+      alias,
+      alias,
+      KycStatus.APPROVED,
+      alias,
+      alias,
+    ],
+  );
+
 /** Bank accounts we verified ourselves and haven't pushed */
 export const banksToPush = (knex: Knex, memberId: string) =>
   knex('user_bank_account')
@@ -140,8 +193,8 @@ export const banksToPush = (knex: Knex, memberId: string) =>
     >('id', 'bank_code', 'account_number', 'account_name', 'statement_key', 'reviewed_at');
 
 /**
- * Linked, not retired members with something still to push (their Didit KYC
- * or a bank account we verified), oldest first.
+ * Linked, not retired members with something still to push (their Didit KYC,
+ * or a bank account we verified once banksMayGo), oldest first.
  */
 export async function membersWithImportsToPush(knex: Knex): Promise<string[]> {
   return knex('user')
@@ -159,7 +212,8 @@ export async function membersWithImportsToPush(knex: Knex): Promise<string[]> {
             .where('b.is_active', true)
             .whereNull('b.ceypass_bank_account_id')
             .whereNotNull('b.statement_key')
-            .whereNull('b.ceypass_import');
+            .whereNull('b.ceypass_import')
+            .where(banksMayGoSql(knex));
         });
     })
     .orderBy('user.created_at', 'asc')
@@ -177,8 +231,9 @@ export async function membersWithImportsToPush(knex: Knex): Promise<string[]> {
  * duplicate account also gets CeyPass's id in `ceypass_bank_account_id`, so
  * the bank sync knows it. Anything not final (no answer, 5xx, setup missing)
  * records nothing and sets `retryLater`. Bank accounts wait until the KYC is
- * final: CeyPass checks the holder against the verified name. Throws only
- * on our own DB errors.
+ * final, and then only go when CeyPass holds a verified identity
+ * (banksMayGo); otherwise they stay unrecorded and are looked at again on
+ * the next push (a local check). Throws only on our own DB errors.
  */
 export async function pushImports(
   deps: ImportPushDeps,
@@ -210,6 +265,12 @@ export async function pushImports(
     result.kyc = kyc;
   }
 
+  const current = await deps
+    .knex<MemberRow>('user')
+    .where('id', memberId)
+    .first();
+  if (!current || !banksMayGo(current)) return result;
+
   for (const bank of await banksToPush(deps.knex, memberId)) {
     const recorded = await pushBank(deps, memberId, linkId, bank, result);
     if (recorded === null) result.retryLater = true;
@@ -239,11 +300,17 @@ async function pushKyc(
       member.kyc_session_id!,
       deps.diditAppId,
     );
-    recorded = await deps.ceypass.importKyc(linkId, token);
-    if (recorded === 'conflict') {
+    const answer = await deps.ceypass.importKyc(linkId, token);
+    // Their own CeyPass verification is under way: ask again later
+    if (answer === 'in_progress') {
+      deps.log(`KYC push for ${member.id}: in_progress, retried later`);
+      return null;
+    }
+    recorded = answer;
+    if (KYC_NOTICES[recorded]) {
       result.notices.push({
-        code: 'kyc_conflict',
-        message: `CeyPass didn't attach member ${member.id}'s Didit KYC: another verified identity conflicts, or Didit reports it expired`,
+        code: `kyc_${recorded}`,
+        message: `CeyPass didn't attach member ${member.id}'s Didit KYC: ${KYC_NOTICES[recorded]}`,
       });
     }
   } catch (error) {

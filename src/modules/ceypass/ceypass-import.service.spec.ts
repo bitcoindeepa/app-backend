@@ -89,7 +89,10 @@ describe('CeyPassImportService', () => {
     expect(telegramLogger.logAlert).toHaveBeenCalledWith(
       'CeyPass',
       expect.stringContaining('conflict'),
-      expect.objectContaining({ level: 'stopped' }),
+      expect.objectContaining({
+        level: 'stopped',
+        fields: expect.arrayContaining([['User', 'm1', 'user']]),
+      }),
     );
 
     const quiet = setup({ alertDue: false });

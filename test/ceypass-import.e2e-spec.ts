@@ -269,16 +269,84 @@ describe('CeyPass import push: bank accounts, sync, backfill (e2e)', () => {
     expect(sent('/v1/import/bank-account')).toHaveLength(0);
     expect((await bankRow(id)).ceypass_import).toBeNull();
 
-    // Didit refusing to share is final: recorded, then the banks go
+    // Didit refusing to share is final, but CeyPass has no verified identity
+    // to check the holder against: the banks wait, unrecorded
     ctx.didit.createShareToken.mockRejectedValueOnce(
       new DiditShareError(400, 'session not finished'),
     );
+    await push();
+    expect((await member(USER)).ceypass_kyc_import).toBe('didit_refused:400');
+    expect(sent('/v1/import/bank-account')).toHaveLength(0);
+    expect((await bankRow(id)).ceypass_import).toBeNull();
+  });
+
+  it('after a KYC conflict the banks wait, and go once our sync shows the member verified on CeyPass', async () => {
+    const id = await addVerifiedAccount();
+    answers['POST /v1/import/kyc'] = [{ body: { kyc: 'conflict' } }];
+    await push();
+    expect((await member(USER)).ceypass_kyc_import).toBe('conflict');
+    expect((await bankRow(id)).ceypass_import).toBeNull();
+
+    // Still not verified there: a later push sends nothing at all
+    await push();
+    expect(calls).toHaveLength(1);
+
+    await ctx
+      .knex('user')
+      .where('id', USER)
+      .update({ kyc_provider: 'ceypass', kyc_status: 'APPROVED' });
     answers['POST /v1/import/bank-account'] = [
       { body: { status: 'attached', bank_account_id: 'bac_1' } },
     ];
     await push();
-    expect((await member(USER)).ceypass_kyc_import).toBe('didit_refused:400');
+    expect(sent('/v1/import/kyc')).toHaveLength(1);
     expect((await bankRow(id)).ceypass_import).toBe('attached');
+  });
+
+  it('in_progress is retried; in_review, declined and expired are final and hold the banks', async () => {
+    const alert = ctx.app.get(TelegramLoggerService).logAlert as jest.Mock;
+    const id = await addVerifiedAccount();
+    answers['POST /v1/import/kyc'] = [
+      { body: { kyc: 'in_progress' } },
+      { body: { kyc: 'in_review' } },
+    ];
+    await push();
+    expect((await member(USER)).ceypass_kyc_import).toBeNull();
+    await push();
+    expect((await member(USER)).ceypass_kyc_import).toBe('in_review');
+    expect((await bankRow(id)).ceypass_import).toBeNull();
+    expect(alert).not.toHaveBeenCalled();
+
+    for (const kyc of ['declined', 'expired']) {
+      await ctx
+        .knex('user')
+        .where('id', USER)
+        .update({ ceypass_kyc_import: null });
+      answers['POST /v1/import/kyc'] = [{ body: { kyc } }];
+      await push();
+      expect((await member(USER)).ceypass_kyc_import).toBe(kyc);
+      expect(alert).toHaveBeenCalledWith(
+        'CeyPass',
+        expect.stringContaining(`CeyPass didn't attach member ${USER}`),
+        expect.objectContaining({ level: 'stopped' }),
+      );
+    }
+    expect(sent('/v1/import/bank-account')).toHaveLength(0);
+  });
+
+  it('a verification with no date is refused for good (verification_date_missing)', async () => {
+    answers['POST /v1/import/kyc'] = [
+      {
+        status: 422,
+        body: {
+          error: { code: 'verification_date_missing', message: 'no date' },
+        },
+      },
+    ];
+    await push();
+    expect((await member(USER)).ceypass_kyc_import).toBe(
+      'refused:verification_date_missing',
+    );
   });
 
   it('retries hourly what can change: email not confirmed, CeyPass setup (alerted as config)', async () => {

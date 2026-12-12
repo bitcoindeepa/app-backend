@@ -3,7 +3,10 @@ import { KnexService } from '../knex/knex.service';
 import { RedisService } from '../redis/redis.service';
 import { DiditService } from '../didit/didit.service';
 import { R2StorageService } from '../storage/r2-storage.service';
-import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../telegram-logger/telegram-logger.service';
 import { errorMessage } from '../../common/error-message';
 import { CeyPassApiService } from './ceypass-api.service';
 import {
@@ -117,10 +120,7 @@ export class CeyPassImportService {
                 ? 'config'
                 : 'stopped',
             title: 'Import not attached',
-            fields: [
-              ['Answer', notice.code, 'code'],
-              ['Member', memberId, 'code'],
-            ],
+            fields: [['Answer', notice.code, 'code'], userField(memberId)],
           },
         );
       }
