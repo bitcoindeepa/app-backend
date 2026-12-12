@@ -166,7 +166,8 @@ describe('KYC through CeyPass (e2e)', () => {
       session_id: 'kyc_1',
       url: 'https://verify.test/s',
     });
-    expect((await member())?.kyc_status).toBe('IN_PROGRESS');
+    // Nothing is copied here: CeyPass is read live
+    expect((await member())?.kyc_status).toBe('NOT_STARTED');
     expect(ctx.didit.createVerificationSession).not.toHaveBeenCalled();
 
     // The GET is signed over its path and query, with no body
@@ -206,7 +207,7 @@ describe('KYC through CeyPass (e2e)', () => {
     expect(res.body.code).toBe('ceypass_consent_required');
   });
 
-  it('keeps an approval Didit gave until the member verifies on CeyPass', async () => {
+  it('no longer counts a Didit approval: not in CeyPass means unverified', async () => {
     await link();
     await ctx.knex('user').where('id', USER).update({
       kyc_status: 'APPROVED',
@@ -218,14 +219,21 @@ describe('KYC through CeyPass (e2e)', () => {
       { body: { link_id: LINK, status: 'NOT_STARTED' } },
     ];
     const res = await http().get('/user/kyc/status').set(auth()).expect(200);
-    expect(res.body.status).toBe('APPROVED');
-    expect(await member()).toMatchObject({
-      kyc_status: 'APPROVED',
-      kyc_full_name: 'TEST USER',
+    expect(res.body.status).toBe('NOT_STARTED');
+    // KycVerifiedGuard reads the same (cached) answer
+    await http()
+      .post('/buy/payhere-link')
+      .set(auth())
+      .send({ amount_lkr: 1000 })
+      .expect(403);
+    const me = await http().get('/user/me').set(auth()).expect(200);
+    expect(me.body).toMatchObject({
+      kyc_status: 'NOT_STARTED',
+      kyc_full_name: null,
     });
   });
 
-  it("registers a Didit-approved member with CeyPay from Didit's decision", async () => {
+  it('never registers a member with CeyPay from Didit once CeyPass runs KYC', async () => {
     await link();
     await ctx.knex('user').where('id', USER).update({
       kyc_status: 'APPROVED',
@@ -236,41 +244,57 @@ describe('KYC through CeyPass (e2e)', () => {
       { body: { link_id: LINK, status: 'NOT_STARTED' } },
     ];
     const originator = ctx.app.get(CeyPayOriginatorService);
-    await originator.post(USER);
-    expect(ctx.didit.getDecision).toHaveBeenCalledWith('sess-didit');
-    expect(ctx.ceyPay.upsertUser).toHaveBeenCalledWith(
-      USER,
-      expect.objectContaining({ cddReference: 'sess-didit' }),
+    await expect(originator.post(USER)).rejects.toThrow(
+      'KYC on CeyPass is NOT_STARTED',
     );
+    expect(ctx.didit.getDecision).not.toHaveBeenCalled();
+    expect(ctx.ceyPay.upsertUser).not.toHaveBeenCalled();
   });
 
-  it('reads the status from CeyPass, keeps the ID name, and asks at most every 10 s', async () => {
+  it('reads the status live from CeyPass, copies nothing, and reuses it for 10 s', async () => {
     await link();
+    await ctx.knex('user').where('id', USER).update({ kyc_full_name: null });
     answers['GET /v1/kyc'] = [verified()];
     const res = await http().get('/user/kyc/status').set(auth()).expect(200);
     expect(res.body).toMatchObject({
       status: 'APPROVED',
+      verified_at: '2026-12-01T00:00:00.000Z',
       session_id: null,
       url: null,
     });
+    const me = await http().get('/user/me').set(auth()).expect(200);
+    expect(me.body).toMatchObject({
+      kyc_status: 'APPROVED',
+      kyc_full_name: 'NIMAL PERERA',
+    });
+    // Nothing written here, and never the ID number
     const row = await member();
-    expect(row?.kyc_full_name).toBe('NIMAL PERERA');
-    expect(row?.kyc_verified_at?.toISOString()).toBe(
-      '2026-12-01T00:00:00.000Z',
-    );
-    // The ID number is never stored
+    expect(row).toMatchObject({
+      kyc_status: 'NOT_STARTED',
+      kyc_full_name: null,
+    });
     expect(JSON.stringify(row)).not.toContain('199012345678');
-
-    await http().get('/user/kyc/status').set(auth()).expect(200);
     expect(calls).toHaveLength(1);
   });
 
-  it('keeps the last status when CeyPass is down', async () => {
+  it('says so when CeyPass is down, never falling back to the stored status', async () => {
     await link();
     await ctx.knex('user').where('id', USER).update({ kyc_status: 'APPROVED' });
-    answers['GET /v1/kyc'] = [new TypeError('fetch failed')];
-    const res = await http().get('/user/kyc/status').set(auth()).expect(200);
-    expect(res.body.status).toBe('APPROVED');
+    answers['GET /v1/kyc'] = [
+      new TypeError('fetch failed'),
+      new TypeError('fetch failed'),
+      new TypeError('fetch failed'),
+    ];
+    const res = await http().get('/user/kyc/status').set(auth()).expect(503);
+    expect(res.body.code).toBe('ceypass_unavailable');
+    await http()
+      .post('/buy/payhere-link')
+      .set(auth())
+      .send({ amount_lkr: 1000 })
+      .expect(503);
+    // The profile still loads (the app needs it), with no KYC fields
+    const me = await http().get('/user/me').set(auth()).expect(200);
+    expect(me.body.kyc_status).toBeNull();
   });
 
   it('follows kyc.updated: verified, then failed', async () => {
@@ -285,14 +309,22 @@ describe('KYC through CeyPass (e2e)', () => {
       link_id: LINK,
       created_at: new Date().toISOString(),
     };
-    await webhook(event).expect(200);
-    expect((await member())?.kyc_status).toBe('APPROVED');
+    const status = async () =>
+      (await http().get('/user/kyc/status').set(auth()).expect(200)).body as {
+        status: string;
+        rejection_reason: string | null;
+      };
+    expect((await status()).status).toBe('APPROVED');
+    // Cached: the next read doesn't ask until the webhook says it changed
+    expect((await status()).status).toBe('APPROVED');
+    expect(calls).toHaveLength(1);
 
-    await webhook({ ...event, id: 'evt_2' }).expect(200);
-    const row = await member();
-    expect(row?.kyc_status).toBe('DECLINED');
-    expect(row?.kyc_full_name).toBeNull();
-    expect(row?.kyc_rejection_reason).toContain('Verification failed');
+    await webhook(event).expect(200);
+    const failed = await status();
+    expect(failed.status).toBe('DECLINED');
+    expect(failed.rejection_reason).toContain('Verification failed');
+    // Still nothing copied
+    expect((await member())?.kyc_status).toBe('NOT_STARTED');
   });
 
   it('refuses a webhook it cannot verify, and ignores what it does not handle', async () => {
@@ -309,50 +341,9 @@ describe('KYC through CeyPass (e2e)', () => {
     await webhook({ ...event, link_id: 'lnk_unknown_member' }).expect(200);
     expect(calls).toHaveLength(0);
 
-    // CeyPass down: 503 so it sends the event again
-    answers['GET /v1/kyc'] = [new TypeError('fetch failed')];
-    await webhook(event).expect(503);
-  });
-
-  it('keeps Didit in charge until CeyPass has a status: a review goes on, an expiry applies', async () => {
-    await link();
-    await ctx.knex('user').where('id', USER).update({
-      kyc_status: 'IN_REVIEW',
-      kyc_provider: 'didit',
-      kyc_session_id: 'sess-didit',
-    });
-    // CeyPass knows nothing yet: the Didit review stays
-    answers['GET /v1/kyc'] = [
-      { body: { link_id: LINK, status: 'NOT_STARTED' } },
-    ];
-    await http().get('/user/kyc/status').set(auth()).expect(200);
-    expect((await member())?.kyc_status).toBe('IN_REVIEW');
-
-    // Didit's reviewer approves: applied
-    const approved = diditWebhook({
-      session_id: 'sess-didit',
-      status: 'Approved',
-      webhook_type: 'status.updated',
-    });
-    await http()
-      .post('/didit/webhook')
-      .set(approved.headers)
-      .send(approved.raw)
-      .expect(201);
-    expect((await member())?.kyc_status).toBe('APPROVED');
-
-    // Later the ID expires on Didit: applied too, not kept approved
-    const expired = diditWebhook({
-      session_id: 'sess-didit',
-      status: 'Kyc Expired',
-      webhook_type: 'status.updated',
-    });
-    await http()
-      .post('/didit/webhook')
-      .set(expired.headers)
-      .send(expired.raw)
-      .expect(201);
-    expect((await member())?.kyc_status).not.toBe('APPROVED');
+    // kyc.updated only drops the cache: CeyPass isn't called
+    await webhook(event).expect(200);
+    expect(calls).toHaveLength(0);
   });
 
   it('ignores a late Didit result once CeyPass runs their KYC', async () => {

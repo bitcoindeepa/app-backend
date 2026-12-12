@@ -210,26 +210,24 @@ export class BankAccountService implements OnModuleInit {
   }
 
   /**
-   * The name read from the member's ID. Stored when KYC is approved;
-   * fetched (and stored) if it is missing: from CeyPass (kyc.profile) when it
-   * runs the member's KYC, else from Didit. first_name / last_name
-   * are the Telegram profile name, which the member can change, so they are
-   * never used to judge whose account this is.
+   * The name read from the member's ID, or null when it can't be read now.
+   * While CeyPass runs KYC: live from CeyPass (kyc.profile, once verified;
+   * a Didit approval no longer counts). Otherwise the stored Didit name,
+   * fetched (and stored) if missing. first_name / last_name are the
+   * Telegram profile name, which the member can change, so they are never
+   * used to judge whose account this is.
    */
   async verifiedNameFor(user: User): Promise<string | null> {
-    if (user.kyc_full_name) return user.kyc_full_name;
-    if (this.ceypassKyc.isEnabled() && user.ceypass_link_id) {
-      const kyc = await this.ceypassKyc
-        .sync(user.id, user.ceypass_link_id)
-        .catch((error: unknown) => {
-          this.logger.warn(
-            `Could not fetch the verified name for user ${user.id}: ${errorMessage(error)}`,
-          );
-          return null;
-        });
-      if (kyc?.status === 'VERIFIED') return kyc.profile?.fullName ?? null;
-      // Verified by Didit before CeyPass ran KYC: read it from Didit below
+    if (this.ceypassKyc.isEnabled()) {
+      const kyc = await this.ceypassKyc.kycFor(user).catch((error: unknown) => {
+        this.logger.warn(
+          `Could not fetch the verified name for user ${user.id}: ${errorMessage(error)}`,
+        );
+        return null;
+      });
+      return kyc?.full_name ?? null;
     }
+    if (user.kyc_full_name) return user.kyc_full_name;
     if (!user.kyc_session_id) return null;
     const session = await this.diditService
       .getSession(user.kyc_session_id)
@@ -246,6 +244,16 @@ export class BankAccountService implements OnModuleInit {
         .update({ kyc_full_name: name });
     }
     return name;
+  }
+
+  /**
+   * The member's KYC status read live from CeyPass while it runs KYC, or
+   * null: then the stored (Didit) status is the answer.
+   */
+  private async liveKycStatus(userId: string): Promise<KycStatus | null> {
+    if (!this.ceypassKyc.isEnabled()) return null;
+    const user = await this.userService.getUserOrThrow(userId);
+    return (await this.ceypassKyc.kycFor(user)).status;
   }
 
   private get knex(): Knex {
@@ -1014,6 +1022,8 @@ export class BankAccountService implements OnModuleInit {
       );
     }
 
+    // KYC on CeyPass: read live with nothing held (never across a lock)
+    const liveKyc = await this.liveKycStatus(account.user_id);
     const outcome = await this.knex.transaction(async (trx) => {
       // FOR SHARE: holds off a KYC change until we commit, without blocking
       // inserts that reference the member (they only need FOR KEY SHARE)
@@ -1021,8 +1031,9 @@ export class BankAccountService implements OnModuleInit {
         .where('id', account.user_id)
         .forShare()
         .first<{ kyc_status: KycStatus }>();
-      if (current.kyc_status !== KycStatus.APPROVED) {
-        return { kycStatus: current.kyc_status } as const;
+      const kycStatus = liveKyc ?? current.kyc_status;
+      if (kycStatus !== KycStatus.APPROVED) {
+        return { kycStatus } as const;
       }
       const [updated] = await trx<BankAccountRow>('user_bank_account')
         .where({
@@ -1138,6 +1149,11 @@ export class BankAccountService implements OnModuleInit {
     id: string,
     source: 'admin' | 'ceypass' = 'admin',
   ) {
+    // KYC on CeyPass: read live before the transaction (nothing held)
+    const owner = await this.knex('user_bank_account')
+      .where('id', id)
+      .first<{ user_id: string } | undefined>('user_id');
+    const liveKyc = owner ? await this.liveKycStatus(owner.user_id) : null;
     return this.knex.transaction(async (trx) => {
       const account = await this.lockPending(trx, id, source);
       const user = await trx('user').where('id', account.user_id).first<{
@@ -1145,9 +1161,13 @@ export class BankAccountService implements OnModuleInit {
         ceypay_user_id: string | null;
         kyc_status: KycStatus;
       }>();
-      if (user.kyc_status !== KycStatus.APPROVED) {
+      const kycStatus =
+        account.user_id === owner?.user_id && liveKyc
+          ? liveKyc
+          : user.kyc_status;
+      if (kycStatus !== KycStatus.APPROVED) {
         throw new ConflictException(
-          `The member's KYC is no longer approved (${user.kyc_status})`,
+          `The member's KYC is no longer approved (${kycStatus})`,
         );
       }
       const [claimed] = await trx<BankAccountRow>('user_bank_account')

@@ -14,6 +14,7 @@ import {
   userField,
 } from '../telegram-logger/telegram-logger.service';
 import { LarkService } from '../lark/lark.service';
+import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { kycIssuesFrom } from '../didit/kyc-issues.util';
 import { verifiedNameFrom } from '../didit/verified-name.util';
 import { diditSessionConsoleUrl } from '../didit/console-url.util';
@@ -101,9 +102,9 @@ export interface KycStatusUpdate {
 
 export interface KycStatusInfo {
   status: KycStatusType;
-  verified_at?: Date;
-  rejection_reason?: string;
-  session_id?: string;
+  verified_at?: Date | null;
+  rejection_reason?: string | null;
+  session_id?: string | null;
 }
 
 /** A CeyPass member's name until CeyPass shares one (`profile` scope) */
@@ -121,6 +122,7 @@ export class UserService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly larkService: LarkService,
     private readonly configService: ConfigService,
+    private readonly ceypassKyc: CeyPassKycService,
   ) {}
 
   /**
@@ -615,8 +617,21 @@ export class UserService {
       .first();
   }
 
+  /**
+   * The member's KYC as every gate reads it (KycVerifiedGuard, /user/me,
+   * /user/kyc/status): live from CeyPass while it runs KYC (not in CeyPass =
+   * not started), else the stored Didit result.
+   */
   async getKycStatus(userId: string): Promise<KycStatusInfo> {
-    return this.toKycStatus(await this.getUserOrThrow(userId));
+    const user = await this.getUserOrThrow(userId);
+    if (!this.ceypassKyc.isEnabled()) return this.toKycStatus(user);
+    const kyc = await this.ceypassKyc.kycFor(user);
+    return {
+      status: kyc.status,
+      verified_at: kyc.verified_at,
+      rejection_reason: kyc.rejection_reason,
+      session_id: null,
+    };
   }
 
   toKycStatus(user: User): KycStatusInfo {

@@ -17,7 +17,7 @@ const APP = 'https://app.example.test';
 
 type Answer = { status?: number; body: Record<string, unknown> } | Error;
 
-const kyc = {
+const kyc: Answer = {
   body: {
     link_id: LINK,
     status: 'VERIFIED',
@@ -133,7 +133,10 @@ describe('Bank accounts through CeyPass (e2e)', () => {
         path,
         raw: typeof init?.body === 'string' ? init.body : '',
       });
-      const answer = answers[`${method} ${path.split('?')[0]}`]?.shift();
+      const key = `${method} ${path.split('?')[0]}`;
+      // KYC is read live by every KYC gate: verified unless a test says otherwise
+      const answer =
+        answers[key]?.shift() ?? (key === 'GET /v1/kyc' ? kyc : undefined);
       if (!answer) throw new Error(`No CeyPass answer for ${method} ${path}`);
       if (answer instanceof Error) throw answer;
       return new Response(JSON.stringify(answer.body), {
@@ -150,16 +153,17 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     }
   });
 
-  it('asks a member without CeyPass to connect it first', async () => {
+  it('treats a member without CeyPass as unverified', async () => {
     // A web session: a Mini App one is stopped first by the CeyPass gate (403)
     await ctx
       .knex('user_session')
       .where({ user_id: USER })
       .update({ kind: 'web' });
+    // Their stored (Didit) approval doesn't count: KYC is CeyPass's
     const res = await asUser(ctx, USER)
       .post('/bank-accounts/ceypass-session', { returnTo: '/settings' })
-      .expect(409);
-    expect(res.body.code).toBe('ceypass_required');
+      .expect(403);
+    expect(res.body.message).toContain('KYC verification not started');
     expect(calls).toHaveLength(0);
   });
 
@@ -189,7 +193,8 @@ describe('Bank accounts through CeyPass (e2e)', () => {
       .expect(201);
     expect(res.body).toEqual({ url: `${CEYPASS}/bank/add?session=bls_x` });
     // An unsafe return path falls back to the app's root
-    expect(JSON.parse(calls[0].raw)).toEqual({
+    const session = calls.find((c) => c.path === '/v1/bank-account/session');
+    expect(JSON.parse(session!.raw)).toEqual({
       link_id: LINK,
       return_url: `${APP}/`,
     });
@@ -385,10 +390,19 @@ describe('Bank accounts through CeyPass (e2e)', () => {
 
   it("refuses an account whose holder isn't the person on the member's verified ID", async () => {
     await link();
-    await ctx
-      .knex('user')
-      .where('id', USER)
-      .update({ kyc_full_name: 'SOMEONE ELSE ENTIRELY' });
+    // The name on their ID, read live from CeyPass
+    const someoneElse: Answer = {
+      body: {
+        ...(kyc as { body: Record<string, unknown> }).body,
+        profile: {
+          full_name: 'SOMEONE ELSE ENTIRELY',
+          date_of_birth: '1990-01-15',
+          nationality: 'Sri Lanka',
+          nationality_code: 'LKA',
+        },
+      },
+    };
+    answers['GET /v1/kyc'] = [someoneElse, someoneElse, someoneElse];
     const other = ceypassAccount({
       status: 'VERIFIED',
       submitted_by_this_product: false,

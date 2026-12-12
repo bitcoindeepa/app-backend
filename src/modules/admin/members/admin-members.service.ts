@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import { MemberContactService } from '../../ceypass/member-contact.service';
+import { CeyPassKycService } from '../../ceypass/ceypass-kyc.service';
 import { mapLimit } from '../../../common/map-limit';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import {
@@ -78,6 +79,7 @@ export class AdminMembersService {
   constructor(
     private readonly knexService: KnexService,
     private readonly memberContact: MemberContactService,
+    private readonly ceypassKyc: CeyPassKycService,
   ) {}
 
   async list(query: ListMembersQueryDto): Promise<Page<AdminMember>> {
@@ -85,6 +87,7 @@ export class AdminMembersService {
     const knex = this.knexService.knex;
 
     const filtered = knex('user as u').modify((qb: Knex.QueryBuilder) => {
+      // The stored status (Didit era): KYC itself is read live per row below
       if (kyc) qb.where('u.kyc_status', kyc);
       if (subscription === 'active') {
         qb.whereExists(hasActiveSubscription(knex));
@@ -157,12 +160,16 @@ export class AdminMembersService {
         .limit(pageSize) as Promise<Row[]>,
     ]);
 
-    // Contact details live in CeyPass (plus the phone we keep): read per row
-    const contacts = await mapLimit(rows, 8, (row) =>
-      row.ceypass_link_id || !this.memberContact.isOn()
-        ? this.memberContact.contactFor(row)
-        : Promise.resolve(null),
-    );
+    // Contact details and KYC live in CeyPass (plus the phone we keep):
+    // read per row
+    const live = await mapLimit(rows, 8, async (row) => ({
+      contact:
+        row.ceypass_link_id || !this.memberContact.isOn()
+          ? await this.memberContact.contactFor(row)
+          : null,
+      kyc: await this.ceypassKyc.kycFor(row),
+    }));
+    const contacts = live.map((one) => one.contact);
     const items = rows.map((row, index) => ({
       id: row.id,
       telegramId: adminTelegramId(row.id, row.telegram_id),
@@ -175,7 +182,7 @@ export class AdminMembersService {
       phone: row.phone,
       city: contacts[index]?.city ?? null,
       country: contacts[index]?.country ?? null,
-      kycStatus: row.kyc_status,
+      kycStatus: live[index].kyc.status,
       joinedAt: new Date(row.created_at).toISOString(),
       activePlan: row.active_plan,
       // Summed in SQL (numeric); API serialization only

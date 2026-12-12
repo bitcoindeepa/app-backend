@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
+import { CeyPassKycService } from '../../ceypass/ceypass-kyc.service';
+import { mapLimit } from '../../../common/map-limit';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import { BankAccountStatus } from '../../bank-account/bank-account.constants';
 import {
@@ -50,6 +52,7 @@ type Row = {
   last_name: string | null;
   kyc_full_name: string | null;
   kyc_status: KycStatus;
+  ceypass_link_id: string | null;
   account_name: string;
   name_match_score: string | null;
   bank_code: number;
@@ -64,7 +67,10 @@ type Row = {
 
 @Injectable()
 export class AdminBankReviewsService {
-  constructor(private readonly knexService: KnexService) {}
+  constructor(
+    private readonly knexService: KnexService,
+    private readonly ceypassKyc: CeyPassKycService,
+  ) {}
 
   async list(query: ListBankReviewsQueryDto): Promise<Page<AdminBankReview>> {
     const { page, pageSize, q } = query;
@@ -118,6 +124,7 @@ export class AdminBankReviewsService {
           'u.last_name',
           'u.kyc_full_name',
           'u.kyc_status',
+          'u.ceypass_link_id',
           'b.account_name',
           'b.name_match_score',
           'b.bank_code',
@@ -134,14 +141,18 @@ export class AdminBankReviewsService {
         .limit(pageSize) as Promise<Row[]>,
     ]);
 
-    const items = rows.map((row) => ({
+    // KYC (status and the name on the ID) is read live per row
+    const kycs = await mapLimit(rows, 8, (row) =>
+      this.ceypassKyc.kycFor({ ...row, id: row.user_id }),
+    );
+    const items = rows.map((row, index) => ({
       id: row.id,
       userId: row.user_id,
       telegramId: adminTelegramId(row.user_id, row.telegram_id),
       ...adminRetired(row),
       memberName: [row.first_name, row.last_name].filter(Boolean).join(' '),
-      verifiedName: row.kyc_full_name,
-      kycStatus: row.kyc_status,
+      verifiedName: kycs[index].full_name,
+      kycStatus: kycs[index].status,
       accountName: row.account_name,
       nameMatchScore:
         row.name_match_score === null ? null : Number(row.name_match_score),
