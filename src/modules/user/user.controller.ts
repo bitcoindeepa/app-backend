@@ -26,6 +26,7 @@ import { JwtPayload } from '../auth/auth.service';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
 import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 import { CheckoutDetailsDto } from './dto/checkout-details.dto';
+import { KycInitiateDto } from './dto/kyc-initiate.dto';
 import { MemberContactService } from '../ceypass/member-contact.service';
 import { SetAvatarDto } from './dto/set-avatar.dto';
 import { TelegramQuestionDto } from './dto/telegram-question.dto';
@@ -186,7 +187,10 @@ export class UserController {
    */
   @Post('kyc/initiate')
   @UseGuards(ConditionalAuthGuard)
-  async initiateKyc(@CurrentUser() user: JwtPayload) {
+  async initiateKyc(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: KycInitiateDto,
+  ) {
     const member = await this.userService.getUserOrThrow(user.id);
     if (!this.ceypassKyc.isEnabled()) {
       throw new GoneException({
@@ -194,7 +198,7 @@ export class UserController {
         message: 'Identity verification runs on CeyPass.',
       });
     }
-    return this.initiateCeyPassKyc(user, member);
+    return this.initiateCeyPassKyc(user, member, body?.returnTo);
   }
 
   /** `{ status, verified_at, rejection_reason, session_id, url }`, read live from CeyPass */
@@ -214,7 +218,11 @@ export class UserController {
    * ceypass_required: the app sends them to Connect CeyPass). Resumes their
    * unfinished CeyPass session, else starts one.
    */
-  private async initiateCeyPassKyc(user: JwtPayload, member: User) {
+  private async initiateCeyPassKyc(
+    user: JwtPayload,
+    member: User,
+    returnTo?: string,
+  ) {
     if (!member.ceypass_link_id) {
       throw new ConflictException({
         code: 'ceypass_required',
@@ -237,7 +245,7 @@ export class UserController {
       user,
       async () => {
         try {
-          return await this.ceypassKyc.start(linkId);
+          return await this.ceypassKyc.start(linkId, returnTo);
         } catch (error) {
           if (
             error instanceof CeyPassApiError &&

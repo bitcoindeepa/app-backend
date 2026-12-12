@@ -885,7 +885,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       kyc: !!process.env.CEYPASS_API_KEY,
       bank_accounts: !!process.env.CEYPASS_API_KEY,
       required: !!process.env.CEYPASS_API_KEY,
-      manage_url: CEYPASS,
+      manage_url: `${CEYPASS}/profile`,
     });
     // Without an API key: sign-in only, and no Mini App gate
     delete process.env.CEYPASS_API_KEY;
@@ -895,7 +895,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       kyc: false,
       bank_accounts: false,
       required: false,
-      manage_url: CEYPASS,
+      manage_url: `${CEYPASS}/profile`,
     });
     delete process.env.CEYPASS_CLIENT_ID;
     const off = await http().get('/auth/ceypass').expect(200);

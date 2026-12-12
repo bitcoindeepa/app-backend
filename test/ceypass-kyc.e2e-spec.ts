@@ -90,9 +90,11 @@ describe('KYC through CeyPass (e2e)', () => {
       'CEYPASS_CLIENT_ID',
       'CEYPASS_API_KEY',
       'CEYPASS_WEBHOOK_SECRET',
+      'APP_URL',
     ]) {
       env[key] = process.env[key];
     }
+    delete process.env.APP_URL;
     process.env.CEYPASS_URL = CEYPASS;
     process.env.CEYPASS_CLIENT_ID = 'bd-client';
     process.env.CEYPASS_API_KEY = `${KEY_ID}.${KEY_SECRET}`;
@@ -181,7 +183,55 @@ describe('KYC through CeyPass (e2e)', () => {
       .update(`v2\n${read.headers['x-timestamp']}\nGET\n${read.path}\n`)
       .digest('hex');
     expect(read.headers['x-signature']).toBe(`v2=${expected}`);
+    // No APP_URL: nowhere to send them back to, so no callback
     expect(JSON.parse(calls[1].raw)).toEqual({ link_id: LINK });
+  });
+
+  it('sends the member back to the app once they finish verifying', async () => {
+    await link();
+    process.env.APP_URL = 'https://app.example.test/';
+    const session = {
+      body: {
+        result: 'resumed',
+        kyc_status: 'PENDING',
+        workflow: 'id_liveness',
+        session: { id: 'kyc_1', url: 'https://verify.test/s' },
+      },
+    };
+    const notStarted = { body: { link_id: LINK, status: 'NOT_STARTED' } };
+    answers['GET /v1/kyc'] = [notStarted, notStarted, notStarted];
+    answers['POST /v1/kyc/session'] = [session, session, session];
+    const sent = () =>
+      JSON.parse(calls.filter((c) => c.method === 'POST').at(-1)!.raw) as {
+        callback_url?: string;
+      };
+
+    // Left out: the verification page
+    await http().post('/user/kyc/initiate').set(auth()).send({}).expect(201);
+    expect(sent()).toEqual({
+      link_id: LINK,
+      callback_url: 'https://app.example.test/verification?kyc=done',
+    });
+
+    // A same-app path, its own query kept
+    await http()
+      .post('/user/kyc/initiate')
+      .set(auth())
+      .send({ returnTo: '/dashboard?tab=wallet' })
+      .expect(201);
+    expect(sent().callback_url).toBe(
+      'https://app.example.test/dashboard?tab=wallet&kyc=done',
+    );
+
+    // Another host is never a way out of the app: the verification page
+    await http()
+      .post('/user/kyc/initiate')
+      .set(auth())
+      .send({ returnTo: '//evil.test/x' })
+      .expect(201);
+    expect(sent().callback_url).toBe(
+      'https://app.example.test/verification?kyc=done',
+    );
   });
 
   it('refuses to start again once verified or in review', async () => {

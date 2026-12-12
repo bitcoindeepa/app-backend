@@ -202,13 +202,17 @@ export class CeyPassApiService {
 
   /**
    * A verification session for the member (their unfinished one again, if
-   * any). `url` is for the member only: never store or log it.
+   * any). `url` is for the member only: never store or log it. With
+   * `callbackUrl` (https, on our product domain) Didit sends the member there
+   * once they finish, instead of leaving them on its "close this page".
    */
   async createKycSession(
     linkId: string,
+    callbackUrl?: string,
   ): Promise<{ sessionId: string; url: string; status: CeyPassKycStatus }> {
     const body = await this.request('POST', '/v1/kyc/session', {
       link_id: linkId,
+      ...(callbackUrl ? { callback_url: callbackUrl } : {}),
     });
     const session = (body.session ?? {}) as Json;
     return {
