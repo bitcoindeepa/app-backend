@@ -192,7 +192,7 @@ export class AuthController {
    * - required: Mini App members must connect CeyPass first
    *   (whenever `enabled` and the API is on, as `kyc`; until they do,
    *   403 ceypass_required)
-   * - manage_url: CeyPass's own site, where members change their details
+   * - manage_url: CeyPass's profile page, where members change their details
    *   and bank accounts (null while Sign in with CeyPass is off)
    */
   @Get('ceypass')
@@ -210,7 +210,7 @@ export class AuthController {
       kyc: api,
       bank_accounts: api,
       required: isCeyPassRequired(),
-      manage_url: enabled ? this.ceypass.baseUrl() : null,
+      manage_url: enabled ? `${this.ceypass.baseUrl()}/profile` : null,
     };
   }
 
