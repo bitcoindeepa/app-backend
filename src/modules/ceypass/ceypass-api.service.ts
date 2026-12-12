@@ -65,6 +65,15 @@ export interface CeyPassKyc {
   document?: { type: string | null; number: string | null };
 }
 
+/** GET /v1/user: what the member allowed us to read */
+export interface CeyPassUser {
+  linkId: string;
+  /** Verified email (scope contact); null until verified */
+  email: string | null;
+  /** The name they asked to be called (scope profile) */
+  name: string | null;
+}
+
 export type CeyPassBankStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
 
 /** A bank account on CeyPass, as this app may see it (never the full number) */
@@ -79,6 +88,10 @@ export interface CeyPassBankAccount {
   /** We sent it (through CeyPass's page): we see it in review and rejected too */
   submittedByUs: boolean;
   rejectionReason: string | null;
+  /** The member's default account on CeyPass */
+  isDefault: boolean;
+  createdAt: string | null;
+  reviewedAt: string | null;
 }
 
 /** A CeyPass webhook event (POST /ceypass/webhook) */
@@ -133,6 +146,25 @@ export class CeyPassApiService {
   }
 
   /** The member's KYC status and the details they allowed */
+  /**
+   * GET /v1/user: the member's verified email (scope `contact`; null until
+   * they proved it to CeyPass) and display name (scope `profile`). No phone:
+   * CeyPass doesn't verify phone numbers.
+   */
+  async getUser(linkId: string): Promise<CeyPassUser> {
+    const body = await this.request(
+      'GET',
+      `/v1/user?link_id=${encodeURIComponent(linkId)}`,
+    );
+    const textOrNull = (value: unknown) =>
+      typeof value === 'string' && value.trim() ? value.trim() : null;
+    return {
+      linkId: String(body.link_id),
+      email: textOrNull(body.email),
+      name: textOrNull(body.name),
+    };
+  }
+
   async getKyc(linkId: string): Promise<CeyPassKyc> {
     const body = await this.request(
       'GET',
@@ -272,6 +304,9 @@ export class CeyPassApiService {
       submittedByUs: row.submitted_by_this_product === true,
       rejectionReason:
         typeof row.rejection_reason === 'string' ? row.rejection_reason : null,
+      isDefault: row.is_default === true,
+      createdAt: typeof row.created_at === 'string' ? row.created_at : null,
+      reviewedAt: typeof row.reviewed_at === 'string' ? row.reviewed_at : null,
     }));
   }
 

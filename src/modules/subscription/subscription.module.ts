@@ -1,3 +1,4 @@
+import { CeyPassModule } from '../ceypass/ceypass.module';
 import { Module } from '@nestjs/common';
 import { SubscriptionService } from './subscription.service';
 import { SubscriptionController } from './subscription.controller';
@@ -14,6 +15,7 @@ import { TelegramLoggerModule } from '../telegram-logger/telegram-logger.module'
     KnexModule,
     AuthModule,
     UserModule,
+    CeyPassModule,
     PackageModule,
     PayHereModule,
     RedisModule,

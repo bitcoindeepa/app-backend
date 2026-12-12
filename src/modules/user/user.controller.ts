@@ -7,8 +7,9 @@ import {
   Param,
   Patch,
   Query,
-  UsePipes,
-  ValidationPipe,
+  Put,
+  GoneException,
+  BadRequestException,
   HttpException,
   HttpStatus,
   ConflictException,
@@ -24,12 +25,12 @@ import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
 import { AllowWithoutCeyPass } from '../auth/ceypass-required';
-import { UpdateProfileDto } from './dto/update-profile.dto';
+import { CheckoutDetailsDto } from './dto/checkout-details.dto';
+import { MemberContactService } from '../ceypass/member-contact.service';
 import { SetAvatarDto } from './dto/set-avatar.dto';
 import { TelegramQuestionDto } from './dto/telegram-question.dto';
 import { ClaimUsernameDto, UsernameQueryDto } from './dto/claim-username.dto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
-import { DiditService } from '../didit/didit.service';
 import { KycStatus } from './enums/kyc-status.enum';
 
 @Controller('user')
@@ -39,37 +40,45 @@ export class UserController {
   constructor(
     private readonly userService: UserService,
     private readonly telegramLoggerService: TelegramLoggerService,
-    private readonly diditService: DiditService,
     private readonly ceypassKyc: CeyPassKycService,
+    private readonly memberContact: MemberContactService,
   ) {}
 
-  // Basic registration (id, first_name, last_name) happens automatically
-  // on Telegram login (see AuthController) — this completes the profile
-  // with the details Telegram doesn't provide.
+  /**
+   * The old profile form. Name, email and address live in CeyPass now, and
+   * the phone is asked for at checkout (PUT /user/checkout-details), so this
+   * saves nothing: 410 for older apps.
+   */
   @Post()
   @UseGuards(ConditionalAuthGuard)
-  @UsePipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-      transformOptions: { enableImplicitConversion: true },
-    }),
-  )
-  async updateProfile(
-    @CurrentUser() user: JwtPayload,
-    @Body() updateProfileDto: UpdateProfileDto,
-  ) {
-    await this.userService.getUserOrThrow(user.id);
+  updateProfile(): never {
+    throw new GoneException({
+      code: 'profile_managed_by_ceypass',
+      message:
+        'Your details are managed in CeyPass. Bitcoin Deepa asks for anything else at checkout.',
+    });
+  }
 
-    return this.telegramLoggerService.trackAction(
-      '🪪 Profile completed',
-      user,
-      async () => {
-        await this.userService.updateProfileDetails(user.id, updateProfileDto);
-        return { success: true };
-      },
-    );
+  /**
+   * The checkout step: a PayHere checkout answered 409
+   * `checkout_details_required` with `missing`; the app asks for the phone
+   * and/or address, saves them here, then tries the checkout again. Returns
+   * what is still missing (`email` = confirm it on CeyPass).
+   */
+  @Put('checkout-details')
+  @UseGuards(ConditionalAuthGuard)
+  async saveCheckoutDetails(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: CheckoutDetailsDto,
+  ) {
+    if (!body.address !== !body.city) {
+      throw new BadRequestException('Give the address and city together');
+    }
+    await this.userService.getUserOrThrow(user.id);
+    await this.userService.saveCheckoutDetails(user.id, body);
+    const member = await this.userService.getUserOrThrow(user.id);
+    const contact = await this.memberContact.contactFor(member);
+    return { missing: contact.missing };
   }
 
   @Get('me')
@@ -79,6 +88,20 @@ export class UserController {
     const currentUser = await this.userService.getUserOrThrow(user.id);
     // Internal (a retired member can't sign in anyway)
     const profile: Partial<User> = { ...currentUser };
+    if (this.ceypassKyc.isEnabled()) {
+      // KYC is CeyPass's: same fields, read live (never the stored copies).
+      // The profile loads even while CeyPass can't be read (the app needs
+      // it to show anything): then the KYC fields are null, never old ones
+      const kyc = await this.ceypassKyc.kycFor(currentUser).catch(() => null);
+      Object.assign(profile, {
+        kyc_status: kyc?.status ?? null,
+        kyc_verified_at: kyc?.verified_at ?? null,
+        kyc_rejection_reason: kyc?.rejection_reason ?? null,
+        kyc_full_name: kyc?.full_name ?? null,
+        kyc_session_id: null,
+        kyc_provider: 'ceypass',
+      });
+    }
     delete profile.retired_at;
     delete profile.retired_into;
 
@@ -94,7 +117,9 @@ export class UserController {
         !telegramIdOfMember(currentUser)
           ? 'pending'
           : null,
-      is_profile_complete: this.userService.isProfileComplete(currentUser),
+      // Kept for older apps: there is no profile form any more (CeyPass
+      // holds the details; the checkout asks for anything missing)
+      is_profile_complete: true,
     };
   }
 
@@ -154,103 +179,33 @@ export class UserController {
     return { registered: exists };
   }
 
+  /**
+   * Start (or resume) identity verification: only on CeyPass. Bitcoin
+   * Deepa's own Didit start is off: while CeyPass isn't set up this answers
+   * 410 `kyc_moved_to_ceypass`.
+   */
   @Post('kyc/initiate')
   @UseGuards(ConditionalAuthGuard)
   async initiateKyc(@CurrentUser() user: JwtPayload) {
     const member = await this.userService.getUserOrThrow(user.id);
-    if (this.ceypassKyc.isEnabled()) {
-      return this.initiateCeyPassKyc(user, member);
+    if (!this.ceypassKyc.isEnabled()) {
+      throw new GoneException({
+        code: 'kyc_moved_to_ceypass',
+        message: 'Identity verification runs on CeyPass.',
+      });
     }
-    const currentStatus = this.userService.toKycStatus(member);
-    if (currentStatus.status === KycStatus.APPROVED) {
-      throw new HttpException('KYC already verified', HttpStatus.BAD_REQUEST);
-    }
-
-    if (currentStatus.status === KycStatus.IN_REVIEW) {
-      throw new HttpException(
-        'KYC verification is under review',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
-    // IN_PROGRESS can get stuck if Didit's final webhook never arrives. Resume
-    // the existing session if Didit says it is still open; otherwise start a
-    // new one instead of blocking the user forever.
-    if (
-      currentStatus.status === KycStatus.IN_PROGRESS &&
-      currentStatus.session_id
-    ) {
-      const existing = await this.diditService
-        .getSession(currentStatus.session_id)
-        .catch(() => null);
-      if (
-        existing?.url &&
-        (existing.status === 'Not Started' || existing.status === 'In Progress')
-      ) {
-        return { session_id: currentStatus.session_id, url: existing.url };
-      }
-
-      // Didit already finished this session but its webhook never reached
-      // us. Record the result; a new session would throw away a passed (or
-      // pending) verification, and Didit's retried webhook for the old
-      // session would no longer find the user.
-      if (existing?.status === 'Approved' || existing?.status === 'In Review') {
-        await this.userService.applyDiditResult(user.id, currentStatus.status, {
-          status: existing.status,
-          verifiedName: existing.verifiedName,
-          session_id: currentStatus.session_id,
-        });
-        throw new HttpException(
-          existing.status === 'Approved'
-            ? 'KYC already verified'
-            : 'KYC verification is under review',
-          HttpStatus.BAD_REQUEST,
-        );
-      }
-    }
-
-    return this.telegramLoggerService.trackAction(
-      '🪪 KYC started',
-      user,
-      async () => {
-        const session = await this.diditService.createVerificationSession(
-          user.id,
-        );
-        await this.userService.updateKycSessionId(user.id, session.session_id);
-        return { session_id: session.session_id, url: session.url };
-      },
-    );
+    return this.initiateCeyPassKyc(user, member);
   }
 
+  /** `{ status, verified_at, rejection_reason, session_id, url }`, read live from CeyPass */
   @Get('kyc/status')
   @UseGuards(ConditionalAuthGuard)
   async getKycStatus(@CurrentUser() user: JwtPayload) {
-    if (this.ceypassKyc.isEnabled()) {
-      // CeyPass runs it: its session link is the member's only, never kept here
-      const member = await this.userService.getUserOrThrow(user.id);
-      if (member.ceypass_link_id) {
-        await this.ceypassKyc.refresh(member.id, member.ceypass_link_id);
-      }
-      return {
-        ...(await this.userService.getKycStatus(user.id)),
-        session_id: null,
-        url: null,
-      };
-    }
-    const status = await this.userService.getKycStatus(user.id);
-
-    let url: string | null = null;
-
-    if (status.session_id) {
-      const session = await this.diditService
-        .getSession(status.session_id)
-        .catch(() => null);
-      url = session?.url ?? null;
-    }
-
+    // CeyPass's session link is the member's only, never kept here
     return {
-      ...status,
-      url,
+      ...(await this.userService.getKycStatus(user.id)),
+      session_id: null,
+      url: null,
     };
   }
 
@@ -267,11 +222,11 @@ export class UserController {
       });
     }
     const linkId = member.ceypass_link_id;
-    const kyc = await this.ceypassKyc.sync(member.id, linkId).catch(() => null);
-    if (kyc?.status === 'VERIFIED') {
+    const kyc = await this.ceypassKyc.kycFor(member).catch(() => null);
+    if (kyc?.status === KycStatus.APPROVED) {
       throw new HttpException('KYC already verified', HttpStatus.BAD_REQUEST);
     }
-    if (kyc?.status === 'IN_REVIEW') {
+    if (kyc?.status === KycStatus.IN_REVIEW) {
       throw new HttpException(
         'KYC verification is under review',
         HttpStatus.BAD_REQUEST,
@@ -282,7 +237,7 @@ export class UserController {
       user,
       async () => {
         try {
-          return await this.ceypassKyc.start(member.id, linkId);
+          return await this.ceypassKyc.start(linkId);
         } catch (error) {
           if (
             error instanceof CeyPassApiError &&

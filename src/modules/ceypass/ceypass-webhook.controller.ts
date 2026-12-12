@@ -17,7 +17,7 @@ import { CeyPassKycService } from './ceypass-kyc.service';
 /**
  * CeyPass's webhook (register BASE_URL/ceypass/webhook on the app in CeyPass,
  * its secret as CEYPASS_WEBHOOK_SECRET). Events say what changed, never the
- * values: on `kyc.updated` we read the member's KYC from CeyPass again, on
+ * values: on `kyc.updated` we drop our short cache of their KYC (read live), on
  * `bank_account.updated` their bank accounts (handler registered by the bank
  * account module, CeyPassEventsService). Other events are acknowledged and
  * ignored. A failed read answers 503 so
@@ -47,8 +47,9 @@ export class CeyPassWebhookController {
     const handler =
       event.type === 'kyc.updated'
         ? async (userId: string, linkId: string) => {
-            const kyc = await this.kyc.sync(userId, linkId);
-            this.logger.log(`CeyPass KYC for ${userId} is now ${kyc.status}`);
+            // Read live everywhere: only drop the short cache
+            await this.kyc.forget(linkId);
+            this.logger.log(`CeyPass KYC changed for ${userId}`);
           }
         : this.events.handlerFor(event.type);
     if (!handler) return { received: true };

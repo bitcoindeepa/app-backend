@@ -1,6 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
+import { CeyPassKycService } from '../../ceypass/ceypass-kyc.service';
+import { mapLimit } from '../../../common/map-limit';
+import { errorMessage } from '../../../common/error-message';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import { BankAccountStatus } from '../../bank-account/bank-account.constants';
 import {
@@ -26,7 +29,10 @@ export interface AdminBankReview {
   memberName: string;
   /** Name Didit read from the member's ID: what the statement must match */
   verifiedName: string | null;
-  kycStatus: KycStatus;
+  /** null when CeyPass couldn't be read for this member (`liveUnavailable`) */
+  kycStatus: KycStatus | null;
+  /** CeyPass didn't answer for this member: verifiedName and kycStatus are null */
+  liveUnavailable: boolean;
   accountName: string;
   /** 0..1 match of accountName against verifiedName; a hint only */
   nameMatchScore: number | null;
@@ -50,6 +56,7 @@ type Row = {
   last_name: string | null;
   kyc_full_name: string | null;
   kyc_status: KycStatus;
+  ceypass_link_id: string | null;
   account_name: string;
   name_match_score: string | null;
   bank_code: number;
@@ -64,7 +71,12 @@ type Row = {
 
 @Injectable()
 export class AdminBankReviewsService {
-  constructor(private readonly knexService: KnexService) {}
+  private readonly logger = new Logger(AdminBankReviewsService.name);
+
+  constructor(
+    private readonly knexService: KnexService,
+    private readonly ceypassKyc: CeyPassKycService,
+  ) {}
 
   async list(query: ListBankReviewsQueryDto): Promise<Page<AdminBankReview>> {
     const { page, pageSize, q } = query;
@@ -78,9 +90,9 @@ export class AdminBankReviewsService {
         // Rejected accounts the user replaced are hidden; the rest are current
         if (status !== BankAccountStatus.REJECTED)
           qb.where('b.is_active', true);
-        // CeyPass reviews the accounts added there: not our queue
-        if (status === BankAccountStatus.PENDING_REVIEW)
-          qb.whereNull('b.ceypass_bank_account_id');
+        // Accounts on CeyPass are reviewed there (and we keep only a
+        // pointer to the chosen one): not our queue in any status
+        qb.whereNull('b.ceypass_bank_account_id');
         if (q) {
           const like = `%${likeEscape(q)}%`;
           qb.where((w) => {
@@ -118,6 +130,7 @@ export class AdminBankReviewsService {
           'u.last_name',
           'u.kyc_full_name',
           'u.kyc_status',
+          'u.ceypass_link_id',
           'b.account_name',
           'b.name_match_score',
           'b.bank_code',
@@ -134,14 +147,33 @@ export class AdminBankReviewsService {
         .limit(pageSize) as Promise<Row[]>,
     ]);
 
-    const items = rows.map((row) => ({
+    // KYC (status and the name on the ID) is read live per row. A failed
+    // read blanks that row, never the whole page
+    let failed = 0;
+    let lastError = '';
+    const kycs = await mapLimit(rows, 8, async (row) => {
+      try {
+        return await this.ceypassKyc.kycFor({ ...row, id: row.user_id });
+      } catch (error) {
+        failed += 1;
+        lastError = errorMessage(error);
+        return null;
+      }
+    });
+    if (failed) {
+      this.logger.warn(
+        `Admin bank reviews: CeyPass unreadable for ${failed} of ${rows.length} rows (${lastError})`,
+      );
+    }
+    const items = rows.map((row, index) => ({
       id: row.id,
       userId: row.user_id,
       telegramId: adminTelegramId(row.user_id, row.telegram_id),
       ...adminRetired(row),
       memberName: [row.first_name, row.last_name].filter(Boolean).join(' '),
-      verifiedName: row.kyc_full_name,
-      kycStatus: row.kyc_status,
+      verifiedName: kycs[index]?.full_name ?? null,
+      kycStatus: kycs[index]?.status ?? null,
+      liveUnavailable: kycs[index] === null,
       accountName: row.account_name,
       nameMatchScore:
         row.name_match_score === null ? null : Number(row.name_match_score),

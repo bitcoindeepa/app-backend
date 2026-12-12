@@ -27,6 +27,7 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
     telegramLogger as never,
     lark as never,
     userConfig as never,
+    {} as never,
   );
   jest.spyOn(realUserService, 'getUserById').mockResolvedValue({
     id: 'u1',
