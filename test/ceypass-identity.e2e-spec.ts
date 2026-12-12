@@ -25,6 +25,7 @@ const LINK = 'lnk_AbCdEfGhIjKlMnOp';
 const NEW_TG = '100000009';
 const SCOPES = [
   'openid',
+  'profile',
   'contact',
   'kyc.status',
   'kyc.profile',

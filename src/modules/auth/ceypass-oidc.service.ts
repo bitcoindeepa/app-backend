@@ -20,11 +20,12 @@ import {
 
 const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
 /** `contact` adds the member's email (and email_verified) to the ID token */
+/** `profile` adds the name they asked to be called (`name`) */
 /** The email, and the verified ID for KYC, bank and CeyPay's originator record */
 const DEFAULT_SCOPE =
-  'openid contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout';
+  'openid profile contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout';
 
-/** What we ask CeyPass for (CEYPASS_SCOPE, default `openid contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout`) */
+/** What we ask CeyPass for (CEYPASS_SCOPE, default `openid profile contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout`) */
 export function ceypassScopes(): string[] {
   return (process.env.CEYPASS_SCOPE || DEFAULT_SCOPE)
     .split(/\s+/)
@@ -46,6 +47,7 @@ export interface CeyPassClaims {
   /** With the `contact` scope only */
   email?: string;
   email_verified?: boolean;
+  /** With the `profile` scope only: the name they asked to be called */
   name?: string;
 }
 
@@ -227,17 +229,23 @@ export class CeyPassOidcService {
     return base ? `${base}/auth/ceypass/callback` : undefined;
   }
 
+  /**
+   * `codeVerifier`: one made earlier with `newCodeVerifier()` (a Mini App
+   * connect asks CeyPass for a Telegram link ticket with its challenge first).
+   * `forceConsent`: `prompt=consent`, so CeyPass shows its consent screen
+   * even to a member who allowed us before (to offer linking Telegram).
+   */
   start(params: {
     returnTo: unknown;
     linkUserId?: string | null;
     linkSessionId?: string | null;
+    codeVerifier?: string;
+    forceConsent?: boolean;
   }): CeyPassLoginStart {
     if (!this.isConfigured()) throw new LoginError('not_configured');
     const state = randomBytes(32).toString('base64url');
-    const codeVerifier = randomBytes(48).toString('base64url');
-    const codeChallenge = createHash('sha256')
-      .update(codeVerifier)
-      .digest('base64url');
+    const codeVerifier = params.codeVerifier ?? newCodeVerifier();
+    const codeChallenge = codeChallengeOf(codeVerifier);
 
     const attempt = this.seal({
       state,
@@ -256,6 +264,7 @@ export class CeyPassOidcService {
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
+    if (params.forceConsent) url.searchParams.set('prompt', 'consent');
     return { attempt, url: url.toString() };
   }
 
@@ -424,4 +433,14 @@ export class CeyPassOidcService {
       throw new LoginError('exchange_failed');
     }
   }
+}
+
+/** A PKCE code verifier (RFC 7636: 43-128 characters) */
+export function newCodeVerifier(): string {
+  return randomBytes(48).toString('base64url');
+}
+
+/** Its S256 code challenge */
+export function codeChallengeOf(codeVerifier: string): string {
+  return createHash('sha256').update(codeVerifier).digest('base64url');
 }

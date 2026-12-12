@@ -161,7 +161,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       redirect_uri: 'https://example.test/auth/ceypass/callback',
       response_type: 'code',
       scope:
-        'openid contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout',
+        'openid profile contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout',
       code_challenge_method: 'S256',
     });
     expect(cookieFrom(start, 'ceypass_attempt')).toBeDefined();
@@ -216,6 +216,41 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(
       await ctx.knex('user').where({ ceypass_link_id: LINK }),
     ).toHaveLength(1);
+  });
+
+  it('takes the CeyPass name for a member still on the default one, never over a name they have', async () => {
+    mockCeyPass(idToken());
+    await signIn();
+    const where = { ceypass_link_id: LINK };
+    expect((await ctx.knex('user').where(where).first()).first_name).toBe(
+      'Bitcoin Deepa member',
+    );
+
+    // Allowed `profile` later: the default name is replaced
+    mockCeyPass(idToken({ name: '  Test User ' }));
+    await signIn();
+    expect((await ctx.knex('user').where(where).first()).first_name).toBe(
+      'Test User',
+    );
+
+    // A name they already have stays
+    mockCeyPass(idToken({ name: 'Someone Else' }));
+    await signIn();
+    expect((await ctx.knex('user').where(where).first()).first_name).toBe(
+      'Test User',
+    );
+  });
+
+  it('connecting never renames a Telegram member', async () => {
+    const before = (await ctx.knex('user').where({ id: USER }).first())
+      .first_name;
+    const token = ctx.tokenFor(USER);
+    await ctx.knex('user_session').update({ kind: 'web' });
+    mockCeyPass(idToken({ name: 'Test User' }));
+    await signIn({ cookie: `sid=${token}`, connect: true });
+    const after = await ctx.knex('user').where({ id: USER }).first();
+    expect(after.ceypass_link_id).toBe(LINK);
+    expect(after.first_name).toBe(before);
   });
 
   it('signs in a Telegram member who connected CeyPass, with no app wallet', async () => {
@@ -588,6 +623,97 @@ describe('Sign in with CeyPass (e2e)', () => {
       .send({ return_to: '/dashboard/profile', init_data: signedInitData() })
       .expect(200);
     expect(res.body.url).toContain('/auth/ceypass/miniapp-start?ticket=');
+  });
+
+  describe('Telegram link ticket at a Mini App connect', () => {
+    const TICKET_URL = `${CEYPASS}/v1/auth/telegram/ticket`;
+
+    /** CeyPass's ticket endpoint answering `answer`; the bodies it was sent */
+    const mockTicket = (answer: () => Response | Promise<Response>) => {
+      const sent: Record<string, unknown>[] = [];
+      jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === TICKET_URL) {
+          sent.push(
+            JSON.parse(init?.body as string) as Record<string, unknown>,
+          );
+          return answer();
+        }
+        return new Response('{}', { status: 404 });
+      });
+      return sent;
+    };
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    /** Connect from the Mini App, then open its link: CeyPass's authorize URL */
+    const miniAppAuthorizeUrl = async (initData: string) => {
+      const connect = await http()
+        .post('/auth/ceypass/connect')
+        .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
+        .send({ return_to: '/dashboard/profile', init_data: initData })
+        .expect(200);
+      const link = new URL(connect.body.url);
+      const start = await http()
+        .get(link.pathname + link.search)
+        .expect(302);
+      return new URL(start.headers.location);
+    };
+
+    beforeEach(() => {
+      process.env.CEYPASS_API_KEY = 'ak_test_key.sk_test_secret';
+    });
+
+    it('sends this launch and the PKCE challenge, then asks CeyPass for consent', async () => {
+      const sent = mockTicket(() => json({ expires_in: 600 }));
+      const initData = signedInitData();
+      const url = await miniAppAuthorizeUrl(initData);
+      expect(sent).toEqual([
+        {
+          init_data: initData,
+          code_challenge: url.searchParams.get('code_challenge'),
+        },
+      ]);
+      expect(url.searchParams.get('prompt')).toBe('consent');
+    });
+
+    it('goes on as before when CeyPass says no or does not answer', async () => {
+      const answers: (() => Response | Promise<Response>)[] = [
+        () =>
+          json({ error: { code: 'identity_in_use', message: 'In use' } }, 409),
+        () => json({ error: { code: 'internal', message: 'Oops' } }, 500),
+        () => {
+          throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+        },
+      ];
+      for (const answer of answers) {
+        await resetData(ctx);
+        const sent = mockTicket(answer);
+        const url = await miniAppAuthorizeUrl(signedInitData());
+        expect(sent).toHaveLength(1);
+        expect(url.searchParams.get('code_challenge')).toBeTruthy();
+        expect(url.searchParams.has('prompt')).toBe(false);
+        jest.restoreAllMocks();
+      }
+    });
+
+    it('is never asked for without the CeyPass API, nor by a web connect', async () => {
+      const sent = mockTicket(() => json({ expires_in: 600 }));
+      // A web connect
+      const token = ctx.tokenFor(USER);
+      await ctx.knex('user_session').update({ kind: 'web' });
+      const web = await startConnect(`sid=${token}`).expect(200);
+      expect(new URL(web.body.url).searchParams.has('prompt')).toBe(false);
+      // A Mini App connect without CEYPASS_API_KEY
+      await resetData(ctx);
+      delete process.env.CEYPASS_API_KEY;
+      const url = await miniAppAuthorizeUrl(signedInitData());
+      expect(url.searchParams.has('prompt')).toBe(false);
+      expect(sent).toHaveLength(0);
+    });
   });
 
   it('stops a Mini App connect once its session ended, and refuses a legacy JWT', async () => {

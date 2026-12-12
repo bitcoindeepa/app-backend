@@ -7,6 +7,8 @@ const TIMEOUT_MS = 8_000;
 const IMPORT_TIMEOUT_MS = 30_000;
 /** At Mini App launch: login must not wait long on CeyPass */
 export const SIGN_IN_TIMEOUT_MS = 4_000;
+/** Before a Mini App connect: the member is waiting on the Connect button */
+export const TELEGRAM_TICKET_TIMEOUT_MS = 2_000;
 
 /** What a CeyPass Mini App sign-in step answers */
 export type CeyPassSignIn =
@@ -149,6 +151,24 @@ export class CeyPassApiService {
         SIGN_IN_TIMEOUT_MS,
       ),
     );
+  }
+
+  /**
+   * Asks CeyPass to offer linking this Telegram account on its consent screen
+   * for the connect started with this PKCE challenge (`POST
+   * /v1/auth/telegram/ticket`). CeyPass finds the ticket by our product and
+   * the challenge, and links the account only at our code exchange.
+   */
+  async telegramLinkTicket(
+    initData: string,
+    codeChallenge: string,
+  ): Promise<{ expiresIn: number }> {
+    const body = await this.post(
+      '/v1/auth/telegram/ticket',
+      { init_data: initData, code_challenge: codeChallenge },
+      TELEGRAM_TICKET_TIMEOUT_MS,
+    );
+    return { expiresIn: Number(body.expires_in) };
   }
 
   /** The member's KYC status and the details they allowed */
