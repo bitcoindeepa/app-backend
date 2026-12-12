@@ -1,5 +1,6 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { UserService } from './user.service';
+import { KycExpiryReminderService } from './kyc-expiry-reminder.service';
 import { UserController } from './user.controller';
 import { AuthModule } from '../auth/auth.module';
 import { KnexModule } from '../knex/knex.module';
@@ -17,7 +18,7 @@ import { CeyPassModule } from '../ceypass/ceypass.module';
     CeyPassModule,
     forwardRef(() => DiditModule),
   ],
-  providers: [UserService],
+  providers: [UserService, KycExpiryReminderService],
   exports: [UserService],
   controllers: [UserController],
 })
