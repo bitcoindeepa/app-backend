@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { KnexService } from '../knex/knex.service';
 import { cleanTgUsername } from '../../common/tg-username';
-import { telegramIdOf } from '../user/member-id';
+import { telegramIdOfMember } from '../user/member-id';
 import { escapeHtml } from '../../common/escape-html';
 
 /**
@@ -17,6 +17,8 @@ export interface UserIdentity {
   telegram: string | null | undefined;
   /** Bitcoin Deepa @username (claimed in the app); null = not set */
   app: string | null;
+  /** Their Telegram ID (`user.telegram_id`), for getChat; null = no Telegram */
+  telegramId?: string | null;
 }
 
 /** At most this many getChat calls per resolve, so one big list can't stall a log */
@@ -27,6 +29,12 @@ const NO_USERNAME_TTL_MS = 6 * 60 * 60_000;
 /** getChat failed (bot never met them, network): ask again after this long */
 const LOOKUP_FAILED_TTL_MS = 60 * 60_000;
 const MAX_REMEMBERED = 10_000;
+
+/**
+ * The member's searchable ops-log tag. Telegram hashtags end at "-", so a
+ * UUID's hyphens are dropped (`#UID3f2a…`); a numeric id stays as it is.
+ */
+export const uidTag = (id: string): string => `#UID${id.replace(/-/g, '')}`;
 
 const telegramText = (identity: UserIdentity): string =>
   identity.telegram ?? (identity.telegram === null ? 'no username' : 'unknown');
@@ -43,12 +51,12 @@ export function userBlockHtml(identity: UserIdentity): string {
   const app = identity.app
     ? `<code>${escapeHtml(identity.app)}</code>`
     : 'not set';
-  return `Telegram: ${tg}\nApp user: ${app}\nUser ID: <b>#UID${escapeHtml(identity.id)}</b>`;
+  return `Telegram: ${tg}\nApp user: ${app}\nUser ID: <b>${escapeHtml(uidTag(identity.id))}</b>`;
 }
 
 /** Alert fields and table cells (plain text): the same facts on one line */
 export function userLabel(identity: UserIdentity): string {
-  return `Telegram: ${telegramText(identity)} · App user: ${identity.app ?? 'not set'} · #UID${identity.id}`;
+  return `Telegram: ${telegramText(identity)} · App user: ${identity.app ?? 'not set'} · ${uidTag(identity.id)}`;
 }
 
 /** No user id at all (an orphan payment): still the same shape */
@@ -95,13 +103,19 @@ export class UserIdentityService {
         .knex('user')
         .whereIn('id', wanted)
         .select<
-          { id: string; username: string | null; tg_username: string | null }[]
-        >('id', 'username', 'tg_username');
+          {
+            id: string;
+            username: string | null;
+            tg_username: string | null;
+            telegram_id: string | null;
+          }[]
+        >('id', 'username', 'tg_username', 'telegram_id');
       for (const row of rows) {
         result.set(String(row.id), {
           id: String(row.id),
           telegram: row.tg_username ?? undefined,
           app: row.username ?? null,
+          telegramId: telegramIdOfMember(row),
         });
       }
     } catch (error) {
@@ -125,6 +139,20 @@ export class UserIdentityService {
     return result;
   }
 
+  /**
+   * Where to DM the member: their Telegram ID, or null without Telegram (or
+   * unknown). Read from `user.telegram_id`, never from `user.id`.
+   */
+  async telegramChatId(userId: string): Promise<string | null> {
+    const row = await this.knexService
+      .knex('user')
+      .where('id', userId)
+      .first<
+        { id: string; telegram_id: string | null } | undefined
+      >('id', 'telegram_id');
+    return row ? telegramIdOfMember(row) : null;
+  }
+
   async resolveOne(id: string | null | undefined): Promise<UserIdentity> {
     if (!id) return UNKNOWN_USER;
     return (await this.resolve([id])).get(id) ?? UNKNOWN_USER;
@@ -133,8 +161,12 @@ export class UserIdentityService {
   /** Bot API getChat for the member; stores the username when there is one */
   private async askTelegram(identity: UserIdentity): Promise<void> {
     if (!this.botToken) return;
-    // A member without Telegram (user.id is their account ID) has nothing to ask
-    const chatId = telegramIdOf(identity.id);
+    // A member without Telegram has nothing to ask. Not in our DB: an
+    // old-shape id is the Telegram ID
+    const chatId =
+      identity.telegramId === undefined
+        ? telegramIdOfMember({ id: identity.id })
+        : identity.telegramId;
     if (!chatId) {
       identity.telegram = null;
       return;

@@ -2,12 +2,7 @@ import { sameAmount, toApiNumber } from '../../common/money';
 import { Injectable, Logger } from '@nestjs/common';
 import type { KeyObject } from 'crypto';
 import axios, { AxiosResponse, Method } from 'axios';
-import {
-  botUserRef,
-  botUserSelector,
-  isMemberId,
-  telegramIdOf,
-} from '../user/member-id';
+import { botUserRef, botUserSelector, isMemberId } from '../user/member-id';
 import {
   COLLECT_SIGNING_VERSION,
   loadEd25519Key,
@@ -652,7 +647,8 @@ export class BitcoinDeepaService {
   ): Promise<UserTransactionsResponse> {
     const failed = (message: string): UserTransactionsResponse => ({
       success: false,
-      telegram_id: Number(telegramIdOf(userId) ?? 0),
+      // No answer from the bot: it names no one (nothing reads this field)
+      telegram_id: 0,
       count: 0,
       limit,
       offset,

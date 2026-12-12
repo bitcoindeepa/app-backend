@@ -7,6 +7,7 @@ import { KnexModule } from '../knex/knex.module';
 import { TelegramLoggerModule } from '../telegram-logger/telegram-logger.module';
 import { DiditModule } from '../didit/didit.module';
 import { LarkModule } from '../lark/lark.module';
+import { CeyPassModule } from '../ceypass/ceypass.module';
 
 @Module({
   imports: [
@@ -14,6 +15,7 @@ import { LarkModule } from '../lark/lark.module';
     KnexModule,
     TelegramLoggerModule,
     LarkModule,
+    CeyPassModule,
     forwardRef(() => DiditModule),
   ],
   providers: [UserService, KycExpiryReminderService],

@@ -1,4 +1,4 @@
-import { safeReferralCode, safeReturnTo } from './telegram-oidc.service';
+import { safeReturnTo } from './login-redirect';
 import { trustProxySetting } from '../../app.setup';
 
 describe('safeReturnTo', () => {
@@ -21,15 +21,6 @@ describe('safeReturnTo', () => {
     '/' + 'a'.repeat(600),
   ])('sends %p back to /', (value) => {
     expect(safeReturnTo(value)).toBe('/');
-  });
-});
-
-describe('safeReferralCode', () => {
-  it('keeps the bot format, drops anything else', () => {
-    expect(safeReferralCode('PROMO_2024-x')).toBe('PROMO_2024-x');
-    expect(safeReferralCode('bad code')).toBeNull();
-    expect(safeReferralCode('x'.repeat(65))).toBeNull();
-    expect(safeReferralCode(undefined)).toBeNull();
   });
 });
 

@@ -17,6 +17,8 @@ interface Member {
   activePlan: string | null;
   totalPaidLkr: number;
   satoshis: number;
+  retiredAt?: string | null;
+  retiredInto?: string | null;
 }
 interface Page {
   items: Member[];
@@ -165,6 +167,29 @@ describe('Admin members list (e2e)', () => {
     });
     expect((await ok('?q=%40satoshi')).items.map((m) => m.id)).toEqual([USER]);
     expect((await ok('?q=%40nobody_here')).total).toBe(0);
+  });
+
+  it('lists retired members with retiredAt / retiredInto (null for everyone else)', async () => {
+    const id = '7d1c2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b';
+    const at = new Date('2026-12-10T08:00:00Z');
+    await ctx.knex('user').insert({
+      id,
+      account_id: id,
+      first_name: 'Retired',
+      kyc_status: 'NOT_STARTED',
+      retired_at: at,
+      retired_into: USER,
+    });
+    const { items, total } = await ok('?pageSize=100');
+    expect(total).toBe(26);
+    expect(items.find((m) => m.id === id)).toMatchObject({
+      retiredAt: at.toISOString(),
+      retiredInto: USER,
+    });
+    expect(items.find((m) => m.id === USER)).toMatchObject({
+      retiredAt: null,
+      retiredInto: null,
+    });
   });
 
   it('rejects invalid parameters', async () => {

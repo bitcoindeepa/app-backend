@@ -2015,29 +2015,73 @@ export class TransactionService {
       counterparty_avatar_seed: string | null;
     })[]
   > {
-    // The other side's user.id: their Telegram ID, or (a wallet without
-    // Telegram, id 0) their account ID, which is then their user.id
-    const other = (row: T) => {
+    // The other side: their account ID when the bot gives one (a wallet
+    // without Telegram has id 0 and only that), else their Telegram ID. A
+    // member is found by account ID (user.id, or account_id on a row not
+    // re-keyed yet) or by Telegram ID (telegram_id, or an old-shape user.id)
+    const other = (
+      row: T,
+    ): { account: string | null; telegram: string | null } => {
       const out = row.direction === 'outgoing';
       const id = out ? row.to_id : row.from_id;
-      if (id) return String(id);
       const account = (out ? row.to_account : row.from_account) ?? '';
-      return isAccountId(account) ? account : '';
+      return {
+        account: isAccountId(account) ? account : null,
+        telegram: id ? String(id) : null,
+      };
     };
-    const ids = [...new Set(rows.map(other))].filter(Boolean);
-    const members =
-      ids.length === 0
+    const sides = rows.map(other);
+    const accounts = [
+      ...new Set(sides.map((o) => o.account).filter((a): a is string => !!a)),
+    ];
+    const telegrams = [
+      ...new Set(sides.map((o) => o.telegram).filter((t): t is string => !!t)),
+    ];
+    type Member = {
+      id: string;
+      account_id: string | null;
+      telegram_id: string | null;
+      username: string;
+      avatar_seed: string | null;
+    };
+    const members: Member[] =
+      accounts.length === 0 && telegrams.length === 0
         ? []
         : await this.knexService
             .knex('user')
-            .whereIn('id', ids)
             .whereNotNull('username')
-            .select<
-              { id: string; username: string; avatar_seed: string | null }[]
-            >('id', 'username', 'avatar_seed');
-    const byId = new Map(members.map((m) => [m.id, m]));
-    return rows.map((row) => {
-      const m = byId.get(other(row));
+            .where((w) => {
+              if (accounts.length > 0) {
+                void w
+                  .whereIn('id', accounts)
+                  .orWhereIn('account_id', accounts);
+              }
+              if (telegrams.length > 0) {
+                void w
+                  .orWhereIn('telegram_id', telegrams)
+                  .orWhereIn('id', telegrams);
+              }
+            })
+            .select<Member[]>(
+              'id',
+              'account_id',
+              'telegram_id',
+              'username',
+              'avatar_seed',
+            );
+    const byAccount = new Map<string, Member>();
+    const byTelegram = new Map<string, Member>();
+    for (const m of members) {
+      byAccount.set(m.id, m);
+      if (m.account_id) byAccount.set(m.account_id, m);
+      if (m.telegram_id) byTelegram.set(String(m.telegram_id), m);
+      else byTelegram.set(m.id, m);
+    }
+    return rows.map((row, i) => {
+      const { account, telegram } = sides[i];
+      const m =
+        (account ? byAccount.get(account) : undefined) ??
+        (telegram ? byTelegram.get(telegram) : undefined);
       return {
         ...row,
         counterparty_username: m?.username ?? null,

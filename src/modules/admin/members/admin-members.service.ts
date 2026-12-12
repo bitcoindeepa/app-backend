@@ -4,6 +4,8 @@ import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import {
+  adminRetired,
+  adminTelegramId,
   likeEscape,
   orWhereMemberMatches,
   type Page,
@@ -12,7 +14,14 @@ import {
 import type { ListMembersQueryDto } from './dto/list-members.dto';
 
 export interface AdminMember {
+  /** Member id (account ID; a Telegram ID on rows not re-keyed yet) */
   id: string;
+  /** Telegram ID; null for a member without Telegram */
+  telegramId: string | null;
+  /** Retired (folded into another member by the CeyPass switchover): when; null = active */
+  retiredAt: string | null;
+  /** The member it was folded into */
+  retiredInto: string | null;
   name: string;
   /** Telegram username at the last login */
   tgUsername: string | null;
@@ -35,6 +44,9 @@ export interface AdminMember {
 
 type Row = {
   id: string;
+  telegram_id: string | null;
+  retired_at: Date | null;
+  retired_into: string | null;
   first_name: string | null;
   last_name: string | null;
   tg_username: string | null;
@@ -88,6 +100,9 @@ export class AdminMembersService {
         .clone()
         .select(
           'u.id',
+          'u.telegram_id',
+          'u.retired_at',
+          'u.retired_into',
           'u.first_name',
           'u.last_name',
           'u.tg_username',
@@ -135,6 +150,8 @@ export class AdminMembersService {
 
     const items = rows.map((row) => ({
       id: row.id,
+      telegramId: adminTelegramId(row.id, row.telegram_id),
+      ...adminRetired(row),
       name: [row.first_name, row.last_name].filter(Boolean).join(' '),
       tgUsername: row.tg_username,
       username: row.username,

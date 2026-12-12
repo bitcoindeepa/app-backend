@@ -1,3 +1,4 @@
+import { stableMemberRef } from '../user/member-id';
 import {
   BadRequestException,
   ForbiddenException,
@@ -168,12 +169,20 @@ export class PasskeyService {
     if (rows.length > 0) this.assertUnlocked(user);
     if (rows.length >= MAX_PASSKEYS) throw this.limitReached();
 
+    // The handle is built from the id the member had before the re-key (their
+    // Telegram ID, if any): it stays the same for passkeys they already have
+    const member = await this.knex('user')
+      .where('id', user.id)
+      .first<
+        { id: string; telegram_id: string | null } | undefined
+      >('id', 'telegram_id');
+    const handleRef = stableMemberRef(member ?? { id: user.id });
     const options = await generateRegistrationOptions({
       rpName: rp.name,
       rpID: rp.id,
       // Not the Telegram id itself: the user handle shouldn't identify them
-      userID: createHash('sha256').update(`bdb-user:${user.id}`).digest(),
-      userName: user.username ? `@${user.username}` : `member-${user.id}`,
+      userID: createHash('sha256').update(`bdb-user:${handleRef}`).digest(),
+      userName: user.username ? `@${user.username}` : `member-${handleRef}`,
       userDisplayName: user.username ? `@${user.username}` : 'Bitcoin Deepa',
       attestationType: 'none',
       excludeCredentials: rows.map((row) => ({
@@ -516,6 +525,12 @@ export class PasskeyService {
     // A passkey we don't know (removed, or another site's)
     if (!row) throw this.notVerified();
     await this.checkAssertion(row, rp, attempt.challenge, response);
+    // A member folded into another one (CeyPass switchover) can't sign in
+    const member = await this.knex('user')
+      .where({ id: row.user_id })
+      .whereNull('retired_at')
+      .first<{ id: string } | undefined>('id');
+    if (!member) throw this.notVerified();
     this.logger.log(`Passkey login for user ${row.user_id}`);
     return row.user_id;
   }

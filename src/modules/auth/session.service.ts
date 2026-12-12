@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'crypto';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import type { JwtPayload } from './auth.service';
+import { isTelegramId } from '../user/member-id';
 
 export type SessionKind = 'web' | 'miniapp';
 
@@ -34,6 +35,8 @@ export interface SessionUser extends JwtPayload {
    * passkeys can't run (Telegram's webview).
    */
   locked: boolean;
+  /** The member has connected CeyPass (`user.ceypass_link_id`): the Mini App CeyPass gate */
+  ceypassLinked: boolean;
 }
 
 /** How long an unlocked web session may move money before unlocking again */
@@ -73,6 +76,7 @@ interface SessionRow {
   tg_username: string | null;
   unlocked_at: Date | null;
   has_passkey: boolean;
+  ceypass_link_id: string | null;
 }
 
 export const hashToken = (token: string): Buffer =>
@@ -136,11 +140,24 @@ export class SessionService {
       .join('user as u', 'u.id', 's.user_id')
       .where('s.token_hash', hashToken(token))
       .whereNull('s.revoked_at')
+      // A retired member (folded into another one) is signed out everywhere
+      .whereNull('u.retired_at')
       .where('s.idle_expires_at', '>', now)
       .where('s.absolute_expires_at', '>', now)
-      .first<
-        SessionRow | undefined
-      >('s.id', 's.user_id', 's.kind', 's.last_seen_at', 's.absolute_expires_at', 'u.username', 'u.tg_username', 's.unlocked_at', this.knex.raw('exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey'));
+      .first<SessionRow | undefined>(
+        's.id',
+        's.user_id',
+        's.kind',
+        's.last_seen_at',
+        's.absolute_expires_at',
+        'u.username',
+        'u.tg_username',
+        'u.ceypass_link_id',
+        's.unlocked_at',
+        this.knex.raw(
+          'exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey',
+        ),
+      );
     if (!row) return null;
 
     const policy = SESSION_POLICY[row.kind];
@@ -175,7 +192,36 @@ export class SessionService {
         row.unlocked_at,
         now.getTime(),
       ),
+      ceypassLinked: !!row.ceypass_link_id,
     };
+  }
+
+  /**
+   * The member a legacy 7-day JWT names. Those carry the Telegram ID as
+   * `id`, which stops being the member's `user.id` once they are re-keyed
+   * (`rekey:members`): a Telegram ID is looked up by `user.telegram_id`.
+   * Anything else (or a Telegram ID nobody has) is returned unchanged.
+   */
+  async memberIdForLegacyId(id: string): Promise<string> {
+    if (!isTelegramId(id)) return id;
+    const row = await this.knex('user')
+      .where('telegram_id', id)
+      .first<{ id: string } | undefined>('id');
+    return row?.id ?? id;
+  }
+
+  /** Whether the member's session `sessionId` is still live (not revoked or expired) */
+  async isLive(sessionId: string, userId: string): Promise<boolean> {
+    const now = new Date();
+    const row = await this.knex('user_session as s')
+      .join('user as u', 'u.id', 's.user_id')
+      .where({ 's.id': sessionId, 's.user_id': userId })
+      .whereNull('u.retired_at')
+      .whereNull('s.revoked_at')
+      .where('s.idle_expires_at', '>', now)
+      .where('s.absolute_expires_at', '>', now)
+      .first<{ id: string } | undefined>('s.id');
+    return !!row;
   }
 
   /** This session just unlocked with a passkey (in `trx` when given) */
@@ -306,13 +352,11 @@ export class SessionService {
       .orWhere('absolute_expires_at', '<', now)
       .orWhere('revoked_at', '<', weekAgo)
       .del();
-    const attempts =
-      (await this.knex('telegram_login_attempt')
-        .where('expires_at', '<', now)
-        .del()) +
-      (await this.knex('passkey_login_attempt')
-        .where('expires_at', '<', now)
-        .del());
+    // telegram_login_attempt (the removed Telegram web login) is no longer
+    // written or cleaned; drop the table in a later release
+    const attempts = await this.knex('passkey_login_attempt')
+      .where('expires_at', '<', now)
+      .del();
     return { sessions, attempts };
   }
 }

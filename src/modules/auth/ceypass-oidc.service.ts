@@ -16,11 +16,21 @@ import {
   LoginError,
   type LoginErrorCode,
   safeReturnTo,
-} from './telegram-oidc.service';
+} from './login-redirect';
 
 const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
 /** `contact` adds the member's email (and email_verified) to the ID token */
-const DEFAULT_SCOPE = 'openid contact';
+/** `profile` adds the name they asked to be called (`name`) */
+/** The email, and the verified ID for KYC, bank and CeyPay's originator record */
+const DEFAULT_SCOPE =
+  'openid profile contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout';
+
+/** What we ask CeyPass for (CEYPASS_SCOPE, default `openid profile contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout`) */
+export function ceypassScopes(): string[] {
+  return (process.env.CEYPASS_SCOPE || DEFAULT_SCOPE)
+    .split(/\s+/)
+    .filter(Boolean);
+}
 const TOKEN_TIMEOUT_MS = 10_000;
 const JWKS_TTL_MS = 10 * 60 * 1000;
 /** CeyPass's per-app id for a person (`lnk_` + base64url) */
@@ -37,6 +47,7 @@ export interface CeyPassClaims {
   /** With the `contact` scope only */
   email?: string;
   email_verified?: boolean;
+  /** With the `profile` scope only: the name they asked to be called */
   name?: string;
 }
 
@@ -76,6 +87,8 @@ export interface CeyPassLoginResult {
   returnTo: string;
   /** Set when a signed-in member is connecting CeyPass to their account */
   linkUserId: string | null;
+  /** Set when that connect started in the Mini App: its session (no cookie to check) */
+  linkSessionId: string | null;
 }
 
 /** A sign-in in progress, kept only in the browser's attempt cookie */
@@ -84,6 +97,8 @@ interface Attempt {
   codeVerifier: string;
   returnTo: string;
   linkUserId: string | null;
+  /** The Mini App session a connect started from (null on the web) */
+  linkSessionId?: string | null;
   /** ms since the epoch */
   expiresAt: number;
 }
@@ -171,7 +186,8 @@ export class CeyPassOidcService {
         typeof value.codeVerifier !== 'string' ||
         typeof value.returnTo !== 'string' ||
         typeof value.expiresAt !== 'number' ||
-        (value.linkUserId !== null && typeof value.linkUserId !== 'string')
+        (value.linkUserId !== null && typeof value.linkUserId !== 'string') ||
+        (value.linkSessionId != null && typeof value.linkSessionId !== 'string')
       ) {
         return null;
       }
@@ -213,22 +229,30 @@ export class CeyPassOidcService {
     return base ? `${base}/auth/ceypass/callback` : undefined;
   }
 
+  /**
+   * `codeVerifier`: one made earlier with `newCodeVerifier()` (a Mini App
+   * connect asks CeyPass for a Telegram link ticket with its challenge first).
+   * `forceConsent`: `prompt=consent`, so CeyPass shows its consent screen
+   * even to a member who allowed us before (to offer linking Telegram).
+   */
   start(params: {
     returnTo: unknown;
     linkUserId?: string | null;
+    linkSessionId?: string | null;
+    codeVerifier?: string;
+    forceConsent?: boolean;
   }): CeyPassLoginStart {
     if (!this.isConfigured()) throw new LoginError('not_configured');
     const state = randomBytes(32).toString('base64url');
-    const codeVerifier = randomBytes(48).toString('base64url');
-    const codeChallenge = createHash('sha256')
-      .update(codeVerifier)
-      .digest('base64url');
+    const codeVerifier = params.codeVerifier ?? newCodeVerifier();
+    const codeChallenge = codeChallengeOf(codeVerifier);
 
     const attempt = this.seal({
       state,
       codeVerifier,
       returnTo: safeReturnTo(params.returnTo),
       linkUserId: params.linkUserId ?? null,
+      linkSessionId: params.linkSessionId ?? null,
       expiresAt: Date.now() + LOGIN_ATTEMPT_TTL_MS,
     });
 
@@ -236,10 +260,11 @@ export class CeyPassOidcService {
     url.searchParams.set('client_id', this.clientId as string);
     url.searchParams.set('redirect_uri', this.redirectUri() as string);
     url.searchParams.set('response_type', 'code');
-    url.searchParams.set('scope', process.env.CEYPASS_SCOPE || DEFAULT_SCOPE);
+    url.searchParams.set('scope', ceypassScopes().join(' '));
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
+    if (params.forceConsent) url.searchParams.set('prompt', 'consent');
     return { attempt, url: url.toString() };
   }
 
@@ -269,7 +294,14 @@ export class CeyPassOidcService {
     attempt: Attempt | null,
     params: { code: unknown; state: unknown; error: unknown },
   ): Promise<CeyPassLoginResult> {
-    if (params.error) throw new LoginError('cancelled');
+    if (params.error) {
+      // Only access_denied is the member saying no. Anything else
+      // (invalid_scope, unauthorized_client, server_error, ...) is CeyPass
+      // refusing our request: the controller alerts on it
+      throw new LoginError(
+        params.error === 'access_denied' ? 'cancelled' : 'ceypass_unavailable',
+      );
+    }
     if (!attempt || attempt.expiresAt <= Date.now()) {
       throw new LoginError('attempt_expired');
     }
@@ -289,6 +321,7 @@ export class CeyPassOidcService {
       claims,
       returnTo: attempt.returnTo,
       linkUserId: attempt.linkUserId,
+      linkSessionId: attempt.linkSessionId ?? null,
     };
   }
 
@@ -400,4 +433,14 @@ export class CeyPassOidcService {
       throw new LoginError('exchange_failed');
     }
   }
+}
+
+/** A PKCE code verifier (RFC 7636: 43-128 characters) */
+export function newCodeVerifier(): string {
+  return randomBytes(48).toString('base64url');
+}
+
+/** Its S256 code challenge */
+export function codeChallengeOf(codeVerifier: string): string {
+  return createHash('sha256').update(codeVerifier).digest('base64url');
 }

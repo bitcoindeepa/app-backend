@@ -7,6 +7,12 @@ import {
   Logger,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { Reflector } from '@nestjs/core';
+import {
+  ALLOW_WITHOUT_CEYPASS,
+  ceypassRequired,
+  isCeyPassRequired,
+} from './ceypass-required';
 import { Request } from 'express';
 import { JwtPayload } from './auth.service';
 import { looksLikeSessionToken, SessionService } from './session.service';
@@ -20,6 +26,8 @@ export interface RequestWithUser extends Request {
     sessionKind?: string;
     /** Set for real sessions only (see SessionUser.locked) */
     locked?: boolean;
+    /** Set for real sessions only (see SessionUser.ceypassLinked) */
+    ceypassLinked?: boolean;
   };
 }
 
@@ -41,6 +49,7 @@ export class ConditionalAuthGuard implements CanActivate {
   constructor(
     private readonly jwtService: JwtService,
     private readonly sessions: SessionService,
+    private readonly reflector: Reflector,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -63,7 +72,27 @@ export class ConditionalAuthGuard implements CanActivate {
     }
 
     request.user = await this.authenticate(request);
+    this.checkCeyPassRequired(context, request.user);
     return true;
+  }
+
+  /** CeyPass gate (ceypass-required.ts): a Mini App member without CeyPass may only connect it */
+  private checkCeyPassRequired(
+    context: ExecutionContext,
+    user: RequestWithUser['user'],
+  ): void {
+    if (
+      !isCeyPassRequired() ||
+      user.sessionKind !== 'miniapp' ||
+      user.ceypassLinked
+    ) {
+      return;
+    }
+    const allowed = this.reflector.getAllAndOverride<boolean>(
+      ALLOW_WITHOUT_CEYPASS,
+      [context.getHandler(), context.getClass()],
+    );
+    if (!allowed) throw ceypassRequired();
   }
 
   private async authenticate(
@@ -93,14 +122,20 @@ export class ConditionalAuthGuard implements CanActivate {
   ): Promise<RequestWithUser['user'] | null> {
     if (looksLikeSessionToken(token)) return this.sessions.validate(token);
     // Legacy 7-day JWT (issued before sessions); removed once they expired
+    let payload: JwtPayload;
     try {
-      const { id, username } = this.jwtService.verify<JwtPayload>(token);
-      // A legacy JWT carries the Telegram username, never the app's
-      return { id, tgUsername: username, sessionKind: 'legacy' };
+      payload = this.jwtService.verify<JwtPayload>(token);
     } catch (error) {
       this.logger.debug(`Legacy JWT rejected: ${errorMessage(error)}`);
       return null;
     }
+    // A legacy JWT carries the Telegram username, never the app's, and names
+    // the member by Telegram ID (their user.id before the re-key)
+    return {
+      id: await this.sessions.memberIdForLegacyId(payload.id),
+      tgUsername: payload.username,
+      sessionKind: 'legacy',
+    };
   }
 
   /** CSRF: a cookie-authenticated write must come from the app's origin */
