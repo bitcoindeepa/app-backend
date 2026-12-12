@@ -65,6 +65,15 @@ export interface CeyPassKyc {
   document?: { type: string | null; number: string | null };
 }
 
+/** GET /v1/user: what the member allowed us to read */
+export interface CeyPassUser {
+  linkId: string;
+  /** Verified email (scope contact); null until verified */
+  email: string | null;
+  /** The name they asked to be called (scope profile) */
+  name: string | null;
+}
+
 export type CeyPassBankStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
 
 /** A bank account on CeyPass, as this app may see it (never the full number) */
@@ -133,6 +142,25 @@ export class CeyPassApiService {
   }
 
   /** The member's KYC status and the details they allowed */
+  /**
+   * GET /v1/user: the member's verified email (scope `contact`; null until
+   * they proved it to CeyPass) and display name (scope `profile`). No phone:
+   * CeyPass doesn't verify phone numbers.
+   */
+  async getUser(linkId: string): Promise<CeyPassUser> {
+    const body = await this.request(
+      'GET',
+      `/v1/user?link_id=${encodeURIComponent(linkId)}`,
+    );
+    const textOrNull = (value: unknown) =>
+      typeof value === 'string' && value.trim() ? value.trim() : null;
+    return {
+      linkId: String(body.link_id),
+      email: textOrNull(body.email),
+      name: textOrNull(body.name),
+    };
+  }
+
   async getKyc(linkId: string): Promise<CeyPassKyc> {
     const body = await this.request(
       'GET',

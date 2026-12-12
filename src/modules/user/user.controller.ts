@@ -7,8 +7,9 @@ import {
   Param,
   Patch,
   Query,
-  UsePipes,
-  ValidationPipe,
+  Put,
+  GoneException,
+  BadRequestException,
   HttpException,
   HttpStatus,
   ConflictException,
@@ -24,7 +25,8 @@ import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
 import { AllowWithoutCeyPass } from '../auth/ceypass-required';
-import { UpdateProfileDto } from './dto/update-profile.dto';
+import { CheckoutDetailsDto } from './dto/checkout-details.dto';
+import { MemberContactService } from '../ceypass/member-contact.service';
 import { SetAvatarDto } from './dto/set-avatar.dto';
 import { TelegramQuestionDto } from './dto/telegram-question.dto';
 import { ClaimUsernameDto, UsernameQueryDto } from './dto/claim-username.dto';
@@ -41,35 +43,44 @@ export class UserController {
     private readonly telegramLoggerService: TelegramLoggerService,
     private readonly diditService: DiditService,
     private readonly ceypassKyc: CeyPassKycService,
+    private readonly memberContact: MemberContactService,
   ) {}
 
-  // Basic registration (id, first_name, last_name) happens automatically
-  // on Telegram login (see AuthController) — this completes the profile
-  // with the details Telegram doesn't provide.
+  /**
+   * The old profile form. Name, email and address live in CeyPass now, and
+   * the phone is asked for at checkout (PUT /user/checkout-details), so this
+   * saves nothing: 410 for older apps.
+   */
   @Post()
   @UseGuards(ConditionalAuthGuard)
-  @UsePipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-      transformOptions: { enableImplicitConversion: true },
-    }),
-  )
-  async updateProfile(
-    @CurrentUser() user: JwtPayload,
-    @Body() updateProfileDto: UpdateProfileDto,
-  ) {
-    await this.userService.getUserOrThrow(user.id);
+  updateProfile(): never {
+    throw new GoneException({
+      code: 'profile_managed_by_ceypass',
+      message:
+        'Your details are managed in CeyPass. Bitcoin Deepa asks for anything else at checkout.',
+    });
+  }
 
-    return this.telegramLoggerService.trackAction(
-      '🪪 Profile completed',
-      user,
-      async () => {
-        await this.userService.updateProfileDetails(user.id, updateProfileDto);
-        return { success: true };
-      },
-    );
+  /**
+   * The checkout step: a PayHere checkout answered 409
+   * `checkout_details_required` with `missing`; the app asks for the phone
+   * and/or address, saves them here, then tries the checkout again. Returns
+   * what is still missing (`email` = confirm it on CeyPass).
+   */
+  @Put('checkout-details')
+  @UseGuards(ConditionalAuthGuard)
+  async saveCheckoutDetails(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: CheckoutDetailsDto,
+  ) {
+    if (!body.address !== !body.city) {
+      throw new BadRequestException('Give the address and city together');
+    }
+    await this.userService.getUserOrThrow(user.id);
+    await this.userService.saveCheckoutDetails(user.id, body);
+    const member = await this.userService.getUserOrThrow(user.id);
+    const contact = await this.memberContact.contactFor(member);
+    return { missing: contact.missing };
   }
 
   @Get('me')
@@ -94,7 +105,9 @@ export class UserController {
         !telegramIdOfMember(currentUser)
           ? 'pending'
           : null,
-      is_profile_complete: this.userService.isProfileComplete(currentUser),
+      // Kept for older apps: there is no profile form any more (CeyPass
+      // holds the details; the checkout asks for anything missing)
+      is_profile_complete: true,
     };
   }
 

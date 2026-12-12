@@ -384,13 +384,17 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
       ).toMatchObject({ user_id: USER });
     });
 
-    it('requires a complete profile', async () => {
-      await ctx.knex('user').where({ id: USER }).update({ email: null });
-      await http()
+    it('asks for missing checkout details', async () => {
+      await ctx.knex('user').where({ id: USER }).update({ phone: null });
+      const res = await http()
         .post('/subscription/payhere-link')
         .set(auth())
         .send({ package_id: PACKAGE_WEEKLY })
-        .expect(400);
+        .expect(409);
+      expect(res.body).toMatchObject({
+        code: 'checkout_details_required',
+        missing: ['phone'],
+      });
     });
 
     it('one active plan at a time; current + cancel work', async () => {

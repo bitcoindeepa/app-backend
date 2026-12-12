@@ -2,6 +2,8 @@ import { toApiNumber } from '../../../common/money';
 import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
+import { MemberContactService } from '../../ceypass/member-contact.service';
+import { mapLimit } from '../../../common/map-limit';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import {
   adminRetired,
@@ -53,8 +55,10 @@ type Row = {
   username: string | null;
   email: string | null;
   phone: string | null;
+  address: string | null;
   city: string | null;
   country: string | null;
+  ceypass_link_id: string | null;
   kyc_status: KycStatus;
   created_at: Date;
   active_plan: string | null;
@@ -71,7 +75,10 @@ const hasActiveSubscription = (knex: Knex) =>
 
 @Injectable()
 export class AdminMembersService {
-  constructor(private readonly knexService: KnexService) {}
+  constructor(
+    private readonly knexService: KnexService,
+    private readonly memberContact: MemberContactService,
+  ) {}
 
   async list(query: ListMembersQueryDto): Promise<Page<AdminMember>> {
     const { page, pageSize, kyc, subscription, q } = query;
@@ -109,8 +116,10 @@ export class AdminMembersService {
           'u.username',
           'u.email',
           'u.phone',
+          'u.address',
           'u.city',
           'u.country',
+          'u.ceypass_link_id',
           'u.kyc_status',
           'u.created_at',
           'plan.active_plan',
@@ -148,17 +157,24 @@ export class AdminMembersService {
         .limit(pageSize) as Promise<Row[]>,
     ]);
 
-    const items = rows.map((row) => ({
+    // Contact details live in CeyPass (plus the phone we keep): read per row
+    const contacts = await mapLimit(rows, 8, (row) =>
+      row.ceypass_link_id || !this.memberContact.isOn()
+        ? this.memberContact.contactFor(row)
+        : Promise.resolve(null),
+    );
+    const items = rows.map((row, index) => ({
       id: row.id,
       telegramId: adminTelegramId(row.id, row.telegram_id),
       ...adminRetired(row),
       name: [row.first_name, row.last_name].filter(Boolean).join(' '),
       tgUsername: row.tg_username,
       username: row.username,
-      email: row.email,
+      // Not linked to CeyPass (none while CeyPass is on): nothing to show
+      email: contacts[index]?.email ?? null,
       phone: row.phone,
-      city: row.city,
-      country: row.country,
+      city: contacts[index]?.city ?? null,
+      country: contacts[index]?.country ?? null,
       kycStatus: row.kyc_status,
       joinedAt: new Date(row.created_at).toISOString(),
       activePlan: row.active_plan,
