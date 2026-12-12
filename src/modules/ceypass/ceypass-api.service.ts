@@ -3,6 +3,8 @@ import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
 const TIMEOUT_MS = 8_000;
+/** An import carries a statement (up to 8 MB) */
+const IMPORT_TIMEOUT_MS = 30_000;
 /** At Mini App launch: login must not wait long on CeyPass */
 export const SIGN_IN_TIMEOUT_MS = 4_000;
 /** Before a Mini App connect: the member is waiting on the Connect button */
@@ -64,6 +66,43 @@ export interface CeyPassKyc {
   /** kyc.document, once verified. Never store it */
   document?: { type: string | null; number: string | null };
 }
+
+/**
+ * CeyPass's answer to a KYC import. `in_progress`: their own CeyPass
+ * verification is under way (ask again); `in_review`: CeyPass holds it for an
+ * admin (no ID number read, or an open review); `declined`: Didit declined
+ * them on CeyPass; `expired`: too old to attach.
+ */
+export const KYC_IMPORT_ANSWERS = [
+  'attached',
+  'already_verified',
+  'conflict',
+  'expired',
+  'in_progress',
+  'in_review',
+  'declined',
+] as const;
+export type KycImport = (typeof KYC_IMPORT_ANSWERS)[number];
+
+/** CeyPass's answer to a bank account import */
+export type BankImportStatus =
+  | 'attached'
+  | 'duplicate'
+  | 'limit'
+  | 'name_mismatch';
+const BANK_IMPORT_STATUSES: BankImportStatus[] = [
+  'attached',
+  'duplicate',
+  'limit',
+  'name_mismatch',
+];
+
+const unexpected = (what: string) =>
+  new CeyPassApiError(
+    502,
+    'unexpected_response',
+    `CeyPass answered ${what} with something unexpected`,
+  );
 
 /** GET /v1/user: what the member allowed us to read */
 export interface CeyPassUser {
@@ -330,6 +369,67 @@ export class CeyPassApiService {
     };
   }
 
+  /**
+   * Hand CeyPass the member's Didit verification: a Didit share token it
+   * redeems with its own key (`POST /v1/import/kyc`, product permission
+   * `can_import_verification`). Idempotent. Never log the token.
+   */
+  async importKyc(linkId: string, shareToken: string): Promise<KycImport> {
+    const body = await this.post(
+      '/v1/import/kyc',
+      { link_id: linkId, share_token: shareToken },
+      IMPORT_TIMEOUT_MS,
+    );
+    const kyc = body.kyc;
+    if (!KYC_IMPORT_ANSWERS.includes(kyc as KycImport)) {
+      throw unexpected('the KYC import');
+    }
+    return kyc as KycImport;
+  }
+
+  /**
+   * Hand CeyPass a bank account we verified ourselves, with its statement
+   * (`POST /v1/import/bank-account`; idempotent per `externalId`, our
+   * `user_bank_account.id`). Never log the number or the statement.
+   */
+  async importBankAccount(account: {
+    linkId: string;
+    externalId: string;
+    bankCode: number;
+    accountNumber: string;
+    accountName: string;
+    verifiedAt: Date;
+    statement: { contentType: string; data: Buffer };
+  }): Promise<{ status: BankImportStatus; bankAccountId: string | null }> {
+    const body = await this.post(
+      '/v1/import/bank-account',
+      {
+        link_id: account.linkId,
+        external_id: account.externalId,
+        bank_code: account.bankCode,
+        account_number: account.accountNumber,
+        account_name: account.accountName,
+        verified_at: account.verifiedAt.toISOString(),
+        statement: {
+          content_type: account.statement.contentType,
+          data_base64: account.statement.data.toString('base64'),
+        },
+      },
+      IMPORT_TIMEOUT_MS,
+    );
+    const status = body.status as BankImportStatus;
+    if (!BANK_IMPORT_STATUSES.includes(status)) {
+      throw unexpected('the bank account import');
+    }
+    return {
+      status,
+      bankAccountId:
+        typeof body.bank_account_id === 'string' && body.bank_account_id
+          ? body.bank_account_id
+          : null,
+    };
+  }
+
   private post(path: string, payload: Json, timeoutMs = TIMEOUT_MS) {
     return this.request('POST', path, payload, timeoutMs);
   }
@@ -396,10 +496,16 @@ export class CeyPassApiService {
       const { error, code, message, ...details } = json;
       const text = (value: unknown) =>
         typeof value === 'string' ? value : undefined;
+      // CeyPass's /v1 shape is { error: { code, message } }; older routes
+      // answer a bare { code, message } or { error: '<code>' }
+      const nested =
+        error && typeof error === 'object' ? (error as Json) : undefined;
       throw new CeyPassApiError(
         response.status,
-        text(code) ?? text(error) ?? 'error',
-        text(message) ?? `CeyPass answered ${response.status}`,
+        text(nested?.code) ?? text(code) ?? text(error) ?? 'error',
+        text(nested?.message) ??
+          text(message) ??
+          `CeyPass answered ${response.status}`,
         details,
       );
     }

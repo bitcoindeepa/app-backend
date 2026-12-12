@@ -68,6 +68,7 @@ export interface TestContext {
     createVerificationSession: jest.Mock;
     getSession: jest.Mock;
     getDecision: jest.Mock;
+    createShareToken: jest.Mock;
   };
   ceyPay: {
     isConfigured: jest.Mock;
@@ -85,6 +86,8 @@ export interface TestContext {
     presignUpload: jest.Mock;
     presignDownload: jest.Mock;
     head: jest.Mock;
+    /** A statement's bytes (the CeyPass import push) */
+    getObject: jest.Mock;
   };
   /** Resend (never called): resolves true = "sent"; see lastEmailLink */
   email: { isConfigured: jest.Mock; send: jest.Mock };
@@ -130,6 +133,8 @@ export async function createTestApp(): Promise<TestContext> {
     createVerificationSession: jest.fn(),
     getSession: jest.fn().mockResolvedValue(null),
     getDecision: jest.fn(),
+    // The CeyPass import push: a Didit share token for the member's session
+    createShareToken: jest.fn().mockResolvedValue('didit.share.token'),
   };
 
   // CeyPay's API is mocked, but webhook signatures are checked for real
@@ -154,6 +159,7 @@ export async function createTestApp(): Promise<TestContext> {
     presignUpload: jest.fn(),
     presignDownload: jest.fn(),
     head: jest.fn(),
+    getObject: jest.fn(),
   };
 
   const p2pBot = {
@@ -355,6 +361,8 @@ export async function resetData(ctx: TestContext): Promise<void> {
   await app.get(RedisService).delByPattern('dca:*');
   jest.clearAllMocks();
   ctx.email.send.mockResolvedValue(true);
+  ctx.didit.createShareToken.mockReset().mockResolvedValue('didit.share.token');
+  ctx.storage.getObject.mockReset().mockResolvedValue(null);
   resetSellMocks(ctx);
 }
 

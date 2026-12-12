@@ -9,6 +9,7 @@ import {
 } from './support/test-app';
 import { signedInitData } from './support/init-data';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import { RedisService } from '../src/modules/redis/redis.service';
 
 const CEYPASS = 'https://pass.example.test';
 const KEY_ID = 'ak_live_0123456789abcdef';
@@ -24,6 +25,9 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
   /** CeyPass's next answers to POST /v1/auth/telegram, and what it was sent */
   let answers: Answer[];
   let calls: { raw: string; headers: Record<string, string> }[];
+  /** What was sent to POST /v1/import/kyc, and CeyPass's answer */
+  let pushes: Record<string, string>[];
+  let pushAnswer: Answer;
 
   const launch = async (initData = signedInitData()) =>
     (await http().post('/auth/telegram/miniapp').send({ initData }).expect(200))
@@ -35,6 +39,23 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
         .where('id', userId)
         .first<{ ceypass_link_id: string | null }>('ceypass_link_id')
     )?.ceypass_link_id ?? null;
+  const kycImport = async () =>
+    (
+      await ctx
+        .knex('user')
+        .where('id', USER)
+        .first<{ ceypass_kyc_import: string | null }>('ceypass_kyc_import')
+    )?.ceypass_kyc_import ?? null;
+  /** The hour between retries has passed */
+  const anHourLater = () =>
+    ctx.app.get(RedisService).delByPattern('dca:ceypass-import-push:*');
+  const waitForPushes = async (count: number) => {
+    for (let i = 0; i < 50 && pushes.length < count; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(pushes).toHaveLength(count);
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 200));
   const signedIn = (
     scopes = [
       'openid',
@@ -74,6 +95,7 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
       'CEYPASS_CLIENT_ID',
       'CEYPASS_API_KEY',
       'CEYPASS_SCOPE',
+      'CEYPASS_DIDIT_APP_ID',
     ]) {
       env[key] = process.env[key];
     }
@@ -81,13 +103,24 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
     process.env.CEYPASS_CLIENT_ID = 'bd-client';
     process.env.CEYPASS_API_KEY = `${KEY_ID}.${KEY_SECRET}`;
     delete process.env.CEYPASS_SCOPE;
+    process.env.CEYPASS_DIDIT_APP_ID = '6f1c9b1e-6a62-4a55-9d1e-3f1d2a6b7c80';
 
     answers = [];
     calls = [];
+    pushes = [];
+    pushAnswer = { body: { kyc: 'attached' } };
     const realFetch = global.fetch;
     jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input instanceof Request ? input.url : input);
       if (!url.startsWith(CEYPASS)) return realFetch(input, init);
+      if (url === `${CEYPASS}/v1/import/kyc`) {
+        pushes.push(JSON.parse(init?.body as string) as Record<string, string>);
+        if (pushAnswer instanceof Error) throw pushAnswer;
+        return new Response(JSON.stringify(pushAnswer.body), {
+          status: pushAnswer.status ?? 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       expect(url).toBe(`${CEYPASS}/v1/auth/telegram`);
       calls.push({
         raw: typeof init?.body === 'string' ? init.body : '',
@@ -149,6 +182,155 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
     // Linked: the next launch doesn't call CeyPass
     expect((await launch()).ceypass).toEqual({ status: 'connected' });
     expect(calls).toHaveLength(1);
+  });
+
+  it("pushes the member's Didit KYC to CeyPass once they are linked", async () => {
+    jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+      .mockResolvedValue(true);
+    answers.push(signedIn());
+    expect((await launch()).ceypass).toEqual({ status: 'connected' });
+    await waitForPushes(1);
+    expect(pushes).toEqual([
+      { link_id: LINK, share_token: 'didit.share.token' },
+    ]);
+    // The share token is for CeyPass's Didit application, from their session
+    expect(ctx.didit.createShareToken).toHaveBeenCalledWith(
+      expect.any(String),
+      process.env.CEYPASS_DIDIT_APP_ID,
+    );
+    await settle();
+    expect(await kycImport()).toBe('attached');
+    // Linked already, and answered: not pushed again
+    await anHourLater();
+    await launch();
+    await settle();
+    expect(pushes).toHaveLength(1);
+  });
+
+  it('a push CeyPass refuses or never answers never blocks the login', async () => {
+    jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+      .mockResolvedValue(true);
+    pushAnswer = { status: 500, body: { error: { code: 'server_error' } } };
+    answers.push(signedIn());
+    const res = await launch();
+    expect(res.token).toBeTruthy();
+    expect(res.ceypass).toEqual({ status: 'connected' });
+    await waitForPushes(1);
+
+    await ctx.knex('user').where('id', USER).update({ ceypass_link_id: null });
+    pushAnswer = new TypeError('fetch failed');
+    answers.push(signedIn());
+    expect((await launch()).ceypass).toEqual({ status: 'connected' });
+    await waitForPushes(2);
+    await settle();
+    expect(await kycImport()).toBeNull();
+  });
+
+  describe('push retry', () => {
+    beforeEach(() => {
+      jest
+        .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+        .mockResolvedValue(true);
+    });
+
+    it('retries an unanswered push at a later launch, at most hourly', async () => {
+      pushAnswer = {
+        status: 503,
+        body: { error: { code: 'didit_unavailable' } },
+      };
+      answers.push(signedIn());
+      await launch();
+      await waitForPushes(1);
+      await settle();
+      expect(await kycImport()).toBeNull();
+
+      // Within the hour: not again
+      await launch();
+      await settle();
+      expect(pushes).toHaveLength(1);
+
+      // An hour later it's tried again, and answered this time
+      await anHourLater();
+      pushAnswer = { body: { kyc: 'already_verified' } };
+      await launch();
+      await waitForPushes(2);
+      await settle();
+      expect(await kycImport()).toBe('already_verified');
+    });
+
+    it('records a final refusal and never sends it again', async () => {
+      const alert = jest
+        .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+        .mockResolvedValue(undefined);
+      pushAnswer = {
+        status: 422,
+        body: { error: { code: 'share_token_invalid', message: 'expired' } },
+      };
+      answers.push(signedIn());
+      await launch();
+      await waitForPushes(1);
+      await settle();
+      expect(await kycImport()).toBe('refused:share_token_invalid');
+      expect(alert).toHaveBeenCalledTimes(1);
+
+      await anHourLater();
+      await launch();
+      await settle();
+      expect(pushes).toHaveLength(1);
+    });
+
+    it('a conflict is final too, with an alert', async () => {
+      const alert = jest
+        .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+        .mockResolvedValue(undefined);
+      pushAnswer = { body: { kyc: 'conflict' } };
+      answers.push(signedIn());
+      await launch();
+      await waitForPushes(1);
+      await settle();
+      expect(await kycImport()).toBe('conflict');
+      expect(alert).toHaveBeenCalledWith(
+        'CeyPass',
+        expect.any(String),
+        expect.objectContaining({ title: 'Import not attached' }),
+      );
+    });
+
+    it('retries from GET /auth/me too (web)', async () => {
+      await ctx
+        .knex('user')
+        .where('id', USER)
+        .update({ ceypass_link_id: LINK });
+      await http()
+        .get('/auth/me')
+        .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
+        .expect(200);
+      await waitForPushes(1);
+      await settle();
+      expect(await kycImport()).toBe('attached');
+
+      // Not linked: nothing to push
+      await http()
+        .get('/auth/me')
+        .set('Authorization', `Bearer ${ctx.tokenFor(OTHER_USER)}`)
+        .expect(200);
+      await settle();
+      expect(pushes).toHaveLength(1);
+    });
+  });
+
+  it('never pushes while CeyPass is off or the member was not linked', async () => {
+    delete process.env.CEYPASS_API_KEY;
+    await launch();
+    process.env.CEYPASS_API_KEY = `${KEY_ID}.${KEY_SECRET}`;
+    answers.push({
+      body: { status: 'email_required', login_token: 'lt', expires_in: 600 },
+    });
+    await launch();
+    await settle();
+    expect(pushes).toHaveLength(0);
   });
 
   it('sends everyone else to CeyPass: unknown, not allowed, or allowed less', async () => {

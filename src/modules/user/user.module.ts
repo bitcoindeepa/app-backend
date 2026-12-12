@@ -14,7 +14,8 @@ import { CeyPassModule } from '../ceypass/ceypass.module';
     KnexModule,
     TelegramLoggerModule,
     LarkModule,
-    CeyPassModule,
+    // CeyPassModule → DiditModule → this module
+    forwardRef(() => CeyPassModule),
     forwardRef(() => DiditModule),
   ],
   providers: [UserService],

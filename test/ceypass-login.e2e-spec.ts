@@ -13,6 +13,11 @@ import { CeyPassOidcService } from '../src/modules/auth/ceypass-oidc.service';
 import { isAccountId } from '../src/modules/user/member-id';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import {
+  CeyPassApiError,
+  CeyPassApiService,
+} from '../src/modules/ceypass/ceypass-api.service';
+import { CeyPassImportService } from '../src/modules/ceypass/ceypass-import.service';
 
 type Jose = typeof import('jose');
 
@@ -127,6 +132,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       'CEYPASS_URL',
       'CEYPASS_CLIENT_ID',
       'CEYPASS_API_KEY',
+      'CEYPASS_DIDIT_APP_ID',
     ]) {
       env[key] = process.env[key];
     }
@@ -317,6 +323,68 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(cancelled.headers.location).toBe(
       `${APP}/dashboard/profile?ceypass_error=cancelled`,
     );
+  });
+
+  describe('import push (BD → CeyPass, at connect)', () => {
+    let push: jest.SpyInstance;
+    let importKyc: jest.SpyInstance;
+    const waitFor = async (spy: jest.SpyInstance) => {
+      for (let i = 0; i < 50 && spy.mock.calls.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    beforeEach(() => {
+      process.env.CEYPASS_API_KEY = 'ak_live_0123456789abcdef.sk_live_x';
+      process.env.CEYPASS_DIDIT_APP_ID = '6f1c9b1e-6a62-4a55-9d1e-3f1d2a6b7c80';
+      push = jest.spyOn(ctx.app.get(CeyPassImportService), 'push');
+      importKyc = jest
+        .spyOn(ctx.app.get(CeyPassApiService), 'importKyc')
+        .mockResolvedValue('attached');
+    });
+
+    it('pushes for a member created by Sign in with CeyPass; a failure never blocks it', async () => {
+      importKyc.mockRejectedValue(
+        new CeyPassApiError(0, 'timeout', 'CeyPass did not answer in time'),
+      );
+      mockCeyPass(idToken({ name: 'Nimal Silva' }));
+      const { back, session } = await signIn();
+      expect(back.headers.location).toBe(`${APP}/dashboard`);
+      expect(session).toBeDefined();
+      const member = await ctx
+        .knex('user')
+        .where({ ceypass_link_id: LINK })
+        .first();
+      expect(push).toHaveBeenCalledWith(member.id);
+      // A new member has no Didit KYC: nothing to send
+      expect(importKyc).not.toHaveBeenCalled();
+
+      // Signing in again links nothing new: not pushed again
+      mockCeyPass(idToken());
+      await signIn();
+      expect(push).toHaveBeenCalledTimes(1);
+    });
+
+    it("pushes after a connect: the member's Didit KYC as a share token", async () => {
+      const token = ctx.tokenFor(USER);
+      await ctx.knex('user_session').update({ kind: 'web' });
+      mockCeyPass(idToken());
+      const { back } = await signIn({ cookie: `sid=${token}`, connect: true });
+      expect(back.headers.location).toBe(`${APP}/dashboard?ceypass=connected`);
+      expect(push).toHaveBeenCalledWith(USER);
+      await waitFor(importKyc);
+      expect(importKyc).toHaveBeenCalledWith(LINK, 'didit.share.token');
+    });
+
+    it('never pushes while the CeyPass API is off', async () => {
+      delete process.env.CEYPASS_API_KEY;
+      const token = ctx.tokenFor(USER);
+      await ctx.knex('user_session').update({ kind: 'web' });
+      mockCeyPass(idToken());
+      await signIn({ cookie: `sid=${token}`, connect: true });
+      await new Promise((r) => setTimeout(r, 200));
+      expect(ctx.didit.createShareToken).not.toHaveBeenCalled();
+      expect(importKyc).not.toHaveBeenCalled();
+    });
   });
 
   it('connects from the Mini App through a one-time link opened in its webview', async () => {
