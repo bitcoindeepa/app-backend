@@ -50,19 +50,6 @@ const ceypassAccount = (over: Record<string, unknown> = {}) => ({
 const list = (...accounts: Record<string, unknown>[]) => ({
   body: { bank_accounts: accounts },
 });
-const payoutDetail = {
-  body: {
-    bank_account: {
-      id: 'bac_1',
-      bank_code: 7010,
-      bank_name: 'Bank of Ceylon',
-      branch: null,
-      account_number: '1234567890',
-      holder_name: 'TEST USER',
-    },
-  },
-};
-
 describe('Bank accounts through CeyPass (e2e)', () => {
   let ctx: TestContext;
   const http = () => request(ctx.app.getHttpServer());
@@ -72,7 +59,7 @@ describe('Bank accounts through CeyPass (e2e)', () => {
 
   const link = () =>
     ctx.knex('user').where('id', USER).update({ ceypass_link_id: LINK });
-  const rows = () =>
+  const rows = (): Promise<Record<string, unknown>[]> =>
     ctx
       .knex('user_bank_account')
       .where({ user_id: USER })
@@ -200,281 +187,296 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     });
   });
 
-  it('adds what the member submitted on CeyPass, then registers it with CeyPay once CeyPass verifies it', async () => {
-    await link();
-    answers['GET /v1/bank-account/list'] = [list(ceypassAccount())];
-    await webhook().expect(200);
-    const [pending] = await rows();
-    expect(pending).toMatchObject({
-      status: 'PENDING_REVIEW',
-      account_number: '7890',
-      statement_key: null,
-      ceypass_bank_account_id: 'bac_1',
-    });
-    // Not ours to review
-    const cookies = await signInAdmin(ctx);
-    const queue = await asAdmin(ctx, cookies)
-      .get('/admin/bank-reviews')
-      .expect(200);
-    expect(queue.body.items).toHaveLength(0);
-    await asAdmin(ctx, cookies)
-      .post(`/admin/bank-reviews/${pending.id}/approve`)
-      .expect(409);
-
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount({ status: 'VERIFIED' })),
-    ];
-    answers['GET /v1/bank-account/bac_1/payout-detail'] = [payoutDetail];
-    answers['GET /v1/kyc'] = [kyc];
-    await webhook().expect(200);
-    const [verified] = await rows();
-    expect(verified).toMatchObject({
+  const verified = (id: string, over: Record<string, unknown> = {}) =>
+    ceypassAccount({
+      id,
       status: 'VERIFIED',
-      reviewed_by: 'ceypass',
-      account_number: '7890',
+      is_default: false,
+      submitted_by_this_product: false,
+      ...over,
     });
-    expect(verified.ceypay_user_bank_id).toBeTruthy();
-    // CeyPay got the full number; we kept only the last 4 digits
+  const detail = (id: string, number: string) => ({
+    body: {
+      bank_account: {
+        id,
+        bank_code: 7010,
+        bank_name: 'Bank of Ceylon',
+        branch: null,
+        account_number: number,
+        holder_name: 'TEST USER',
+      },
+    },
+  });
+  const BAC_1 = () =>
+    verified('bac_1', {
+      is_default: true,
+      account_number_masked: '••••7890',
+    });
+  const BAC_2 = () => verified('bac_2', { account_number_masked: '••••4321' });
+  const payoutCalls = () =>
+    calls.filter((c) => c.path.includes('/payout-detail')).map((c) => c.path);
+  const picker = async () =>
+    (await asUser(ctx, USER).get('/bank-accounts').expect(200)).body as {
+      ceypassId: string;
+      chosen: boolean;
+      selectable: boolean;
+      fellBack: boolean;
+      status: string;
+      accountNumber: string;
+      accountName: string;
+    }[];
+
+  it('lists the CeyPass accounts live, with the default chosen and registered with CeyPay once', async () => {
+    await link();
+    const inReview = ceypassAccount({
+      id: 'bac_3',
+      is_default: false,
+      account_number_masked: '••••5555',
+    });
+    answers['GET /v1/bank-account/list'] = [
+      list(BAC_2(), inReview, BAC_1()),
+      list(BAC_2(), inReview, BAC_1()),
+    ];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    const first = await picker();
+    expect(first.map((a) => [a.ceypassId, a.chosen, a.selectable])).toEqual([
+      ['bac_1', true, true],
+      ['bac_2', false, true],
+      ['bac_3', false, false],
+    ]);
+    expect(first[0]).toMatchObject({
+      status: 'VERIFIED',
+      accountNumber: '7890',
+      accountName: 'TEST USER',
+      fellBack: false,
+    });
+    // CeyPay got the full number; we keep a pointer and the last 4 digits
+    expect(ctx.ceyPay.addBankAccount).toHaveBeenCalledTimes(1);
     expect(ctx.ceyPay.addBankAccount).toHaveBeenCalledWith(expect.any(String), {
       bankCode: 7010,
       accountNumber: '1234567890',
       accountName: 'TEST USER',
     });
+    const [row] = await rows();
+    expect(row).toMatchObject({
+      ceypass_bank_account_id: 'bac_1',
+      account_number: '7890',
+      account_name: '',
+      statement_key: null,
+      status: 'VERIFIED',
+      is_active: true,
+    });
+    expect(row.ceypay_user_bank_id).toBeTruthy();
+    expect(JSON.stringify(await rows())).not.toContain('1234567890');
 
-    const view = await asUser(ctx, USER).get('/bank-accounts').expect(200);
-    expect(view.body).toEqual([
-      expect.objectContaining({ status: 'VERIFIED', onCeyPass: true }),
+    // Read again: nothing registered again
+    await picker();
+    expect(payoutCalls()).toHaveLength(1);
+    expect(ctx.ceyPay.addBankAccount).toHaveBeenCalledTimes(1);
+
+    // Not ours to review
+    const cookies = await signInAdmin(ctx);
+    const queue = await asAdmin(ctx, cookies)
+      .get('/admin/bank-reviews?status=VERIFIED')
+      .expect(200);
+    expect(queue.body.items).toHaveLength(0);
+  });
+
+  it('switches to another verified account, and back to the first without registering it again', async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = Array.from({ length: 8 }, () =>
+      list(BAC_1(), BAC_2()),
+    );
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    answers['GET /v1/bank-account/bac_2/payout-detail'] = [
+      detail('bac_2', '9999994321'),
+    ];
+    await picker();
+
+    const chosen = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_2')
+      .expect(201);
+    expect(chosen.body).toMatchObject({ ceypassId: 'bac_2', chosen: true });
+    let all = await rows();
+    expect(all.map((r) => [r.ceypass_bank_account_id, r.is_active])).toEqual([
+      ['bac_1', false],
+      ['bac_2', true],
+    ]);
+
+    await asUser(ctx, USER).post('/bank-accounts/ceypass/bac_1').expect(201);
+    all = await rows();
+    expect(all.map((r) => [r.ceypass_bank_account_id, r.is_active])).toEqual([
+      ['bac_1', true],
+      ['bac_2', false],
+    ]);
+    // Each was registered once
+    expect(ctx.ceyPay.addBankAccount).toHaveBeenCalledTimes(2);
+    expect(payoutCalls()).toEqual([
+      '/v1/bank-account/bac_1/payout-detail?link_id=' + LINK,
+      '/v1/bank-account/bac_2/payout-detail?link_id=' + LINK,
     ]);
   });
 
-  it("applies CeyPass's rejection with its reason", async () => {
+  it("can't choose an account CeyPass is still checking, or one that isn't theirs", async () => {
     await link();
     answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount()),
-      list(
-        ceypassAccount({
-          status: 'REJECTED',
-          rejection_reason: 'Name does not match',
-        }),
-      ),
+      list(ceypassAccount({ id: 'bac_3' })),
+      list(ceypassAccount({ id: 'bac_3' })),
     ];
-    await webhook().expect(200);
-    await webhook().expect(200);
-    const [row] = await rows();
-    expect(row).toMatchObject({
-      status: 'REJECTED',
-      rejection_reason: 'Name does not match',
-    });
+    const res = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_3')
+      .expect(409);
+    expect(res.body.code).toBe('bank_account_not_verified');
+    await asUser(ctx, USER).post('/bank-accounts/ceypass/bac_9').expect(404);
+    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
   });
 
-  it('asks CeyPass to send the event again when CeyPass is down', async () => {
+  it('moves payouts to the default when the chosen account is removed on CeyPass, and says so', async () => {
     await link();
-    answers['GET /v1/bank-account/list'] = [new Error('connect ECONNREFUSED')];
-    await webhook().expect(503);
+    answers['GET /v1/bank-account/list'] = [
+      list(BAC_1(), BAC_2()),
+      list(BAC_1(), BAC_2()),
+      list(BAC_1()),
+      list(BAC_1()),
+    ];
+    answers['GET /v1/bank-account/bac_2/payout-detail'] = [
+      detail('bac_2', '9999994321'),
+    ];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    const notifyUser = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'notifyUser')
+      .mockResolvedValue(true);
+    // Chosen before the default was ever registered
+    await asUser(ctx, USER).post('/bank-accounts/ceypass/bac_2').expect(201);
+
+    const after = await picker();
+    expect(after).toEqual([
+      expect.objectContaining({
+        ceypassId: 'bac_1',
+        chosen: true,
+        fellBack: true,
+      }),
+    ]);
+    expect(notifyUser).toHaveBeenCalledWith(
+      USER,
+      expect.stringContaining('Payout account changed'),
+    );
+    const all = await rows();
+    expect(all.map((r) => [r.ceypass_bank_account_id, r.is_active])).toEqual([
+      ['bac_2', false],
+      ['bac_1', true],
+    ]);
+    // Told once
+    expect((await picker())[0].fellBack).toBe(false);
   });
 
-  it('retires an account the member removed on CeyPass', async () => {
+  it('with no verified account left, chooses none and selling asks to add one', async () => {
     await link();
-    answers['GET /v1/bank-account/list'] = [list(ceypassAccount()), list()];
-    await webhook().expect(200);
+    answers['GET /v1/bank-account/list'] = [
+      list(BAC_1()),
+      list(),
+      list(),
+      list(),
+      list(),
+    ];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    await picker();
+    // CeyPass tells us it's gone
     await webhook().expect(200);
     const [row] = await rows();
     expect(row.is_active).toBe(false);
+    expect(await picker()).toEqual([]);
+    const sell = await asUser(ctx, USER)
+      .post('/sell/quote', { sats: 10_000 })
+      .expect(403);
+    expect(sell.body.message).toContain('Add a bank account');
   });
 
-  it('keeps an account the member removed here removed, though it is still on CeyPass', async () => {
+  it('leaves an account reviewed here in the table but never pays to it', async () => {
     await link();
-    const mine = ceypassAccount({ status: 'VERIFIED' });
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount()),
-      list(mine),
-      list(mine),
-    ];
-    await webhook().expect(200);
-    const [row] = await rows();
-    await asUser(ctx, USER).delete(`/bank-accounts/${row.id}`).expect(204);
-    await webhook().expect(200);
-    await webhook().expect(200);
-    const after = await rows();
-    expect(after).toHaveLength(1);
-    expect(after[0].is_active).toBe(false);
-    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+    await ctx.knex('user_bank_account').insert({
+      user_id: USER,
+      bank_code: 7010,
+      bank_name: 'Bank of Ceylon',
+      account_number: '1111222233',
+      account_name: 'TEST USER',
+      status: 'VERIFIED',
+      statement_key: 'bank-statements/x/old.pdf',
+      ceypay_user_bank_id: '00000000-0000-4000-8000-000000000001',
+    });
+    answers['GET /v1/bank-account/list'] = [list(), list(), list()];
+    expect(await picker()).toEqual([]);
+    await asUser(ctx, USER).post('/sell/quote', { sats: 10_000 }).expect(403);
+    const [old] = await rows();
+    expect(old).toMatchObject({ is_active: true, status: 'VERIFIED' });
   });
 
-  it('asks a member who linked before bank accounts were asked for to connect again', async () => {
+  it("skips a default whose holder isn't the person on the member's verified ID", async () => {
+    await link();
+    const theirs = verified('bac_4', {
+      is_default: true,
+      holder_name: 'SOMEONE ELSE ENTIRELY',
+    });
+    answers['GET /v1/bank-account/list'] = [
+      list(theirs, BAC_2()),
+      list(theirs, BAC_2()),
+      list(theirs, BAC_2()),
+    ];
+    answers['GET /v1/bank-account/bac_2/payout-detail'] = [
+      detail('bac_2', '9999994321'),
+    ];
+    const items = await picker();
+    expect(items[0]).toMatchObject({ ceypassId: 'bac_2', chosen: true });
+    const res = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_4')
+      .expect(422);
+    expect(res.body.code).toBe('holder_name_mismatch');
+  });
+
+  it("never registers a payout detail that isn't the account CeyPass lists", async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = [list(BAC_1()), list(BAC_1())];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '5555550000'),
+    ];
+    const res = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_1')
+      .expect(409);
+    expect(res.body.message).toContain('contact support');
+    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+    expect(await rows()).toHaveLength(0);
+  });
+
+  it('answers plainly when CeyPass refuses or answers oddly', async () => {
     await link();
     answers['GET /v1/bank-account/list'] = [
       { status: 403, body: { error: 'insufficient_scope', message: 'No' } },
-    ];
-    const res = await asUser(ctx, USER)
-      .get('/bank-accounts/ceypass-options')
-      .expect(409);
-    expect(res.body.code).toBe('ceypass_consent_required');
-  });
-
-  it('offers an account CeyPass verified for another app, and uses it at once', async () => {
-    await link();
-    const other = ceypassAccount({
-      status: 'VERIFIED',
-      submitted_by_this_product: false,
-    });
-    answers['GET /v1/bank-account/list'] = [list(other), list(other)];
-    const options = await asUser(ctx, USER)
-      .get('/bank-accounts/ceypass-options')
-      .expect(200);
-    expect(options.body).toEqual([
-      {
-        ceypassId: 'bac_1',
-        bankCode: 7010,
-        bankName: 'Bank of Ceylon',
-        accountNumber: '7890',
-        accountName: 'TEST USER',
-      },
-    ]);
-
-    answers['GET /v1/bank-account/bac_1/payout-detail'] = [payoutDetail];
-    answers['GET /v1/kyc'] = [kyc];
-    const res = await asUser(ctx, USER)
-      .post('/bank-accounts/ceypass/bac_1')
-      .expect(201);
-    expect(res.body).toMatchObject({ status: 'VERIFIED', onCeyPass: true });
-  });
-
-  it('leaves the accounts as they are when the list answer has no list', async () => {
-    await link();
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount()),
       { body: { accounts: [] } },
     ];
-    await webhook().expect(200);
-    await webhook().expect(503);
-    const [row] = await rows();
-    expect(row).toMatchObject({ is_active: true, status: 'PENDING_REVIEW' });
+    const consent = await asUser(ctx, USER).get('/bank-accounts').expect(409);
+    expect(consent.body.code).toBe('ceypass_consent_required');
+    await asUser(ctx, USER).get('/bank-accounts').expect(503);
   });
 
-  it("never registers a payout detail that isn't the account CeyPass verified", async () => {
+  it('is managed on CeyPass, not removed here', async () => {
     await link();
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount({ status: 'VERIFIED' })),
-    ];
+    answers['GET /v1/bank-account/list'] = [list(BAC_1())];
     answers['GET /v1/bank-account/bac_1/payout-detail'] = [
-      {
-        body: {
-          bank_account: {
-            ...payoutDetail.body.bank_account,
-            account_number: '9999999999',
-          },
-        },
-      },
+      detail('bac_1', '1234567890'),
     ];
-    answers['GET /v1/kyc'] = [kyc, kyc];
-    const logAlert = jest
-      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
-      .mockResolvedValue(undefined);
-    await webhook().expect(200);
+    await picker();
     const [row] = await rows();
-    // Rejected here once: the member is told, later syncs leave it alone
-    expect(row).toMatchObject({
-      status: 'REJECTED',
-      reviewed_by: 'bitcoindeepa',
-      approving_at: null,
-    });
-    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
-    expect(logAlert).toHaveBeenCalledTimes(1);
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount({ status: 'VERIFIED' })),
-    ];
-    await webhook().expect(200);
-    expect(logAlert).toHaveBeenCalledTimes(1);
-  });
-
-  it("refuses an account whose holder isn't the person on the member's verified ID", async () => {
-    await link();
-    // The name on their ID, read live from CeyPass
-    const someoneElse: Answer = {
-      body: {
-        ...(kyc as { body: Record<string, unknown> }).body,
-        profile: {
-          full_name: 'SOMEONE ELSE ENTIRELY',
-          date_of_birth: '1990-01-15',
-          nationality: 'Sri Lanka',
-          nationality_code: 'LKA',
-        },
-      },
-    };
-    answers['GET /v1/kyc'] = [someoneElse, someoneElse, someoneElse];
-    const other = ceypassAccount({
-      status: 'VERIFIED',
-      submitted_by_this_product: false,
-    });
-    answers['GET /v1/bank-account/list'] = [list(other)];
     const res = await asUser(ctx, USER)
-      .post('/bank-accounts/ceypass/bac_1')
-      .expect(422);
-    expect(res.body.code).toBe('holder_name_mismatch');
-    expect(await rows()).toHaveLength(0);
-
-    // Submitted through us and verified on CeyPass: rejected here once, not used
-    const logAlert = jest
-      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
-      .mockResolvedValue(undefined);
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount({ status: 'VERIFIED' })),
-      list(ceypassAccount({ status: 'VERIFIED' })),
-    ];
-    await webhook().expect(200);
-    const [row] = await rows();
-    expect(row).toMatchObject({
-      status: 'REJECTED',
-      reviewed_by: 'bitcoindeepa',
-    });
-    expect(row.rejection_reason).toMatch(/verified ID/);
-    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
-    await webhook().expect(200);
-    expect(logAlert).toHaveBeenCalledTimes(1);
-
-    // Removed by the member: the next sync doesn't bring it back
-    await asUser(ctx, USER).delete(`/bank-accounts/${row.id}`).expect(204);
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount({ status: 'VERIFIED' })),
-    ];
-    await webhook().expect(200);
-    expect(await rows()).toHaveLength(1);
-    expect(logAlert).toHaveBeenCalledTimes(1);
-  });
-
-  it("leaves an account pending when the member's verified name can't be read, and uses it later", async () => {
-    await link();
-    await ctx.knex('user').where('id', USER).update({ kyc_full_name: null });
-    const logAlert = jest
-      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
-      .mockResolvedValue(undefined);
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount({ status: 'VERIFIED' })),
-    ];
-    answers['GET /v1/kyc'] = [new Error('CeyPass is down')];
-    await webhook().expect(200);
-    const [row] = await rows();
-    // Not a mismatch: no rejection, no alert, no DM
-    expect(row).toMatchObject({ status: 'PENDING_REVIEW', approving_at: null });
-    expect(logAlert).not.toHaveBeenCalled();
-    expect(ctx.notifyUser).not.toHaveBeenCalled();
-
-    // The name can be read again: the next sync uses it
-    answers['GET /v1/bank-account/list'] = [
-      list(ceypassAccount({ status: 'VERIFIED' })),
-    ];
-    answers['GET /v1/bank-account/bac_1/payout-detail'] = [payoutDetail];
-    answers['GET /v1/kyc'] = [kyc, kyc, kyc];
-    await webhook().expect(200);
-    const [verified] = await rows();
-    expect(verified.status).toBe('VERIFIED');
-  });
-
-  it('refuses an account CeyPass has not verified', async () => {
-    await link();
-    answers['GET /v1/bank-account/list'] = [list(ceypassAccount())];
-    await asUser(ctx, USER).post('/bank-accounts/ceypass/bac_1').expect(404);
-    expect(await rows()).toHaveLength(0);
+      .delete(`/bank-accounts/${String(row.id)}`)
+      .expect(409);
+    expect(res.body.code).toBe('ceypass_bank_managed');
   });
 });

@@ -88,6 +88,10 @@ export interface CeyPassBankAccount {
   /** We sent it (through CeyPass's page): we see it in review and rejected too */
   submittedByUs: boolean;
   rejectionReason: string | null;
+  /** The member's default account on CeyPass */
+  isDefault: boolean;
+  createdAt: string | null;
+  reviewedAt: string | null;
 }
 
 /** A CeyPass webhook event (POST /ceypass/webhook) */
@@ -300,6 +304,9 @@ export class CeyPassApiService {
       submittedByUs: row.submitted_by_this_product === true,
       rejectionReason:
         typeof row.rejection_reason === 'string' ? row.rejection_reason : null,
+      isDefault: row.is_default === true,
+      createdAt: typeof row.created_at === 'string' ? row.created_at : null,
+      reviewedAt: typeof row.reviewed_at === 'string' ? row.reviewed_at : null,
     }));
   }
 

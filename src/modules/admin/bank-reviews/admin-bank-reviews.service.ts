@@ -84,9 +84,9 @@ export class AdminBankReviewsService {
         // Rejected accounts the user replaced are hidden; the rest are current
         if (status !== BankAccountStatus.REJECTED)
           qb.where('b.is_active', true);
-        // CeyPass reviews the accounts added there: not our queue
-        if (status === BankAccountStatus.PENDING_REVIEW)
-          qb.whereNull('b.ceypass_bank_account_id');
+        // Accounts on CeyPass are reviewed there (and we keep only a
+        // pointer to the chosen one): not our queue in any status
+        qb.whereNull('b.ceypass_bank_account_id');
         if (q) {
           const like = `%${likeEscape(q)}%`;
           qb.where((w) => {
