@@ -461,6 +461,33 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     },
   );
 
+  it('drops a pending account it retired from the review queue, and refuses to review it', async () => {
+    await link();
+    const oldId = await oldReviewedHere('PENDING_REVIEW');
+    answers['GET /v1/bank-account/list'] = [list(BAC_1()), list(BAC_1())];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    await picker();
+    const cookies = await signInAdmin(ctx);
+    const queue = await asAdmin(ctx, cookies)
+      .get('/admin/bank-reviews')
+      .expect(200);
+    expect(queue.body).toMatchObject({ total: 0, items: [] });
+    await asAdmin(ctx, cookies)
+      .get('/admin/bank-reviews/pending-count')
+      .expect(200, { pending: 0 });
+    for (const action of ['approve', 'reject']) {
+      const res = await asAdmin(ctx, cookies)
+        .post(`/admin/bank-reviews/${oldId}/${action}`, { reason: 'x' })
+        .expect(409);
+      expect(res.body.code).toBe('bank_account_inactive');
+    }
+    expect(
+      await ctx.knex('user_bank_account').where('id', oldId).first(),
+    ).toMatchObject({ is_active: false, status: 'PENDING_REVIEW' });
+  });
+
   it('keeps the old account while a sale to it is in flight', async () => {
     await link();
     const oldId = await oldReviewedHere('VERIFIED');

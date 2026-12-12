@@ -1161,10 +1161,17 @@ export class BankAccountService implements OnModuleInit {
     source: 'admin' | 'ceypass' = 'admin',
   ): Promise<BankAccountRow> {
     const account = await trx<BankAccountRow>('user_bank_account')
-      .where({ id, is_active: true })
+      .where({ id })
       .forUpdate()
       .first();
     if (!account) throw new NotFoundException('Bank account not found');
+    // Replaced (the member removed it or chose another): nothing to review
+    if (!account.is_active) {
+      throw new ConflictException({
+        code: 'bank_account_inactive',
+        message: 'This bank account is no longer in use',
+      });
+    }
     // CeyPass reviews the accounts added there; ours only the rest
     if ((account.ceypass_bank_account_id !== null) !== (source === 'ceypass')) {
       throw new ConflictException(
