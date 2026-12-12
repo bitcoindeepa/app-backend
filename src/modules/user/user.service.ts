@@ -14,6 +14,7 @@ import {
   userField,
 } from '../telegram-logger/telegram-logger.service';
 import { LarkService } from '../lark/lark.service';
+import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { kycIssuesFrom } from '../didit/kyc-issues.util';
 import { verifiedNameFrom } from '../didit/verified-name.util';
 import { diditSessionConsoleUrl } from '../didit/console-url.util';
@@ -90,18 +91,6 @@ export interface TelegramProfile {
 
 export { cleanTgUsername };
 
-export interface ProfileDetails {
-  first_name: string;
-  last_name: string;
-  email: string;
-  phone: string;
-  address: string;
-  city: string;
-  country: string;
-}
-
-export type UserWithCompleteProfile = User & ProfileDetails;
-
 export interface KycStatusUpdate {
   kyc_status: KycStatusType;
   kyc_verified_at?: Date | null;
@@ -113,9 +102,9 @@ export interface KycStatusUpdate {
 
 export interface KycStatusInfo {
   status: KycStatusType;
-  verified_at?: Date;
-  rejection_reason?: string;
-  session_id?: string;
+  verified_at?: Date | null;
+  rejection_reason?: string | null;
+  session_id?: string | null;
 }
 
 /** A CeyPass member's name until CeyPass shares one (`profile` scope) */
@@ -133,6 +122,7 @@ export class UserService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly larkService: LarkService,
     private readonly configService: ConfigService,
+    private readonly ceypassKyc: CeyPassKycService,
   ) {}
 
   /**
@@ -359,11 +349,21 @@ export class UserService {
     return updated === 1 ? 'disconnected' : 'not_connected';
   }
 
-  async updateProfileDetails(
+  /**
+   * What the checkout step asked for: the phone (ours), and an address used
+   * only until CeyPass has the one on their ID. Never name or email: CeyPass
+   * holds those.
+   */
+  async saveCheckoutDetails(
     id: string,
-    profile: ProfileDetails,
+    details: { phone?: string; address?: string; city?: string },
   ): Promise<void> {
-    await this.knexService.knex('user').where('id', id).update(profile);
+    const update: Record<string, string> = {};
+    if (details.phone) update.phone = details.phone;
+    if (details.address) update.address = details.address.trim();
+    if (details.city) update.city = details.city.trim();
+    if (!Object.keys(update).length) return;
+    await this.knexService.knex('user').where('id', id).update(update);
   }
 
   async setAvatarSeed(id: string, seed: string): Promise<void> {
@@ -434,16 +434,6 @@ export class UserService {
   /** Whether someone with this Telegram ID has signed up */
   async telegramMemberExists(telegramId: string): Promise<boolean> {
     return !!(await this.findTelegramMember(telegramId));
-  }
-
-  isProfileComplete(user: User): user is UserWithCompleteProfile {
-    return !!(
-      user.email &&
-      user.phone &&
-      user.address &&
-      user.city &&
-      user.country
-    );
   }
 
   async updateKycSessionId(userId: string, sessionId: string): Promise<void> {
@@ -627,8 +617,21 @@ export class UserService {
       .first();
   }
 
+  /**
+   * The member's KYC as every gate reads it (KycVerifiedGuard, /user/me,
+   * /user/kyc/status): live from CeyPass while it runs KYC (not in CeyPass =
+   * not started), else the stored Didit result.
+   */
   async getKycStatus(userId: string): Promise<KycStatusInfo> {
-    return this.toKycStatus(await this.getUserOrThrow(userId));
+    const user = await this.getUserOrThrow(userId);
+    if (!this.ceypassKyc.isEnabled()) return this.toKycStatus(user);
+    const kyc = await this.ceypassKyc.kycFor(user);
+    return {
+      status: kyc.status,
+      verified_at: kyc.verified_at,
+      rejection_reason: kyc.rejection_reason,
+      session_id: null,
+    };
   }
 
   toKycStatus(user: User): KycStatusInfo {

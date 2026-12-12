@@ -20,6 +20,15 @@ export interface ImportPushDeps {
   /** CeyPass's Didit application (CEYPASS_DIDIT_APP_ID): share tokens are for it */
   diditAppId: string | undefined;
   log: (message: string) => void;
+  /**
+   * Whether CeyPass holds a verified identity for the member now (read live:
+   * our `kyc_*` columns no longer follow CeyPass). Lets their bank accounts
+   * go after they verified on CeyPass themselves. Leave out to rely on the
+   * recorded answers only (the script).
+   */
+  verifiedOnCeyPass?: (member: MemberRow) => Promise<boolean>;
+  /** Our KYC push was attached: forget any cached CeyPass KYC read */
+  kycAttached?: (linkId: string) => Promise<void>;
 }
 
 /**
@@ -41,7 +50,7 @@ export interface ImportPushResult {
   notices: ImportNotice[];
 }
 
-interface MemberRow {
+export interface MemberRow {
   id: string;
   ceypass_link_id: string | null;
   retired_at: Date | null;
@@ -157,6 +166,23 @@ export const banksMayGo = (m: MemberRow): boolean =>
   (m.kyc_provider === 'ceypass' && m.kyc_status === KycStatus.APPROVED) ||
   (m.ceypass_kyc_import === null && !kycStillDue(m));
 
+/** banksMayGo, or CeyPass verified them itself (read live; false when it can't be read) */
+async function mayPushBanks(
+  deps: ImportPushDeps,
+  member: MemberRow,
+): Promise<boolean> {
+  if (banksMayGo(member)) return true;
+  if (!deps.verifiedOnCeyPass) return false;
+  try {
+    return await deps.verifiedOnCeyPass(member);
+  } catch (error) {
+    deps.log(
+      `CeyPass KYC for ${member.id} not read, bank accounts wait: ${describe(error)}`,
+    );
+    return false;
+  }
+}
+
 /** banksMayGo as SQL, on the member row `"<alias>"` */
 const banksMayGoSql = (knex: Knex, alias = 'user') =>
   knex.raw(
@@ -269,7 +295,7 @@ export async function pushImports(
     .knex<MemberRow>('user')
     .where('id', memberId)
     .first();
-  if (!current || !banksMayGo(current)) return result;
+  if (!current || !(await mayPushBanks(deps, current))) return result;
 
   for (const bank of await banksToPush(deps.knex, memberId)) {
     const recorded = await pushBank(deps, memberId, linkId, bank, result);
@@ -334,6 +360,14 @@ async function pushKyc(
       ceypass_kyc_import: recorded,
     });
   deps.log(`KYC push for ${member.id}: ${recorded}`);
+  if (KYC_VERIFIED_ANSWERS.includes(recorded) && deps.kycAttached) {
+    // Every gate reads KYC from CeyPass: show it verified at once
+    await deps.kycAttached(linkId).catch((error: unknown) => {
+      deps.log(
+        `CeyPass KYC cache for ${member.id} not cleared: ${describe(error)}`,
+      );
+    });
+  }
   return recorded;
 }
 

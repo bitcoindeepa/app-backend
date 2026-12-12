@@ -9,6 +9,8 @@ import {
 } from '../telegram-logger/telegram-logger.service';
 import { errorMessage } from '../../common/error-message';
 import { CeyPassApiService } from './ceypass-api.service';
+import { CeyPassKycService } from './ceypass-kyc.service';
+import { KycStatus } from '../user/enums/kyc-status.enum';
 import {
   type ImportNotice,
   type ImportPushDeps,
@@ -43,6 +45,7 @@ export class CeyPassImportService {
     private readonly didit: DiditService,
     private readonly storage: R2StorageService,
     private readonly telegramLogger: TelegramLoggerService,
+    private readonly ceypassKyc: CeyPassKycService,
   ) {}
 
   /** Right after `ceypass_link_id` was saved */
@@ -97,6 +100,9 @@ export class CeyPassImportService {
       storage: this.storage,
       diditAppId: process.env.CEYPASS_DIDIT_APP_ID || undefined,
       log: (message) => this.logger.log(message),
+      verifiedOnCeyPass: async (member) =>
+        (await this.ceypassKyc.kycFor(member)).status === KycStatus.APPROVED,
+      kycAttached: (linkId) => this.ceypassKyc.forget(linkId),
     };
   }
 

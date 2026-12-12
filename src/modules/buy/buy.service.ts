@@ -12,6 +12,7 @@ import { randomUUID } from 'crypto';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import { UserService } from '../user/user.service';
+import { MemberContactService } from '../ceypass/member-contact.service';
 import { PayHereService } from '../payhere/payhere.service';
 import { BitcoinPriceService } from '../bitcoin-price/bitcoin-price.service';
 import type { Status } from '../transaction/transaction.service';
@@ -40,6 +41,7 @@ export class BuyService {
   constructor(
     private readonly knexService: KnexService,
     private readonly userService: UserService,
+    private readonly memberContact: MemberContactService,
     private readonly payHereService: PayHereService,
     private readonly bitcoinPriceService: BitcoinPriceService,
     private readonly redisService: RedisService,
@@ -95,11 +97,8 @@ export class BuyService {
     }
 
     const user = await this.userService.getUserOrThrow(userId);
-    if (!this.userService.isProfileComplete(user)) {
-      throw new BadRequestException(
-        'Please complete your profile before buying',
-      );
-    }
+    // 409 checkout_details_required: the app asks for them and tries again
+    const contact = await this.memberContact.forCheckout(user);
 
     const orderId = randomUUID();
     await this.knex.transaction(async (trx) => {
@@ -130,13 +129,13 @@ export class BuyService {
       order_id: orderId,
       amount: String(amountLkr),
       currency: CURRENCY,
-      first_name: user.first_name,
-      last_name: user.last_name ?? '',
-      email: user.email,
-      phone: user.phone,
-      address: user.address,
-      city: user.city,
-      country: user.country,
+      first_name: contact.first_name,
+      last_name: contact.last_name,
+      email: contact.email,
+      phone: contact.phone,
+      address: contact.address,
+      city: contact.city,
+      country: contact.country,
       items: 'Sats Purchase',
       type: 'checkout',
       // The app's success/cancel pages show this order's progress

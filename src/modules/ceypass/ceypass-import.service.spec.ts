@@ -6,6 +6,7 @@ import type { RedisService } from '../redis/redis.service';
 import type { DiditService } from '../didit/didit.service';
 import type { R2StorageService } from '../storage/r2-storage.service';
 import type { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import type { CeyPassKycService } from './ceypass-kyc.service';
 
 jest.mock('./ceypass-import', () => ({ pushImports: jest.fn() }));
 const push = pushImports as jest.MockedFunction<typeof pushImports>;
@@ -38,6 +39,7 @@ describe('CeyPassImportService', () => {
       {} as DiditService,
       {} as R2StorageService,
       telegramLogger as unknown as TelegramLoggerService,
+      {} as CeyPassKycService,
     );
     return { service, redis, telegramLogger };
   };

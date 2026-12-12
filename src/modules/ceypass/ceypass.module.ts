@@ -7,6 +7,7 @@ import { CeyPassApiService } from './ceypass-api.service';
 import { CeyPassEventsService } from './ceypass-events.service';
 import { CeyPassKycService } from './ceypass-kyc.service';
 import { CeyPassImportService } from './ceypass-import.service';
+import { MemberContactService } from './member-contact.service';
 import { CeyPassWebhookController } from './ceypass-webhook.controller';
 
 /** CeyPass's server API (Mini App sign-in, KYC, bank accounts) and its webhook */
@@ -23,6 +24,7 @@ import { CeyPassWebhookController } from './ceypass-webhook.controller';
     CeyPassKycService,
     CeyPassEventsService,
     CeyPassImportService,
+    MemberContactService,
   ],
   controllers: [CeyPassWebhookController],
   exports: [
@@ -30,6 +32,7 @@ import { CeyPassWebhookController } from './ceypass-webhook.controller';
     CeyPassKycService,
     CeyPassEventsService,
     CeyPassImportService,
+    MemberContactService,
   ],
 })
 export class CeyPassModule {}

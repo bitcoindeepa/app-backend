@@ -1,5 +1,4 @@
-import { createHmac, randomUUID } from 'crypto';
-import * as request from 'supertest';
+import { randomUUID } from 'crypto';
 import {
   createTestApp,
   OTHER_USER,
@@ -9,7 +8,8 @@ import {
 } from './support/test-app';
 import { CeyPassImportService } from '../src/modules/ceypass/ceypass-import.service';
 import { CeyPassApiService } from '../src/modules/ceypass/ceypass-api.service';
-import { BankAccountService } from '../src/modules/bank-account/bank-account.service';
+import { CeyPassKycService } from '../src/modules/ceypass/ceypass-kyc.service';
+import { asUser } from './support/bank-account-helpers';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 import { DiditShareError } from '../src/modules/didit/didit.service';
 import { run as pushScript } from '../src/scripts/ceypass-push-imports';
@@ -22,7 +22,29 @@ const STATEMENT = Buffer.from('%PDF-1.4 statement');
 
 type Answer = { status?: number; body: Record<string, unknown> } | Error;
 
-describe('CeyPass import push: bank accounts, sync, backfill (e2e)', () => {
+/** GET /v1/kyc: CeyPass's KYC for the member */
+const ceypassKyc = (status: string) => ({
+  body: {
+    link_id: LINK,
+    status,
+    verified_at: status === 'VERIFIED' ? '2026-12-01T00:00:00.000Z' : null,
+    expires_at: null,
+    workflows: ['id_liveness'],
+    profile:
+      status === 'VERIFIED'
+        ? {
+            full_name: 'TEST USER',
+            date_of_birth: '1990-01-15',
+            nationality: 'Sri Lanka',
+            nationality_code: 'LKA',
+          }
+        : null,
+    address: null,
+    document: null,
+  },
+});
+
+describe('CeyPass import push: bank accounts, picker, backfill (e2e)', () => {
   let ctx: TestContext;
   const env: Record<string, string | undefined> = {};
   /** CeyPass's next answers per "METHOD /path", and what it was sent */
@@ -92,6 +114,8 @@ describe('CeyPass import push: bank accounts, sync, backfill (e2e)', () => {
     process.env.CEYPASS_DIDIT_APP_ID = DIDIT_APP;
     process.env.CEYPASS_WEBHOOK_SECRET = 'whsec_test_0123456789';
     await ctx.knex('user').where('id', USER).update({ ceypass_link_id: LINK });
+    // KYC reads are cached per link across tests
+    await ctx.app.get(CeyPassKycService).forget(LINK);
     ctx.storage.getObject.mockResolvedValue({
       body: STATEMENT,
       contentType: 'application/pdf',
@@ -280,27 +304,47 @@ describe('CeyPass import push: bank accounts, sync, backfill (e2e)', () => {
     expect((await bankRow(id)).ceypass_import).toBeNull();
   });
 
-  it('after a KYC conflict the banks wait, and go once our sync shows the member verified on CeyPass', async () => {
+  it('after a KYC conflict the banks wait, and go once CeyPass shows the member verified', async () => {
     const id = await addVerifiedAccount();
     answers['POST /v1/import/kyc'] = [{ body: { kyc: 'conflict' } }];
+    answers['GET /v1/kyc'] = [ceypassKyc('NOT_STARTED')];
     await push();
     expect((await member(USER)).ceypass_kyc_import).toBe('conflict');
     expect((await bankRow(id)).ceypass_import).toBeNull();
 
-    // Still not verified there: a later push sends nothing at all
+    // Still not verified there: a later push only reads their KYC again
+    await ctx.app.get(CeyPassKycService).forget(LINK);
+    answers['GET /v1/kyc'] = [ceypassKyc('IN_PROGRESS')];
     await push();
-    expect(calls).toHaveLength(1);
+    expect(sent('/v1/import/kyc')).toHaveLength(1);
+    expect(sent('/v1/import/bank-account')).toHaveLength(0);
 
-    await ctx
-      .knex('user')
-      .where('id', USER)
-      .update({ kyc_provider: 'ceypass', kyc_status: 'APPROVED' });
+    // They verified on CeyPass themselves (read live, not our kyc_* columns)
+    await ctx.app.get(CeyPassKycService).forget(LINK);
+    answers['GET /v1/kyc'] = [ceypassKyc('VERIFIED')];
     answers['POST /v1/import/bank-account'] = [
       { body: { status: 'attached', bank_account_id: 'bac_1' } },
     ];
     await push();
     expect(sent('/v1/import/kyc')).toHaveLength(1);
     expect((await bankRow(id)).ceypass_import).toBe('attached');
+  });
+
+  it('an attached KYC shows at once: the cached CeyPass read is dropped', async () => {
+    // Read (and cached) before the push: not verified there yet
+    answers['GET /v1/kyc'] = [ceypassKyc('NOT_STARTED')];
+    const before = await ctx.app
+      .get(CeyPassKycService)
+      .kycFor({ id: USER, ceypass_link_id: LINK });
+    expect(before.status).not.toBe('APPROVED');
+
+    await push();
+    expect((await member(USER)).ceypass_kyc_import).toBe('attached');
+    answers['GET /v1/kyc'] = [ceypassKyc('VERIFIED')];
+    const after = await ctx.app
+      .get(CeyPassKycService)
+      .kycFor({ id: USER, ceypass_link_id: LINK });
+    expect(after.status).toBe('APPROVED');
   });
 
   it('in_progress is retried; in_review, declined and expired are final and hold the banks', async () => {
@@ -386,27 +430,7 @@ describe('CeyPass import push: bank accounts, sync, backfill (e2e)', () => {
     expect((await bankRow(id)).ceypass_import).toBe('refused:body_too_large');
   });
 
-  describe('bank sync with pushed accounts', () => {
-    const webhook = () => {
-      const raw = JSON.stringify({
-        id: 'evt_1',
-        type: 'bank_account.updated',
-        created_at: new Date().toISOString(),
-        link_id: LINK,
-      });
-      const timestamp = String(Date.now());
-      return request(ctx.app.getHttpServer())
-        .post('/ceypass/webhook')
-        .set('Content-Type', 'application/json')
-        .set('x-ceypass-timestamp', timestamp)
-        .set(
-          'x-ceypass-signature',
-          createHmac('sha256', 'whsec_test_0123456789')
-            .update(`${timestamp}.${raw}`)
-            .digest('hex'),
-        )
-        .send(raw);
-    };
+  describe('payout picker with pushed accounts', () => {
     const listed = (over: Record<string, unknown> = {}) => ({
       body: {
         bank_accounts: [
@@ -417,7 +441,8 @@ describe('CeyPass import push: bank accounts, sync, backfill (e2e)', () => {
             account_number_masked: '••••7890',
             holder_name: 'TEST USER',
             status: 'VERIFIED',
-            submitted_by_this_product: true,
+            is_default: true,
+            submitted_by_this_product: false,
             rejection_reason: null,
             ...over,
           },
@@ -425,49 +450,36 @@ describe('CeyPass import push: bank accounts, sync, backfill (e2e)', () => {
       },
     });
 
-    it('knows a pushed account: no copy added, nothing retired, still verified', async () => {
-      const id = await addVerifiedAccount();
+    it('a pushed account is the payout account, with its CeyPay registration kept', async () => {
+      const id = await addVerifiedAccount(USER, {
+        ceypay_user_bank_id: '0b7a1c2e-0000-4000-8000-0000000000c1',
+      });
       answers['POST /v1/import/bank-account'] = [
         { body: { status: 'attached', bank_account_id: 'bac_9' } },
       ];
       await push();
 
-      // CeyPass lists it (even marked as ours): known, left as it is
+      answers['GET /v1/kyc'] = [ceypassKyc('VERIFIED')];
       answers['GET /v1/bank-account/list'] = [listed()];
-      await ctx.app.get(BankAccountService).syncFromCeyPass(USER, LINK);
-      let rows = await ctx
+      const res = await asUser(ctx, USER).get('/bank-accounts').expect(200);
+      expect(res.body).toHaveLength(1);
+      expect(res.body[0]).toMatchObject({ ceypassId: 'bac_9', chosen: true });
+
+      // The same row: not registered with CeyPay again, no new copy
+      expect(calls.filter((c) => c.path.includes('/payout-detail'))).toEqual(
+        [],
+      );
+      const rows = await ctx
         .knex('user_bank_account')
         .where({ user_id: USER, is_active: true });
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({
         id,
         status: 'VERIFIED',
-        account_number: '1234567890',
         ceypass_bank_account_id: 'bac_9',
+        ceypay_user_bank_id: '0b7a1c2e-0000-4000-8000-0000000000c1',
+        ceypass_import: 'attached',
       });
-
-      // CeyPass no longer lists it: ours stays (we verified it here)
-      answers['GET /v1/bank-account/list'] = [{ body: { bank_accounts: [] } }];
-      await webhook().expect(200);
-      rows = await ctx
-        .knex('user_bank_account')
-        .where({ user_id: USER, is_active: true });
-      expect(rows).toHaveLength(1);
-      expect(rows[0].id).toBe(id);
-    });
-
-    it('a pushed account is not offered again from ceypass-options', async () => {
-      await addVerifiedAccount();
-      answers['POST /v1/import/bank-account'] = [
-        { body: { status: 'attached', bank_account_id: 'bac_9' } },
-      ];
-      await push();
-      answers['GET /v1/bank-account/list'] = [listed()];
-      const res = await request(ctx.app.getHttpServer())
-        .get('/bank-accounts/ceypass-options')
-        .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
-        .expect(200);
-      expect(res.body).toEqual([]);
     });
   });
 
