@@ -192,6 +192,8 @@ export class AuthController {
    * - required: Mini App members must connect CeyPass first
    *   (whenever `enabled` and the API is on, as `kyc`; until they do,
    *   403 ceypass_required)
+   * - manage_url: CeyPass's own site, where members change their details
+   *   and bank accounts (null while Sign in with CeyPass is off)
    */
   @Get('ceypass')
   ceypassStatus(): {
@@ -199,13 +201,16 @@ export class AuthController {
     kyc: boolean;
     bank_accounts: boolean;
     required: boolean;
+    manage_url: string | null;
   } {
     const api = this.ceypassApi.isEnabled();
+    const enabled = this.ceypass.isConfigured();
     return {
-      enabled: this.ceypass.isConfigured(),
+      enabled,
       kyc: api,
       bank_accounts: api,
       required: isCeyPassRequired(),
+      manage_url: enabled ? this.ceypass.baseUrl() : null,
     };
   }
 
@@ -357,37 +362,19 @@ export class AuthController {
   }
 
   /**
-   * Disconnects CeyPass from the member (unlocked web session, like adding or
-   * removing a passkey) and ends their other sessions: one CeyPass opened
-   * mustn't outlive it (the usual reason is "that isn't my CeyPass"). Refused
-   * for a member without Telegram, for whom CeyPass is the way in.
+   * Members can't disconnect CeyPass: it holds their identity, contact
+   * details, KYC and bank accounts. Kept so older apps get a clear answer.
+   * Support can still disconnect one (admin-disconnect, below).
    */
   @Delete('ceypass')
-  @UseGuards(ConditionalAuthGuard, PasskeyUnlockedGuard)
+  @UseGuards(ConditionalAuthGuard)
   @HttpCode(HttpStatus.NO_CONTENT)
-  async ceypassDisconnect(
-    @CurrentUser() user: RequestWithUser['user'],
-  ): Promise<void> {
-    const result = await this.userService.disconnectCeyPass(user.id);
-    if (result === 'only_sign_in') {
-      throw new ConflictException({
-        code: 'ceypass_only_sign_in',
-        message: 'CeyPass is how you sign in, so it stays connected.',
-      });
-    }
-    if (result === 'disconnected') {
-      const ended = await this.sessions.revokeOtherSessions(
-        user.id,
-        user.sessionId,
-      );
-      this.logger.log(
-        `CeyPass disconnected from user ${user.id}; ${ended} other session(s) ended`,
-      );
-      void this.telegramLogger.notifyUser(
-        user.id,
-        "CeyPass was disconnected from your Bitcoin Deepa account, and you were logged out on your other devices. If this wasn't you, contact support.",
-      );
-    }
+  ceypassDisconnect(): never {
+    throw new ConflictException({
+      code: 'ceypass_required',
+      message:
+        'CeyPass stays connected: it holds your details, verification and bank accounts.',
+    });
   }
 
   /**

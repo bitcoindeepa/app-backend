@@ -10,7 +10,6 @@ import {
 import { signedInitData } from './support/init-data';
 import { importEsm } from '../src/common/import-esm';
 import { CeyPassOidcService } from '../src/modules/auth/ceypass-oidc.service';
-import { SessionService } from '../src/modules/auth/session.service';
 import { isAccountId } from '../src/modules/user/member-id';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
@@ -755,43 +754,22 @@ describe('Sign in with CeyPass (e2e)', () => {
     ).toBeNull();
   });
 
-  it('disconnects CeyPass, but not from a member who signs in only with it', async () => {
+  it('never lets a member disconnect CeyPass themselves', async () => {
     const token = ctx.tokenFor(USER);
     await ctx.knex('user_session').update({ kind: 'web' });
     await ctx
       .knex('user')
       .where({ id: USER })
       .update({ ceypass_link_id: LINK });
-    // Another device, e.g. a session that CeyPass opened
-    const other = await ctx.app.get(SessionService).create(USER, 'web');
-    await http()
+    const res = await http()
       .delete('/auth/ceypass')
       .set('Cookie', `sid=${token}`)
       .set('Origin', APP)
-      .expect(204);
+      .expect(409);
+    expect(res.body.code).toBe('ceypass_required');
     expect(
       (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
-    ).toBeNull();
-    expect(notifyUser).toHaveBeenCalledWith(
-      USER,
-      expect.stringContaining('CeyPass was disconnected'),
-    );
-    // That session is over; this one goes on
-    await http()
-      .get('/auth/me')
-      .set('Cookie', `sid=${other.token}`)
-      .expect(401);
-    await http().get('/auth/me').set('Cookie', `sid=${token}`).expect(200);
-
-    // A member without Telegram: CeyPass is their way in
-    mockCeyPass(idToken());
-    const { session } = await signIn();
-    const res = await http()
-      .delete('/auth/ceypass')
-      .set('Cookie', session ?? '')
-      .set('Origin', APP)
-      .expect(409);
-    expect(res.body.code).toBe('ceypass_only_sign_in');
+    ).toBe(LINK);
   });
 
   it('lets support disconnect CeyPass and end every session', async () => {
@@ -907,6 +885,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       kyc: !!process.env.CEYPASS_API_KEY,
       bank_accounts: !!process.env.CEYPASS_API_KEY,
       required: !!process.env.CEYPASS_API_KEY,
+      manage_url: CEYPASS,
     });
     // Without an API key: sign-in only, and no Mini App gate
     delete process.env.CEYPASS_API_KEY;
@@ -916,6 +895,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       kyc: false,
       bank_accounts: false,
       required: false,
+      manage_url: CEYPASS,
     });
     delete process.env.CEYPASS_CLIENT_ID;
     const off = await http().get('/auth/ceypass').expect(200);
@@ -924,6 +904,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       kyc: false,
       bank_accounts: false,
       required: false,
+      manage_url: null,
     });
   });
 
