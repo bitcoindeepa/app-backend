@@ -22,6 +22,7 @@ import { AuditModule } from './modules/audit/audit.module';
 import { EmailModule } from './modules/email/email.module';
 import { McpModule } from './modules/mcp/mcp.module';
 import { isMcpEnabled } from './modules/mcp/mcp-config.util';
+import { StatsModule } from './modules/stats/stats.module';
 import { validateEnv } from './config/env.validation';
 
 @Module({
@@ -47,6 +48,7 @@ import { validateEnv } from './config/env.validation';
     AuditModule,
     EmailModule,
     AdminModule,
+    StatsModule,
     // Read-only DB MCP for admins (Claude), off unless MCP_DB_ENABLED=true
     ...(isMcpEnabled() ? [McpModule] : []),
   ],
