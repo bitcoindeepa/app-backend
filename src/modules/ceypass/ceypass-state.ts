@@ -5,7 +5,8 @@ import { ForbiddenException } from '@nestjs/common';
  * account (CeyPassAccountService). null = fine.
  * - needs_reconnect: they stopped sharing with us or deleted their CeyPass
  *   account. The link stays, but it is dead: treated as not connected until
- *   they connect again (any CeyPass account).
+ *   they connect again: the same CeyPass account, or any once that one is
+ *   deleted (UserService.connectCeyPass).
  * - on_hold: CeyPass suspended their account (403 `account_on_hold`).
  */
 export const CEYPASS_STATES = ['needs_reconnect', 'on_hold'] as const;

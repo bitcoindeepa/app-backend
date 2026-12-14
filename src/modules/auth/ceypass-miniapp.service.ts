@@ -20,7 +20,9 @@ import { CeyPassAccountService } from '../ceypass/ceypass-account.service';
  *   (needs_reconnect): "Connect CeyPass again"
  * - on_hold: CeyPass suspended their account (every route but the gate's few
  *   answers 403 `account_on_hold`)
- * - conflict: that CeyPass account is another member's, or this member has another
+ * - conflict: that CeyPass account is another member's, or this member has another,
+ *   or (ceypass_reconnect_same_account) they must connect again with the
+ *   CeyPass account they used before
  * - unavailable: CeyPass didn't answer; the next launch tries again
  */
 export type CeyPassMiniAppState =
@@ -28,7 +30,10 @@ export type CeyPassMiniAppState =
   | { status: 'connect_required'; reconnect?: true }
   | {
       status: 'conflict';
-      code: 'ceypass_in_use' | 'ceypass_other_account';
+      code:
+        | 'ceypass_in_use'
+        | 'ceypass_other_account'
+        | 'ceypass_reconnect_same_account';
     };
 
 /**
@@ -129,8 +134,8 @@ export class CeyPassMiniAppService {
 
   /**
    * Their link is dead (needs_reconnect): linked again when CeyPass knows
-   * this Telegram account (with any CeyPass account), else "Connect CeyPass
-   * again"
+   * this Telegram account (with the CeyPass account they used before, or any
+   * once that one is deleted: connectCeyPass), else "Connect CeyPass again"
    */
   private async reconnect(
     userId: string,
@@ -152,7 +157,16 @@ export class CeyPassMiniAppService {
     if (signIn.kind === 'unavailable') return { status: 'unavailable' };
     if (signIn.kind !== 'signed_in') return { status: 'connect_required' };
 
-    const linked = await this.userService.connectCeyPass(userId, signIn.linkId);
+    let linked: Awaited<ReturnType<UserService['connectCeyPass']>>;
+    try {
+      linked = await this.userService.connectCeyPass(userId, signIn.linkId);
+    } catch (error) {
+      // CeyPass couldn't say which account a reconnect may use
+      this.logger.warn(
+        `CeyPass connect for ${userId} failed: ${describe(error)}`,
+      );
+      return { status: 'unavailable' };
+    }
     if (linked === 'connected') {
       this.logger.log(`CeyPass linked to user ${userId} at Mini App launch`);
       // Like a connect: every new way to sign in is told to the member
@@ -176,7 +190,12 @@ export class CeyPassMiniAppService {
     );
     return {
       status: 'conflict',
-      code: linked === 'in_use' ? 'ceypass_in_use' : 'ceypass_other_account',
+      code:
+        linked === 'in_use'
+          ? 'ceypass_in_use'
+          : linked === 'reconnect_same_account'
+            ? 'ceypass_reconnect_same_account'
+            : 'ceypass_other_account',
     };
   }
 }

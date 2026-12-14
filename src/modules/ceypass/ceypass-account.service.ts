@@ -60,6 +60,35 @@ export class CeyPassAccountService implements OnModuleInit {
   }
 
   /**
+   * Which CeyPass account a member who must connect again (needs_reconnect)
+   * may use, from their old link's status:
+   * - 'any': the old account is gone (deleted), or CeyPass doesn't know the
+   *   old link (404): it can never come back, so a new account is the only way
+   * - 'same': anything else (they stopped sharing, the old account still
+   *   exists): only that account, which CeyPass links with the same link id
+   * Throws when CeyPass doesn't answer.
+   *
+   * Known gap: an account deleted after the member stopped sharing still
+   * reads 'revoked' (CeyPass tells a product nothing after it stops sharing),
+   * so that member can't reconnect on their own: support.
+   */
+  async reconnectRule(oldLinkId: string): Promise<'any' | 'same'> {
+    try {
+      const status = await this.api.getUserStatus(oldLinkId);
+      return status.reason === 'deleted' ? 'any' : 'same';
+    } catch (error) {
+      if (
+        error instanceof CeyPassApiError &&
+        error.status === 404 &&
+        error.code === 'link_not_found'
+      ) {
+        return 'any';
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Reads the member's account status on CeyPass and saves it. Returns the
    * state now saved, or undefined when it was left as it was (CeyPass doesn't
    * know the link, or it is no longer this member's). Throws when CeyPass

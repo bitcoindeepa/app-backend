@@ -16,6 +16,7 @@ import {
 } from '../telegram-logger/telegram-logger.service';
 import { LarkService } from '../lark/lark.service';
 import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
+import { CeyPassAccountService } from '../ceypass/ceypass-account.service';
 import type { CeyPassState } from '../ceypass/ceypass-state';
 import { kycIssuesFrom } from '../didit/kyc-issues.util';
 import { verifiedNameFrom } from '../didit/verified-name.util';
@@ -127,6 +128,7 @@ export class UserService {
     private readonly larkService: LarkService,
     private readonly configService: ConfigService,
     private readonly ceypassKyc: CeyPassKycService,
+    private readonly ceypassAccount: CeyPassAccountService,
   ) {}
 
   /**
@@ -314,13 +316,28 @@ export class UserService {
    * signs in to CeyPass from settings). 'in_use': that CeyPass account is
    * another member's; 'other_account': this member already has a different
    * one. Connecting the same one again is fine. A member who must connect
-   * again (needs_reconnect) may connect any CeyPass account: it replaces
-   * the dead link (CeyPass gives the same link back for the same account).
+   * again (needs_reconnect) gets their link back by connecting the same
+   * account (CeyPass gives the same link back). A different account replaces
+   * the dead link only when the old account is gone (reconnectRule);
+   * otherwise 'reconnect_same_account', and nothing changes (no switchover
+   * either: that only runs on 'in_use'). Throws when CeyPass can't say which.
    */
   async connectCeyPass(
     userId: string,
     linkId: string,
-  ): Promise<'connected' | 'in_use' | 'other_account'> {
+  ): Promise<
+    'connected' | 'in_use' | 'other_account' | 'reconnect_same_account'
+  > {
+    const current = await this.getUserOrThrow(userId);
+    if (
+      current.ceypass_state === 'needs_reconnect' &&
+      current.ceypass_link_id &&
+      current.ceypass_link_id !== linkId &&
+      (await this.ceypassAccount.reconnectRule(current.ceypass_link_id)) ===
+        'same'
+    ) {
+      return 'reconnect_same_account';
+    }
     const owner = await this.getUserByCeyPassLink(linkId);
     if (owner) {
       if (owner.id !== userId) return 'in_use';

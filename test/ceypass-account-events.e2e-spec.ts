@@ -179,20 +179,44 @@ describe('CeyPass account events: revoked, deleted, suspended, restored (e2e)', 
         reconnect: true,
       });
 
-      // Connecting another CeyPass account replaces the dead link
-      answer('POST /v1/auth/telegram', {
+      const signedIn = (linkId: string) => ({
         body: {
           status: 'signed_in',
-          link_id: NEW_LINK,
+          link_id: linkId,
           scopes: SCOPES,
           consent_token: 'ct',
         },
       });
-      expect((await launch()).ceypass).toEqual({ status: 'connected' });
-      expect(await member()).toEqual({
-        ceypass_link_id: NEW_LINK,
-        ceypass_state: null,
-      });
+      if (reason === 'revoked') {
+        // They stopped sharing; the old account still exists: another
+        // CeyPass account is refused and nothing changes
+        answer('POST /v1/auth/telegram', signedIn(NEW_LINK));
+        answer('GET /v1/user/status', status('revoked'));
+        expect((await launch()).ceypass).toEqual({
+          status: 'conflict',
+          code: 'ceypass_reconnect_same_account',
+        });
+        expect(await member()).toEqual({
+          ceypass_link_id: LINK,
+          ceypass_state: 'needs_reconnect',
+        });
+        // The same account gets the same link back: connected
+        answer('POST /v1/auth/telegram', signedIn(LINK));
+        expect((await launch()).ceypass).toEqual({ status: 'connected' });
+        expect(await member()).toEqual({
+          ceypass_link_id: LINK,
+          ceypass_state: null,
+        });
+      } else {
+        // The old account is gone: another CeyPass account replaces the link
+        answer('POST /v1/auth/telegram', signedIn(NEW_LINK));
+        answer('GET /v1/user/status', status('deleted'));
+        expect((await launch()).ceypass).toEqual({ status: 'connected' });
+        expect(await member()).toEqual({
+          ceypass_link_id: NEW_LINK,
+          ceypass_state: null,
+        });
+      }
       await blocked().expect(200);
     });
 
@@ -226,12 +250,79 @@ describe('CeyPass account events: revoked, deleted, suspended, restored (e2e)', 
   it("never takes a CeyPass account that is another member's", async () => {
     await setMember({ ceypass_state: 'needs_reconnect' });
     await setMember({ ceypass_link_id: NEW_LINK }, OTHER_USER);
+    answer('GET /v1/user/status', status('deleted'));
     expect(await ctx.app.get(UserService).connectCeyPass(USER, NEW_LINK)).toBe(
       'in_use',
     );
     expect(await member()).toEqual({
       ceypass_link_id: LINK,
       ceypass_state: 'needs_reconnect',
+    });
+  });
+
+  describe('connecting again with another CeyPass account', () => {
+    const connect = () =>
+      ctx.app.get(UserService).connectCeyPass(USER, NEW_LINK);
+
+    it('is refused while the old account exists (stopped sharing, or held), with nothing changed', async () => {
+      for (const reason of ['revoked', 'suspended', null] as const) {
+        await setMember({
+          ceypass_link_id: LINK,
+          ceypass_state: 'needs_reconnect',
+        });
+        answer('GET /v1/user/status', status(reason));
+        expect(await connect()).toBe('reconnect_same_account');
+        expect(await member()).toEqual({
+          ceypass_link_id: LINK,
+          ceypass_state: 'needs_reconnect',
+        });
+      }
+    });
+
+    it('is allowed once the old account is deleted, or CeyPass no longer knows the old link', async () => {
+      answer('GET /v1/user/status', status('deleted'));
+      await setMember({ ceypass_state: 'needs_reconnect' });
+      expect(await connect()).toBe('connected');
+      expect(await member()).toEqual({
+        ceypass_link_id: NEW_LINK,
+        ceypass_state: null,
+      });
+
+      await setMember({
+        ceypass_link_id: LINK,
+        ceypass_state: 'needs_reconnect',
+      });
+      answer('GET /v1/user/status', failure(404, 'link_not_found'));
+      expect(await connect()).toBe('connected');
+      expect((await member()).ceypass_link_id).toBe(NEW_LINK);
+    });
+
+    it("throws (no change) when CeyPass can't say; the Mini App launch answers unavailable", async () => {
+      await setMember({ ceypass_state: 'needs_reconnect' });
+      answer('GET /v1/user/status', failure(503, 'unavailable'));
+      await expect(connect()).rejects.toThrow();
+      expect(await member()).toEqual({
+        ceypass_link_id: LINK,
+        ceypass_state: 'needs_reconnect',
+      });
+
+      answer('POST /v1/auth/telegram', {
+        body: {
+          status: 'signed_in',
+          link_id: NEW_LINK,
+          scopes: SCOPES,
+          consent_token: 'ct',
+        },
+      });
+      answer('GET /v1/user/status', new Error('offline'));
+      expect((await launch()).ceypass).toEqual({ status: 'unavailable' });
+      expect((await member()).ceypass_link_id).toBe(LINK);
+    });
+
+    it('never asks CeyPass for a member who is not reconnecting', async () => {
+      await setMember({ ceypass_link_id: null, ceypass_state: null });
+      expect(await connect()).toBe('connected');
+      expect(calls).toEqual([]);
     });
   });
 
