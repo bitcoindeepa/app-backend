@@ -1,6 +1,7 @@
 import { toApiNumber } from '../../common/money';
 import { Injectable, BadRequestException, Logger } from '@nestjs/common';
 import { KnexService } from '../knex/knex.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { PayHereService } from '../payhere/payhere.service';
 import { Subscription, SubscriptionDetails } from '../../models/subscription';
 import { RedisService } from '../redis/redis.service';
@@ -21,6 +22,7 @@ export class SubscriptionService {
     private readonly payHereService: PayHereService,
     private readonly redisService: RedisService,
     private readonly telegramLogger: TelegramLoggerService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   /**
@@ -53,6 +55,7 @@ export class SubscriptionService {
     await this.knexService.knex('buy_order').insert({
       order_id,
       user_id,
+      wallet_id: await this.memberWallets.primaryWalletIdFor(user_id),
       package_id,
       replaces_payhere_sub_id: replaces_payhere_sub_id ?? null,
     });

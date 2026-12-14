@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import { BitcoinDeepaService } from '../bitcoindeepa/bitcoindeepa.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { telegramIdOfMember } from '../user/member-id';
 import type { User } from '../user/user.service';
 import { errorMessage } from '../../common/error-message';
@@ -76,6 +77,7 @@ export class CeyPassSwitchoverService {
   constructor(
     private readonly knexService: KnexService,
     private readonly bitcoinDeepa: BitcoinDeepaService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   private get knex() {
@@ -171,6 +173,10 @@ export class CeyPassSwitchoverService {
             .update({ username: retiring.username });
         }
       }
+      // The retired member's wallet is no longer used (it held nothing). The
+      // one kept keeps its own: when it took T's Telegram ID it is an app
+      // member, named by its user.id, and the bot joins the two wallets.
+      await this.memberWallets.closeAll(retiring.id, trx);
       // Its passkeys could still sign in to nothing: removed
       await trx('user_passkey').where('user_id', retiring.id).del();
       // The retired member is signed out everywhere

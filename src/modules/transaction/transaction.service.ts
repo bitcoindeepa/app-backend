@@ -76,6 +76,8 @@ export interface Transaction {
   payhere_sub_id: string | null;
   kind?: PurchaseKind;
   user_id?: string | null;
+  /** The wallet its sats go to (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   /** One-time buys: the checkout order this payment paid */
   payhere_order_id?: string | null;
   /** Set = settlement skips it until a human releases it */
@@ -233,6 +235,8 @@ type Activation =
 interface BuyOrderRow {
   order_id: string;
   user_id: string;
+  /** The wallet it pays into (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   package_id: string | null;
   kind: PurchaseKind;
   amount: string | null;
@@ -968,6 +972,8 @@ export class TransactionService {
             gross_amount: grossAmount,
             bitcoinData,
             user_id: userId,
+            // The wallet of the plan or checkout it paid
+            wallet_id: (order ?? subscription)?.wallet_id ?? null,
             link,
             alerts,
           });
@@ -1184,6 +1190,7 @@ export class TransactionService {
       gross_amount: number | string;
       bitcoinData: BitcoinData | null;
       user_id: string;
+      wallet_id: string | null;
       link: PaymentLink;
       alerts: string[];
     },
@@ -1204,6 +1211,7 @@ export class TransactionService {
         payhere_pay_id: payment_id,
         ...link,
         user_id: p.user_id,
+        wallet_id: p.wallet_id,
         status,
         retry_count: 0,
         gross_amount: p.gross_amount,
@@ -1364,6 +1372,8 @@ export class TransactionService {
       payhere_sub_id: subscription_id,
       payhere_order_id: order_id,
       user_id,
+      // The plan pays into the wallet its checkout was for, for good
+      wallet_id: order.wallet_id ?? null,
       package_id,
       // Always created inactive. activateIfFirstSuccess (run for SUCCESS)
       // activates it, unless the user already has another active plan - e.g.

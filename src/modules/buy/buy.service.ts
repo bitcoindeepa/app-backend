@@ -12,6 +12,7 @@ import { randomUUID } from 'crypto';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import { UserService } from '../user/user.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { MemberContactService } from '../ceypass/member-contact.service';
 import { PayHereService } from '../payhere/payhere.service';
 import { BitcoinPriceService } from '../bitcoin-price/bitcoin-price.service';
@@ -45,6 +46,7 @@ export class BuyService {
     private readonly payHereService: PayHereService,
     private readonly bitcoinPriceService: BitcoinPriceService,
     private readonly redisService: RedisService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   private get knex(): Knex {
@@ -110,6 +112,7 @@ export class BuyService {
       await trx('buy_order').insert({
         order_id: orderId,
         user_id: userId,
+        wallet_id: await this.memberWallets.primaryWalletIdFor(userId, trx),
         package_id: null,
         kind: 'ONE_TIME',
         amount: amountLkr,
