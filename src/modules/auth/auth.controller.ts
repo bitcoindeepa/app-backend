@@ -71,6 +71,7 @@ import {
   CeyPassApiService,
 } from '../ceypass/ceypass-api.service';
 import { AdminKeyGuard } from './admin-key.guard';
+import { TelegramLinkHintService } from '../user/telegram-link-hint.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 import { AllowWithoutCeyPass, isCeyPassRequired } from './ceypass-required';
 import { type WalletJoinError, walletJoinErrorOf } from './wallet-join-error';
@@ -165,6 +166,7 @@ export class AuthController {
     private readonly redis: RedisService,
     private readonly ceypassApi: CeyPassApiService,
     private readonly switchover: CeyPassSwitchoverService,
+    private readonly telegramLinkHint: TelegramLinkHintService,
   ) {}
 
   // ---- Web: Log In with Telegram (removed) ----
@@ -674,6 +676,12 @@ export class AuthController {
       isRegistered = true;
       link = await this.linkMiniAppWallet(member, body.initData, null);
     }
+    // Opened from the web "Link your Telegram wallet" step: tell that web
+    // member when this Telegram account is linked to another CeyPass account
+    await this.telegramLinkHint.afterMiniAppLogin(
+      new URLSearchParams(body.initData).get('start_param') ?? undefined,
+      member.id,
+    );
     const session = await this.sessions.create(member.id, 'miniapp', {
       userAgent: req.header('user-agent'),
       ip: req.ip,

@@ -34,6 +34,8 @@ import { TelegramQuestionDto } from './dto/telegram-question.dto';
 import { ClaimUsernameDto, UsernameQueryDto } from './dto/claim-username.dto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { KycStatus } from './enums/kyc-status.enum';
+import { TelegramLinkHintService } from './telegram-link-hint.service';
+import type { RequestWithUser } from '../auth/conditional-auth.guard';
 
 @Controller('user')
 export class UserController {
@@ -44,6 +46,7 @@ export class UserController {
     private readonly telegramLoggerService: TelegramLoggerService,
     private readonly ceypassKyc: CeyPassKycService,
     private readonly memberContact: MemberContactService,
+    private readonly telegramLinkHint: TelegramLinkHintService,
   ) {}
 
   /**
@@ -106,6 +109,11 @@ export class UserController {
     }
     delete profile.retired_at;
     delete profile.retired_into;
+    // The web "Link your Telegram wallet" step's launch ended on a Telegram
+    // account linked to another CeyPass account (see TelegramLinkHintService)
+    const telegramLink = await this.telegramLinkHint
+      .hintFor(currentUser)
+      .catch(() => null);
 
     return {
       ...profile,
@@ -119,6 +127,7 @@ export class UserController {
         !telegramIdOfMember(currentUser)
           ? 'pending'
           : null,
+      telegram_link: telegramLink,
       // Kept for older apps: there is no profile form any more (CeyPass
       // holds the details; the checkout asks for anything missing)
       is_profile_complete: true,
@@ -143,6 +152,27 @@ export class UserController {
       `Member ${user.id} answered the Telegram question: ${body.answer}`,
     );
     return this.getMe(user);
+  }
+
+  /**
+   * Web only: a one-time Mini App start param for the "Link your Telegram
+   * wallet" step (30 min). The launch it opens tells this member when their
+   * Telegram account is linked to another CeyPass account (`telegram_link`
+   * in GET /user/me). `start_param` is null once the member has Telegram.
+   */
+  @Post('telegram-link-ticket')
+  @UseGuards(ConditionalAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async telegramLinkTicket(@CurrentUser() user: RequestWithUser['user']) {
+    if (user.sessionKind !== 'web') {
+      throw new BadRequestException({
+        code: 'web_only',
+        message: 'Only on the web.',
+      });
+    }
+    if (!this.telegramLinkHint.isEnabled()) return { start_param: null };
+    const member = await this.userService.getUserOrThrow(user.id);
+    return { start_param: await this.telegramLinkHint.startParamFor(member) };
   }
 
   /** Save the user's avatar seed (the app draws the picture). Returns the profile like GET /user/me. */
