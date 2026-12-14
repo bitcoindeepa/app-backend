@@ -249,7 +249,7 @@ export class CeyPassSwitchoverService {
   }
 
   /**
-   * Case A (CEYPASS_TELEGRAM_SCOPE=on): a web sign-in whose CeyPass account
+   * Case A: a web sign-in whose CeyPass account
    * shares linked Telegram accounts (scope `telegram`). Each becomes one of
    * the member's wallets when it can without losing anything:
    * - already theirs: nothing to do;

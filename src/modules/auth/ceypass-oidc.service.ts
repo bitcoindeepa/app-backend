@@ -33,21 +33,16 @@ export function ceypassScopes(): string[] {
 }
 
 /**
- * CEYPASS_TELEGRAM_SCOPE=on (default off): the sign-in also asks for the
- * person's linked Telegram accounts (scope `telegram`, CeyPass-Mono
- * rr/telegram-scope), so a web sign-up can take over a Telegram wallet they
- * already have (CeyPassSwitchoverService.attachLinkedTelegrams). Only the
- * browser sign-in asks: CeyPass doesn't offer it on the Mini App's consent.
+ * The browser sign-in's scopes: ceypassScopes plus `telegram`, the person's
+ * linked Telegram accounts, so a web sign-up can take over a Telegram wallet
+ * they already have (CeyPassSwitchoverService.attachLinkedTelegrams). Only
+ * the browser sign-in asks: CeyPass doesn't offer it on the Mini App's
+ * consent. CeyPass must allow the scope for our client first, or it refuses
+ * the sign-in (invalid_scope).
  */
-export const isTelegramScopeOn = (): boolean =>
-  process.env.CEYPASS_TELEGRAM_SCOPE === 'on';
-
-/** The browser sign-in's scopes: ceypassScopes, plus `telegram` when on */
 export function ceypassWebScopes(): string[] {
   const scopes = ceypassScopes();
-  return isTelegramScopeOn() && !scopes.includes('telegram')
-    ? [...scopes, 'telegram']
-    : scopes;
+  return scopes.includes('telegram') ? scopes : [...scopes, 'telegram'];
 }
 const TOKEN_TIMEOUT_MS = 10_000;
 const JWKS_TTL_MS = 10 * 60 * 1000;

@@ -83,7 +83,6 @@ import {
   CeyPassOidcService,
   codeChallengeOf,
   newCodeVerifier,
-  isTelegramScopeOn,
   withQueryParam,
 } from './ceypass-oidc.service';
 import { accountIdOf, isMemberId, telegramIdOfMember } from '../user/member-id';
@@ -1050,7 +1049,7 @@ export class AuthController {
   }
 
   /**
-   * Case A (CEYPASS_TELEGRAM_SCOPE=on): the Telegram accounts this CeyPass
+   * Case A: the Telegram accounts this CeyPass
    * account shares with us (scope `telegram`) become the member's wallets
    * where nothing is lost (CeyPassSwitchoverService.attachLinkedTelegrams).
    * Best effort: CeyPass not answering never fails the sign-in.
@@ -1059,7 +1058,7 @@ export class AuthController {
     memberId: string,
     linkId: string,
   ): Promise<void> {
-    if (!isTelegramScopeOn() || !this.ceypassApi.isEnabled()) return;
+    if (!this.ceypassApi.isEnabled()) return;
     try {
       const { telegram } = await this.ceypassApi.getUser(linkId);
       if (!telegram?.length) return;

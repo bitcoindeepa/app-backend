@@ -627,17 +627,10 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
   });
 
   describe('Case A: Telegram accounts CeyPass shares (scope telegram)', () => {
-    const env = process.env.CEYPASS_TELEGRAM_SCOPE;
-    afterEach(() => {
-      if (env === undefined) delete process.env.CEYPASS_TELEGRAM_SCOPE;
-      else process.env.CEYPASS_TELEGRAM_SCOPE = env;
-    });
-
-    it('asks for the scope only when CEYPASS_TELEGRAM_SCOPE=on', () => {
-      delete process.env.CEYPASS_TELEGRAM_SCOPE;
-      expect(ceypassWebScopes()).not.toContain('telegram');
-      process.env.CEYPASS_TELEGRAM_SCOPE = 'on';
-      expect(ceypassWebScopes()).toContain('telegram');
+    it('the browser sign-in asks for the scope, once', () => {
+      expect(ceypassWebScopes().filter((s) => s === 'telegram')).toEqual([
+        'telegram',
+      ]);
     });
 
     it('attaches an empty Telegram member, never one holding data, and a bot-only wallet only if the bot has it', async () => {
