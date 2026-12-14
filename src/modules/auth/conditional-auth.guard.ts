@@ -29,7 +29,7 @@ export interface RequestWithUser extends Request {
     locked?: boolean;
     /** Set for real sessions only (see SessionUser.ceypassLinked) */
     ceypassLinked?: boolean;
-    /** Set for real sessions only (see SessionUser.ceypassOnHold) */
+    /** Real sessions and legacy JWTs (see SessionUser.ceypassOnHold) */
     ceypassOnHold?: boolean;
   };
 }
@@ -135,11 +135,14 @@ export class ConditionalAuthGuard implements CanActivate {
       return null;
     }
     // A legacy JWT carries the Telegram username, never the app's, and names
-    // the member by Telegram ID (their user.id before the re-key)
+    // the member by Telegram ID (their user.id before the re-key). A hold
+    // on their CeyPass account stops it like any session
+    const member = await this.sessions.legacyMember(payload.id);
     return {
-      id: await this.sessions.memberIdForLegacyId(payload.id),
+      id: member.id,
       tgUsername: payload.username,
       sessionKind: 'legacy',
+      ceypassOnHold: member.ceypassOnHold,
     };
   }
 

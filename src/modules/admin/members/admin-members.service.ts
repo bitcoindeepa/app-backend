@@ -1,4 +1,5 @@
 import { toApiNumber } from '../../../common/money';
+import type { CeyPassState } from '../../ceypass/ceypass-state';
 import { Injectable, Logger } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
@@ -64,6 +65,7 @@ type Row = {
   city: string | null;
   country: string | null;
   ceypass_link_id: string | null;
+  ceypass_state: CeyPassState | null;
   kyc_status: KycStatus;
   created_at: Date;
   active_plan: string | null;
@@ -129,6 +131,7 @@ export class AdminMembersService {
           'u.city',
           'u.country',
           'u.ceypass_link_id',
+          'u.ceypass_state',
           'u.kyc_status',
           'u.created_at',
           'plan.active_plan',
@@ -167,12 +170,13 @@ export class AdminMembersService {
     ]);
 
     // Contact details and KYC live in CeyPass (plus the phone we keep):
-    // read per row
     // read per row. One member CeyPass can't read leaves their fields empty,
-    // never the whole page
+    // never the whole page. A member whose link is dead or on hold isn't
+    // asked (CeyPass answers 404 / 403 for them): `ceypassState` says why
     let failed = 0;
     let lastError = '';
     const live = await mapLimit(rows, 8, async (row) => {
+      if (row.ceypass_state) return undefined;
       try {
         return {
           contact:
@@ -207,6 +211,7 @@ export class AdminMembersService {
       country: contacts[index]?.country ?? null,
       kycStatus: live[index]?.kyc.status ?? null,
       liveUnavailable: live[index] === null,
+      ceypassState: row.ceypass_state,
       joinedAt: new Date(row.created_at).toISOString(),
       activePlan: row.active_plan,
       // Summed in SQL (numeric); API serialization only

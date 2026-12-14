@@ -8,6 +8,7 @@ import {
   USER,
 } from './support/test-app';
 import { signedInitData } from './support/init-data';
+import { ADMIN_ORIGIN, signInAdmin } from './support/admin-session';
 import { UserService } from '../src/modules/user/user.service';
 
 const CEYPASS = 'https://pass.example.test';
@@ -344,5 +345,77 @@ describe('CeyPass account events: revoked, deleted, suspended, restored (e2e)', 
       expect((await member()).ceypass_state).toBeNull();
       await blocked().expect(200);
     });
+  });
+
+  it('stops a legacy 7-day JWT too while on hold', async () => {
+    await setMember({ ceypass_state: 'on_hold' });
+    const legacy = { Authorization: `Bearer ${ctx.legacyTokenFor(USER)}` };
+    const res = await blocked(legacy).expect(403);
+    expect(res.body.code).toBe('account_on_hold');
+    // The gate's few still answer
+    await http().get('/transaction/list').set(legacy).expect(200);
+
+    await setMember({ ceypass_state: null });
+    await blocked(legacy).expect(200);
+  });
+
+  it("admin lists don't ask CeyPass about a dead or held link, and say why", async () => {
+    await setMember({ ceypass_state: 'needs_reconnect' });
+    await setMember(
+      { ceypass_link_id: NEW_LINK, ceypass_state: 'on_hold' },
+      OTHER_USER,
+    );
+    const bank = (userId: string) => ({
+      user_id: userId,
+      bank_code: 7010,
+      bank_name: 'Bank of Ceylon',
+      account_number: '0001234567',
+      account_name: 'Test User',
+      statement_key: `statements/${userId}.pdf`,
+      status: 'PENDING_REVIEW',
+    });
+    await ctx.knex('user_bank_account').insert([bank(USER), bank(OTHER_USER)]);
+    const cookies = await signInAdmin(ctx);
+    const admin = (path: string) =>
+      http().get(path).set('Origin', ADMIN_ORIGIN).set('Cookie', cookies);
+
+    const members = await admin('/admin/members').expect(200);
+    const byId = new Map(
+      (members.body.items as Record<string, unknown>[]).map((item) => [
+        item.id,
+        item,
+      ]),
+    );
+    expect(byId.get(USER)).toMatchObject({
+      kycStatus: null,
+      email: null,
+      liveUnavailable: false,
+      ceypassState: 'needs_reconnect',
+    });
+    expect(byId.get(OTHER_USER)).toMatchObject({
+      kycStatus: null,
+      liveUnavailable: false,
+      ceypassState: 'on_hold',
+    });
+
+    const reviews = await admin('/admin/bank-reviews').expect(200);
+    const byUser = new Map(
+      (reviews.body.items as Record<string, unknown>[]).map((item) => [
+        item.userId,
+        item,
+      ]),
+    );
+    expect(byUser.get(USER)).toMatchObject({
+      kycStatus: null,
+      verifiedName: null,
+      liveUnavailable: false,
+      ceypassState: 'needs_reconnect',
+    });
+    expect(byUser.get(OTHER_USER)).toMatchObject({
+      kycStatus: null,
+      liveUnavailable: false,
+      ceypassState: 'on_hold',
+    });
+    expect(calls).toEqual([]);
   });
 });

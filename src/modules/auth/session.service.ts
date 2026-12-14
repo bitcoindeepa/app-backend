@@ -210,13 +210,22 @@ export class SessionService {
    * `id`, which stops being the member's `user.id` once they are re-keyed
    * (`rekey:members`): a Telegram ID is looked up by `user.telegram_id`.
    * Anything else (or a Telegram ID nobody has) is returned unchanged.
+   * Also whether their CeyPass account is on hold, so a hold stops these
+   * too (one indexed read per request).
    */
-  async memberIdForLegacyId(id: string): Promise<string> {
-    if (!isTelegramId(id)) return id;
+  async legacyMember(
+    id: string,
+  ): Promise<{ id: string; ceypassOnHold: boolean }> {
     const row = await this.knex('user')
-      .where('telegram_id', id)
-      .first<{ id: string } | undefined>('id');
-    return row?.id ?? id;
+      .where(isTelegramId(id) ? 'telegram_id' : 'id', id)
+      .first<{ id: string; ceypass_state: string | null } | undefined>(
+        'id',
+        'ceypass_state',
+      );
+    return {
+      id: row?.id ?? id,
+      ceypassOnHold: row?.ceypass_state === 'on_hold',
+    };
   }
 
   /** Whether the member's session `sessionId` is still live (not revoked or expired) */
