@@ -234,6 +234,8 @@ export class CeyPassOidcService {
    * connect asks CeyPass for a Telegram link ticket with its challenge first).
    * `forceConsent`: `prompt=consent`, so CeyPass shows its consent screen
    * even to a member who allowed us before (to offer linking Telegram).
+   * `switchAccount`: `prompt=login`, so CeyPass asks who is signing in even
+   * when this browser is already signed in to a CeyPass account.
    */
   start(params: {
     returnTo: unknown;
@@ -241,6 +243,7 @@ export class CeyPassOidcService {
     linkSessionId?: string | null;
     codeVerifier?: string;
     forceConsent?: boolean;
+    switchAccount?: boolean;
   }): CeyPassLoginStart {
     if (!this.isConfigured()) throw new LoginError('not_configured');
     const state = randomBytes(32).toString('base64url');
@@ -264,7 +267,11 @@ export class CeyPassOidcService {
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
-    if (params.forceConsent) url.searchParams.set('prompt', 'consent');
+    const prompt = [
+      ...(params.switchAccount ? ['login'] : []),
+      ...(params.forceConsent ? ['consent'] : []),
+    ];
+    if (prompt.length > 0) url.searchParams.set('prompt', prompt.join(' '));
     return { attempt, url: url.toString() };
   }
 

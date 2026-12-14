@@ -651,7 +651,11 @@ export class BitcoinDeepaService {
     return count;
   }
 
-  async getUserBalance(userId: string): Promise<UserBalanceResponse> {
+  /** `timeoutMs`: a shorter wait where an answer is only nice to have */
+  async getUserBalance(
+    userId: string,
+    timeoutMs?: number,
+  ): Promise<UserBalanceResponse> {
     if (!isMemberId(userId)) {
       return { success: false, message: 'Not a member ID' };
     }
@@ -665,6 +669,7 @@ export class BitcoinDeepaService {
         'POST',
         this.balanceEndpoint,
         requestBody,
+        timeoutMs ?? this.timeout,
       );
       return response.data;
     } catch (error: any) {

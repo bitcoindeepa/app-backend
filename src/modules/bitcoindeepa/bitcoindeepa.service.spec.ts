@@ -611,6 +611,14 @@ describe('BitcoinDeepaService', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it('waits the default timeout for a balance, or a shorter one when asked', async () => {
+    request.mockResolvedValue({ status: 200, data: { success: true } });
+    await service.getUserBalance('42');
+    await service.getUserBalance('42', 2000);
+    expect(call(0).timeout).toBe(10000);
+    expect(call(1).timeout).toBe(2000);
+  });
+
   it('returns a failure when the balance API fails', async () => {
     request.mockRejectedValue(apiError(503, 'down'));
     await expect(service.getUserBalance('42')).resolves.toMatchObject({

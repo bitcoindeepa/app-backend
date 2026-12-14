@@ -10,6 +10,7 @@ import {
   USER,
 } from './support/test-app';
 import { signedInitData } from './support/init-data';
+import { CAN_SWITCH_BALANCE_TIMEOUT_MS } from '../src/modules/auth/ceypass-miniapp.service';
 import { hashToken } from '../src/modules/auth/session.service';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
@@ -456,6 +457,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(res.ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
+        reason: 'web_account',
       });
       expect((await member(USER)).ceypass_link_id).toBeNull();
       expect(await member(web.id)).toMatchObject({
@@ -471,6 +473,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect((await launch(signedInitData(OTHER_USER))).ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
+        reason: 'web_account',
       });
       ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
         success: true,
@@ -481,6 +484,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect((await launch(signedInitData(OTHER_USER))).ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
+        reason: 'web_account',
       });
       expect((await member(web.id)).retired_at).toBeNull();
       expect((await member(OTHER_USER)).retired_at).toBeNull();
@@ -495,8 +499,154 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect((await launch()).ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
+        reason: 'other_telegram',
+        telegram_username: null,
+        // USER holds data (approved KYC): nothing to offer
+        can_switch: false,
       });
       expect((await member(OTHER_USER)).retired_at).toBeNull();
+    });
+
+    it('a KYC started but never finished is not data: they are joined', async () => {
+      // Web member's Didit session never finished; USER holds data
+      const web = await webMember({ kyc_status: 'IN_PROGRESS' });
+      answers.push(signedIn());
+      expect((await launch()).ceypass).toEqual({ status: 'connected' });
+      expect((await member(USER)).ceypass_link_id).toBe(LINK);
+      expect((await member(web.id)).retired_into).toBe(USER);
+    });
+
+    it('an abandoned or expired KYC on the Telegram side is not data either', async () => {
+      for (const kyc_status of ['ABANDONED', 'EXPIRED']) {
+        await resetData(ctx);
+        const web = await webMember({ kyc_status: 'APPROVED' });
+        await ctx.knex('user').where({ id: OTHER_USER }).update({ kyc_status });
+        answers.push(signedIn());
+        ctx.p2pBot.request.mockImplementation((_m: string, path: string) =>
+          Promise.resolve(
+            path === '/api/v1/wallet/telegram'
+              ? joinAnswer(web.id)
+              : { status: 200, body: { created: false } },
+          ),
+        );
+        const res = await launch(signedInitData(OTHER_USER));
+        expect(res.ceypass).toEqual({ status: 'connected' });
+        expect(res.user.telegram_id).toBe(web.id);
+        expect((await member(OTHER_USER)).retired_into).toBe(web.id);
+      }
+    });
+
+    it('a finished KYC is still data: not joined', async () => {
+      for (const kyc_status of [
+        'APPROVED',
+        'IN_REVIEW',
+        'DECLINED',
+        'KYC_EXPIRED',
+      ]) {
+        await resetData(ctx);
+        const web = await webMember({ kyc_status });
+        answers.push(signedIn());
+        // USER holds data too (approved KYC)
+        expect((await launch()).ceypass).toEqual({
+          status: 'conflict',
+          code: 'ceypass_in_use',
+          reason: 'web_account',
+        });
+        expect((await member(web.id)).retired_at).toBeNull();
+        expect((await member(USER)).ceypass_link_id).toBeNull();
+      }
+    });
+  });
+
+  describe('"already in use" by a member with Telegram (two Telegram accounts, one CeyPass)', () => {
+    /** USER (@kasun) holds the link; OTHER_USER opens the Mini App */
+    const kasunHoldsTheLink = () =>
+      ctx
+        .knex('user')
+        .where({ id: USER })
+        .update({ ceypass_link_id: LINK, tg_username: 'kasun' });
+    const otherLaunch = async () => {
+      answers.push(signedIn());
+      return (await launch(signedInitData(OTHER_USER))).ceypass;
+    };
+
+    it('names the Telegram account it is used with, and offers a switch when this one holds nothing', async () => {
+      await kasunHoldsTheLink();
+      expect(await otherLaunch()).toEqual({
+        status: 'conflict',
+        code: 'ceypass_in_use',
+        reason: 'other_telegram',
+        telegram_username: 'kasun',
+        can_switch: true,
+      });
+      // The launch waits for the balance only briefly
+      expect(ctx.bitcoinDeepa.getUserBalance).toHaveBeenLastCalledWith(
+        expect.any(String),
+        CAN_SWITCH_BALANCE_TIMEOUT_MS,
+      );
+      // Nothing moved
+      expect((await member(USER)).ceypass_link_id).toBe(LINK);
+      expect(await member(OTHER_USER)).toMatchObject({
+        ceypass_link_id: null,
+        retired_at: null,
+      });
+    });
+
+    it('no switch when this one holds sats, data, a finished KYC, or its balance is unreadable', async () => {
+      await kasunHoldsTheLink();
+      const noSwitch = expect.objectContaining({
+        reason: 'other_telegram',
+        can_switch: false,
+      });
+
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: true,
+        balance: 5,
+        balance_lkr: '1.00',
+      });
+      expect(await otherLaunch()).toEqual(noSwitch);
+
+      ctx.bitcoinDeepa.getUserBalance.mockRejectedValue(new Error('down'));
+      expect(await otherLaunch()).toEqual(noSwitch);
+
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: true,
+        balance: 0,
+        balance_lkr: '0.00',
+      });
+      await giveData(OTHER_USER);
+      expect(await otherLaunch()).toEqual(noSwitch);
+      await ctx.knex('subscription').where({ user_id: OTHER_USER }).del();
+
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'IN_REVIEW' });
+      expect(await otherLaunch()).toEqual(noSwitch);
+    });
+
+    it('a started but unfinished KYC still allows the switch', async () => {
+      await kasunHoldsTheLink();
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'IN_PROGRESS' });
+      expect(await otherLaunch()).toEqual(
+        expect.objectContaining({ can_switch: true }),
+      );
+    });
+
+    it('no Telegram username on the other member: null', async () => {
+      await ctx
+        .knex('user')
+        .where({ id: USER })
+        .update({ ceypass_link_id: LINK, tg_username: null });
+      expect(await otherLaunch()).toEqual(
+        expect.objectContaining({
+          reason: 'other_telegram',
+          telegram_username: null,
+        }),
+      );
     });
   });
 

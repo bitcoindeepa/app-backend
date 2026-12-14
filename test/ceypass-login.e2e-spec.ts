@@ -635,11 +635,18 @@ describe('Sign in with CeyPass (e2e)', () => {
       });
 
     /** Connect from the Mini App, then open its link: CeyPass's authorize URL */
-    const miniAppAuthorizeUrl = async (initData: string) => {
+    const miniAppAuthorizeUrl = async (
+      initData: string,
+      extra: Record<string, unknown> = {},
+    ) => {
       const connect = await http()
         .post('/auth/ceypass/connect')
         .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
-        .send({ return_to: '/dashboard/profile', init_data: initData })
+        .send({
+          return_to: '/dashboard/profile',
+          init_data: initData,
+          ...extra,
+        })
         .expect(200);
       const link = new URL(connect.body.url);
       const start = await http()
@@ -683,6 +690,43 @@ describe('Sign in with CeyPass (e2e)', () => {
         expect(url.searchParams.has('prompt')).toBe(false);
         jest.restoreAllMocks();
       }
+    });
+
+    it('"Use a different CeyPass account": CeyPass asks who signs in (prompt=login)', async () => {
+      // With a Telegram link ticket: sign in again, then the consent screen
+      mockTicket(() => json({ expires_in: 600 }));
+      let url = await miniAppAuthorizeUrl(signedInitData(), {
+        switch_account: true,
+      });
+      expect(url.searchParams.get('prompt')).toBe('login consent');
+      jest.restoreAllMocks();
+      // Without one
+      await resetData(ctx);
+      mockTicket(() =>
+        json({ error: { code: 'identity_in_use', message: 'In use' } }, 409),
+      );
+      url = await miniAppAuthorizeUrl(signedInitData(), {
+        switch_account: true,
+      });
+      expect(url.searchParams.get('prompt')).toBe('login');
+      // From the web too
+      await resetData(ctx);
+      const token = ctx.tokenFor(USER);
+      await ctx.knex('user_session').update({ kind: 'web' });
+      const web = await http()
+        .post('/auth/ceypass/connect')
+        .set('Cookie', `sid=${token}`)
+        .set('Origin', APP)
+        .send({ switch_account: true })
+        .expect(200);
+      expect(new URL(web.body.url).searchParams.get('prompt')).toBe('login');
+      // Not a boolean: refused
+      await http()
+        .post('/auth/ceypass/connect')
+        .set('Cookie', `sid=${token}`)
+        .set('Origin', APP)
+        .send({ switch_account: 'yes' })
+        .expect(400);
     });
 
     it('is never asked for without the CeyPass API, nor by a web connect', async () => {

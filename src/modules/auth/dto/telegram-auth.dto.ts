@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsNotEmpty,
   IsObject,
   IsOptional,
@@ -58,4 +59,12 @@ export class CeyPassConnectDto {
   @IsString()
   @MaxLength(4096)
   init_data?: string;
+
+  /**
+   * Sign in to CeyPass again (`prompt=login`) instead of going on as the
+   * account this browser is signed in to: "Use a different CeyPass account"
+   */
+  @IsOptional()
+  @IsBoolean()
+  switch_account?: boolean;
 }

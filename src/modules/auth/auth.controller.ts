@@ -107,6 +107,8 @@ interface MiniAppConnectTicket {
    * ticket itself), so the attempt uses that challenge and asks for consent.
    */
   codeVerifier?: string;
+  /** "Use a different CeyPass account": CeyPass asks who signs in */
+  switchAccount?: boolean;
 }
 
 const MINIAPP_CONNECT_TICKET_TTL_SECONDS = 120;
@@ -302,6 +304,7 @@ export class AuthController {
         sessionId: user.sessionId,
         returnTo: safeReturnTo(body.return_to),
         codeVerifier: await this.telegramLinkTicket(body.init_data),
+        switchAccount: body.switch_account === true,
       };
       await this.redis.set(ticketKey(ticket), pending, {
         ttl: MINIAPP_CONNECT_TICKET_TTL_SECONDS,
@@ -311,6 +314,7 @@ export class AuthController {
     const { attempt, url } = this.ceypass.start({
       returnTo: body.return_to,
       linkUserId: user.id,
+      switchAccount: body.switch_account === true,
     });
     res.cookie(
       ceypassAttemptCookieName(),
@@ -349,6 +353,7 @@ export class AuthController {
         linkSessionId: pending.sessionId,
         codeVerifier: pending.codeVerifier,
         forceConsent: !!pending.codeVerifier,
+        switchAccount: pending.switchAccount === true,
       });
       res.cookie(
         ceypassAttemptCookieName(),

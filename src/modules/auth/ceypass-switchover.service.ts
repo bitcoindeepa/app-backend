@@ -30,8 +30,21 @@ const DATA_TABLES = [
   'user_bank_account',
 ] as const;
 
-/** KYC statuses that mean nothing was started */
-const KYC_NOT_STARTED = ['NOT_STARTED'];
+/**
+ * Bitcoin Deepa's own (pre-CeyPass) KYC statuses that hold nothing worth
+ * keeping: never started, or a Didit session that was started and never
+ * finished (in progress, abandoned, or expired before it was submitted). A
+ * finished one is data: APPROVED, IN_REVIEW, DECLINED (a decision on that
+ * person) and KYC_EXPIRED (a verification that once passed).
+ * CeyPass's own KYC isn't checked: it belongs to the CeyPass account, so it
+ * follows the link to whichever member is kept.
+ */
+export const KYC_UNFINISHED: readonly string[] = [
+  'NOT_STARTED',
+  'IN_PROGRESS',
+  'ABANDONED',
+  'EXPIRED',
+];
 
 /**
  * One person, two members: a Telegram member T (no CeyPass) gets CeyPass link
@@ -49,7 +62,8 @@ const KYC_NOT_STARTED = ['NOT_STARTED'];
  * in the same transaction.
  *
  * "Empty" = no subscription, transaction, buy_order, sell_order or
- * user_bank_account rows, KYC not started, and a bot wallet balance of 0. A
+ * user_bank_account rows, no finished KYC (KYC_UNFINISHED), and a bot wallet
+ * balance of 0. A
  * balance we can't read counts as not empty: we never retire a member that
  * might hold sats. The balances are read with nothing held (claim / call /
  * record); then one short transaction locks both rows, checks again that
@@ -188,12 +202,18 @@ export class CeyPassSwitchoverService {
     return db<User>('user').where('id', id).whereNull('retired_at').first();
   }
 
-  /** No rows anywhere, KYC not started, and a bot balance of exactly 0 */
-  private async isEmpty(memberId: string): Promise<boolean> {
+  /**
+   * No rows anywhere, no finished KYC, and a bot balance of exactly 0.
+   * `balanceTimeoutMs`: a shorter wait for the bot (a timeout = not empty)
+   */
+  async isEmpty(memberId: string, balanceTimeoutMs?: number): Promise<boolean> {
     const member = await this.member(this.knex, memberId);
     if (!member || (await this.holdsData(this.knex, member))) return false;
     try {
-      const balance = await this.bitcoinDeepa.getUserBalance(memberId);
+      const balance = await this.bitcoinDeepa.getUserBalance(
+        memberId,
+        balanceTimeoutMs,
+      );
       // Unreadable = not empty: never retire someone who might hold sats
       return balance.success === true && Number(balance.balance) === 0;
     } catch (error) {
@@ -205,7 +225,7 @@ export class CeyPassSwitchoverService {
   }
 
   private async holdsData(db: Knex, member: User): Promise<boolean> {
-    if (member.kyc_status && !KYC_NOT_STARTED.includes(member.kyc_status)) {
+    if (member.kyc_status && !KYC_UNFINISHED.includes(member.kyc_status)) {
       return true;
     }
     for (const table of DATA_TABLES) {
