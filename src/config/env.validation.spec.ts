@@ -31,7 +31,6 @@ const prodSecrets = {
   BITCOINDEEPA_PRIVATE_KEY_PEM: ED25519_PEM,
   APP_URL: 'https://app.example.com',
   TELEGRAM_OIDC_CLIENT_ID: '8219648988',
-  TELEGRAM_OIDC_CLIENT_SECRET: 'oidc-secret',
   TRUST_PROXY: '1',
   DATABASE_URL: 'postgresql://u:p@db.internal:5432/bitcoindeepa',
   REDIS_URL: 'redis://default:pw@redis.railway.internal:6379',
@@ -133,13 +132,8 @@ describe('validateEnv', () => {
     }
   });
 
-  it('requires the app URL, Log In with Telegram and TRUST_PROXY in production', () => {
-    for (const name of [
-      'APP_URL',
-      'TELEGRAM_OIDC_CLIENT_ID',
-      'TELEGRAM_OIDC_CLIENT_SECRET',
-      'TRUST_PROXY',
-    ]) {
+  it('requires the app URL and TRUST_PROXY in production', () => {
+    for (const name of ['APP_URL', 'TRUST_PROXY']) {
       expect(() =>
         validateEnv({
           ...base,
@@ -152,6 +146,15 @@ describe('validateEnv', () => {
     expect(() =>
       validateEnv({ ...base, TELEGRAM_OIDC_CLIENT_ID: 'not-a-bot-id' }),
     ).toThrow(/TELEGRAM_OIDC_CLIENT_ID/);
+    // The web Telegram login is gone: production no longer needs its client
+    expect(() =>
+      validateEnv({
+        ...base,
+        NODE_ENV: 'production',
+        ...prodSecrets,
+        TELEGRAM_OIDC_CLIENT_ID: '',
+      }),
+    ).not.toThrow();
   });
 
   it('allows a cross-site (SameSite=None) user-app cookie outside production only', () => {

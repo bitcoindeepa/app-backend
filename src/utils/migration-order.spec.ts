@@ -54,6 +54,15 @@ describe('migration order (#84)', () => {
   });
 
   describe('checkMigrationOrder', () => {
+    // The suggested name is now, or newest + 1 s when that is later: pin the
+    // clock before the fixtures' dates, so the test doesn't change with the day
+    beforeEach(() => {
+      jest.useFakeTimers({ now: new Date('2026-12-01T00:00:00Z') });
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
     const dev = [
       '20261211000003_add_subscription_end_tracking.ts',
       '20261211000004_add_transaction_refunded_at.ts',

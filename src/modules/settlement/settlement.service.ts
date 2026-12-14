@@ -134,6 +134,15 @@ export class SettlementService {
           .where('t.settled', false)
           // Held one-time buys wait for a human (POST /transaction/release-hold)
           .whereNull('t.hold_reason')
+          // A member whose CeyPass account is on hold: their paid buys wait,
+          // untouched (no attempt used, no backoff), and settle on the first
+          // run after CeyPass lifts it. Left out here, so nothing is logged
+          // every 10 s; they show as unsettled meanwhile
+          .where((qb) => {
+            void qb
+              .whereNull('u.ceypass_state')
+              .orWhereNot('u.ceypass_state', 'on_hold');
+          })
           // Sends awaiting approval are followed by pollAwaitingApprovals
           .whereNull('t.bot_send_id')
           .whereNotNull('t.satoshis_purchased')
@@ -184,6 +193,14 @@ export class SettlementService {
         .where('retry_count', retry_count)
         .whereNull('bot_send_id')
         .whereNull('hold_reason')
+        // Put on hold since the snapshot was read: leave it for later
+        .whereNotExists((qb) => {
+          void qb
+            .select(trx.raw('1'))
+            .from('user as u')
+            .whereRaw('u.id = transaction.user_id')
+            .where('u.ceypass_state', 'on_hold');
+        })
         .forUpdate()
         .skipLocked()
         .first();

@@ -15,6 +15,7 @@ import {
   asUser,
   submitBankAccount,
 } from './support/bank-account-helpers';
+import { CeyPassKycService } from '../src/modules/ceypass/ceypass-kyc.service';
 import {
   TelegramLoggerService,
   userField,
@@ -320,6 +321,47 @@ describe('Bank account verification (e2e)', () => {
         .get('/admin/bank-reviews/pending-count')
         .expect(200);
       expect(count.body).toEqual({ pending: 1 });
+    });
+
+    it('still lists the page when CeyPass fails for one member', async () => {
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'APPROVED', kyc_full_name: 'Test User' });
+      const mine = await submitBankAccount(ctx, USER);
+      const theirs = await submitBankAccount(ctx, OTHER_USER);
+      const kyc: CeyPassKycService = ctx.app.get(CeyPassKycService);
+      const real: CeyPassKycService['kycFor'] = kyc.kycFor.bind(kyc);
+      const spy = jest
+        .spyOn(kyc, 'kycFor')
+        .mockImplementation((member) =>
+          member.id === OTHER_USER
+            ? Promise.reject(new Error('CeyPass down'))
+            : real(member),
+        );
+      try {
+        const res = await asAdmin(ctx, cookies)
+          .get('/admin/bank-reviews')
+          .expect(200);
+        const byId = new Map(
+          (res.body.items as Record<string, unknown>[]).map((item) => [
+            item.id,
+            item,
+          ]),
+        );
+        expect(byId.get(mine)).toMatchObject({
+          kycStatus: 'APPROVED',
+          verifiedName: 'Test User',
+          liveUnavailable: false,
+        });
+        expect(byId.get(theirs)).toMatchObject({
+          kycStatus: null,
+          verifiedName: null,
+          liveUnavailable: true,
+        });
+      } finally {
+        spy.mockRestore();
+      }
     });
 
     it('gives a temporary link to the statement', async () => {

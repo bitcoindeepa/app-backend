@@ -4,8 +4,12 @@ import {
   botUserRef,
   botUserSelector,
   isAccountId,
+  isAppAccountId,
+  isTelegramAccountId,
   isTelegramId,
+  stableMemberRef,
   telegramIdOf,
+  telegramIdOfMember,
 } from './member-id';
 
 // Same vectors as the bot (internal/telegram/account_test.go), checked with
@@ -58,5 +62,31 @@ describe('member ids', () => {
       expect(() => botUserRef(bad)).toThrow();
       expect(() => accountIdOf(bad)).toThrow();
     }
+  });
+
+  it('tells Telegram (v5) and app (v4) account IDs apart', () => {
+    expect(isTelegramAccountId(ALICE)).toBe(true);
+    expect(isAppAccountId(ALICE)).toBe(false);
+    expect(isAppAccountId(APP_ONLY)).toBe(true);
+    expect(isTelegramAccountId(APP_ONLY)).toBe(false);
+    expect(isAppAccountId('111')).toBe(false);
+  });
+
+  it('reads the Telegram ID from telegram_id, or an old-shape id', () => {
+    expect(telegramIdOfMember({ id: ALICE, telegram_id: '111' })).toBe('111');
+    expect(telegramIdOfMember({ id: '111', telegram_id: null })).toBe('111');
+    expect(telegramIdOfMember({ id: APP_ONLY, telegram_id: null })).toBeNull();
+    // A web member who added Telegram later
+    expect(telegramIdOfMember({ id: APP_ONLY, telegram_id: 222 })).toBe('222');
+  });
+
+  it('keeps the id outside records were given before the re-key', () => {
+    expect(stableMemberRef({ id: '111' })).toBe('111');
+    expect(stableMemberRef({ id: ALICE, telegram_id: '111' })).toBe('111');
+    expect(stableMemberRef({ id: APP_ONLY, telegram_id: null })).toBe(APP_ONLY);
+    // Telegram added to a member who joined without it: still their own id
+    expect(stableMemberRef({ id: APP_ONLY, telegram_id: '222' })).toBe(
+      APP_ONLY,
+    );
   });
 });

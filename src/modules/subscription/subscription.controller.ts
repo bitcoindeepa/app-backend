@@ -6,7 +6,6 @@ import {
   Post,
   Body,
   ConflictException,
-  BadRequestException,
   Logger,
 } from '@nestjs/common';
 import { SubscriptionService } from './subscription.service';
@@ -17,10 +16,12 @@ import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { PayHereService } from '../payhere/payhere.service';
 import { PackageService } from '../package/package.service';
+import { MemberContactService } from '../ceypass/member-contact.service';
 import { UserService } from '../user/user.service';
 import { randomUUID } from 'crypto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { PayHereLinkDto } from './dto/payhere-link.dto';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 
 @Controller('subscription')
 export class SubscriptionController {
@@ -30,12 +31,14 @@ export class SubscriptionController {
     private readonly subscriptionService: SubscriptionService,
     private readonly packageService: PackageService,
     private readonly userService: UserService,
+    private readonly memberContact: MemberContactService,
     private readonly payHereService: PayHereService,
     private readonly telegramLoggerService: TelegramLoggerService,
   ) {}
 
   @Get('current')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   async getCurrentSubscription(
     @CurrentUser() user: JwtPayload,
   ): Promise<SubscriptionDetails> {
@@ -85,11 +88,8 @@ export class SubscriptionController {
         }
 
         const _user = await this.userService.getUserOrThrow(user.id);
-        if (!this.userService.isProfileComplete(_user)) {
-          throw new BadRequestException(
-            'Please complete your profile before subscribing',
-          );
-        }
+        // 409 checkout_details_required: the app asks for them and tries again
+        const contact = await this.memberContact.forCheckout(_user);
 
         const orderId = randomUUID();
         await this.subscriptionService.createPayHereOrder(
@@ -104,13 +104,13 @@ export class SubscriptionController {
           order_id: orderId,
           amount: String(_package.amount),
           currency: _package.currency,
-          first_name: _user.first_name,
-          last_name: _user.last_name ?? '',
-          email: _user.email,
-          phone: _user.phone,
-          address: _user.address,
-          city: _user.city,
-          country: _user.country,
+          first_name: contact.first_name,
+          last_name: contact.last_name,
+          email: contact.email,
+          phone: contact.phone,
+          address: contact.address,
+          city: contact.city,
+          country: contact.country,
           items: _package.name,
           recurrence: _package.frequency === 'weekly' ? '1 Week' : '1 Month',
           duration: 'Forever',
@@ -127,6 +127,7 @@ export class SubscriptionController {
 
   @Post('cancel')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   async cancelCurrentSubscription(@CurrentUser() user: JwtPayload) {
     return this.telegramLoggerService.trackAction(
       '📅 Subscription cancelled',

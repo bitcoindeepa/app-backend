@@ -1,9 +1,16 @@
 import { toApiNumber } from '../../../common/money';
-import { Injectable } from '@nestjs/common';
+import type { CeyPassState } from '../../ceypass/ceypass-state';
+import { Injectable, Logger } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
+import { MemberContactService } from '../../ceypass/member-contact.service';
+import { CeyPassKycService } from '../../ceypass/ceypass-kyc.service';
+import { mapLimit } from '../../../common/map-limit';
+import { errorMessage } from '../../../common/error-message';
 import type { KycStatus } from '../../user/enums/kyc-status.enum';
 import {
+  adminRetired,
+  adminTelegramId,
   likeEscape,
   orWhereMemberMatches,
   type Page,
@@ -12,7 +19,14 @@ import {
 import type { ListMembersQueryDto } from './dto/list-members.dto';
 
 export interface AdminMember {
+  /** Member id (account ID; a Telegram ID on rows not re-keyed yet) */
   id: string;
+  /** Telegram ID; null for a member without Telegram */
+  telegramId: string | null;
+  /** Retired (folded into another member by the CeyPass switchover): when; null = active */
+  retiredAt: string | null;
+  /** The member it was folded into */
+  retiredInto: string | null;
   name: string;
   /** Telegram username at the last login */
   tgUsername: string | null;
@@ -22,7 +36,10 @@ export interface AdminMember {
   phone: string | null;
   city: string | null;
   country: string | null;
-  kycStatus: KycStatus;
+  /** null when CeyPass couldn't be read for this member (`liveUnavailable`) */
+  kycStatus: KycStatus | null;
+  /** CeyPass didn't answer for this member: email, city, country and KYC are null */
+  liveUnavailable: boolean;
   joinedAt: string;
   /** Plan of the newest active subscription, if any */
   activePlan: string | null;
@@ -38,14 +55,20 @@ export interface AdminMember {
 
 type Row = {
   id: string;
+  telegram_id: string | null;
+  retired_at: Date | null;
+  retired_into: string | null;
   first_name: string | null;
   last_name: string | null;
   tg_username: string | null;
   username: string | null;
   email: string | null;
   phone: string | null;
+  address: string | null;
   city: string | null;
   country: string | null;
+  ceypass_link_id: string | null;
+  ceypass_state: CeyPassState | null;
   kyc_status: KycStatus;
   created_at: Date;
   active_plan: string | null;
@@ -64,13 +87,20 @@ const hasActiveSubscription = (knex: Knex) =>
 
 @Injectable()
 export class AdminMembersService {
-  constructor(private readonly knexService: KnexService) {}
+  private readonly logger = new Logger(AdminMembersService.name);
+
+  constructor(
+    private readonly knexService: KnexService,
+    private readonly memberContact: MemberContactService,
+    private readonly ceypassKyc: CeyPassKycService,
+  ) {}
 
   async list(query: ListMembersQueryDto): Promise<Page<AdminMember>> {
     const { page, pageSize, kyc, subscription, q } = query;
     const knex = this.knexService.knex;
 
     const filtered = knex('user as u').modify((qb: Knex.QueryBuilder) => {
+      // The stored status (Didit era): KYC itself is read live per row below
       if (kyc) qb.where('u.kyc_status', kyc);
       if (subscription === 'active') {
         qb.whereExists(hasActiveSubscription(knex));
@@ -93,14 +123,20 @@ export class AdminMembersService {
         .clone()
         .select(
           'u.id',
+          'u.telegram_id',
+          'u.retired_at',
+          'u.retired_into',
           'u.first_name',
           'u.last_name',
           'u.tg_username',
           'u.username',
           'u.email',
           'u.phone',
+          'u.address',
           'u.city',
           'u.country',
+          'u.ceypass_link_id',
+          'u.ceypass_state',
           'u.kyc_status',
           'u.created_at',
           'plan.active_plan',
@@ -148,16 +184,49 @@ export class AdminMembersService {
         .limit(pageSize) as Promise<Row[]>,
     ]);
 
-    const items = rows.map((row) => ({
+    // Contact details and KYC live in CeyPass (plus the phone we keep):
+    // read per row. One member CeyPass can't read leaves their fields empty,
+    // never the whole page. A member whose link is dead or on hold isn't
+    // asked (CeyPass answers 404 / 403 for them): `ceypassState` says why
+    let failed = 0;
+    let lastError = '';
+    const live = await mapLimit(rows, 8, async (row) => {
+      if (row.ceypass_state) return undefined;
+      try {
+        return {
+          contact:
+            row.ceypass_link_id || !this.memberContact.isOn()
+              ? await this.memberContact.contactFor(row)
+              : null,
+          kyc: await this.ceypassKyc.kycFor(row),
+        };
+      } catch (error) {
+        failed += 1;
+        lastError = errorMessage(error);
+        return null;
+      }
+    });
+    if (failed) {
+      this.logger.warn(
+        `Admin members: CeyPass unreadable for ${failed} of ${rows.length} rows (${lastError})`,
+      );
+    }
+    const contacts = live.map((one) => one?.contact ?? null);
+    const items = rows.map((row, index) => ({
       id: row.id,
+      telegramId: adminTelegramId(row.id, row.telegram_id),
+      ...adminRetired(row),
       name: [row.first_name, row.last_name].filter(Boolean).join(' '),
       tgUsername: row.tg_username,
       username: row.username,
-      email: row.email,
+      // Not linked to CeyPass (none while CeyPass is on): nothing to show
+      email: contacts[index]?.email ?? null,
       phone: row.phone,
-      city: row.city,
-      country: row.country,
-      kycStatus: row.kyc_status,
+      city: contacts[index]?.city ?? null,
+      country: contacts[index]?.country ?? null,
+      kycStatus: live[index]?.kyc.status ?? null,
+      liveUnavailable: live[index] === null,
+      ceypassState: row.ceypass_state,
       joinedAt: new Date(row.created_at).toISOString(),
       activePlan: row.active_plan,
       // Summed in SQL (numeric); API serialization only

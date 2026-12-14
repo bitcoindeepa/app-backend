@@ -3,21 +3,23 @@ import { createHash } from 'crypto';
 /**
  * Who a member is, to us and to the bot.
  *
- * - `user.id` is the member's id here. For everyone who signed in with
- *   Telegram it is their Telegram ID in decimal, and it never changes. A
- *   member who joins without Telegram (Sign in with CeyPass) gets their
- *   account ID as `user.id` instead.
- * - The **account ID** is the UUID the bot and this backend both use for the
- *   member's wallet (bot `docs/dca-backend-integration.md` §1.1). For a
- *   Telegram member it is uuidv5(ACCOUNT_ID_NAMESPACE, telegram id), so both
- *   sides work it out alone. A wallet without Telegram has a random (v4) one;
- *   the bot refuses a version-5 ID for those, so the two never collide.
+ * - `user.id` is the member's id here, and it is their **account ID** for
+ *   everyone: the UUID the bot and this backend both use for the member's
+ *   wallet (bot `docs/dca-backend-integration.md` §1.1). For a Telegram
+ *   member it is uuidv5(ACCOUNT_ID_NAMESPACE, telegram id), so both sides
+ *   work it out alone. A wallet without Telegram has a random (v4) one; the
+ *   bot refuses a version-5 ID for those, so the two never collide.
+ * - Members who joined with Telegram before the switch still have their
+ *   Telegram ID (decimal) as `user.id` until `bun run rekey:members` moves
+ *   them to their account ID (every FK to user.id is ON UPDATE CASCADE). Code
+ *   must work with both shapes until then.
  * - `user.telegram_id` is the Telegram ID as its own column (null without
- *   Telegram). Telegram DMs need it.
+ *   Telegram). It is only a delivery address (DMs, the bot's Telegram
+ *   wallet, the Mini App's initData): never a member id. Look Telegram
+ *   members up by it (`UserService.findTelegramMember`), never by `user.id`.
  *
  * The bot takes either the Telegram ID or the account ID wherever it names a
- * user. We send `user.id` as it is: the Telegram ID for Telegram members (so a
- * bot from before account IDs keeps working), the account ID for the rest.
+ * user, so we send `user.id` as it is.
  */
 export const ACCOUNT_ID_NAMESPACE = '484eb627-3584-4d97-af4a-5f90609c1f57';
 
@@ -32,7 +34,7 @@ export const isTelegramId = (id: string): boolean =>
 /** An account ID as the bot writes it: a lower-case UUID */
 export const isAccountId = (id: string): boolean => UUID.test(id);
 
-/** A `user.id`: a Telegram ID, or an account ID for members without Telegram */
+/** A `user.id`: an account ID (or, before the re-key, a Telegram ID) */
 export const isMemberId = (id: string): boolean =>
   isTelegramId(id) || isAccountId(id);
 
@@ -60,8 +62,9 @@ export function accountIdForTelegramId(telegramId: string): string {
 }
 
 /**
- * The member's Telegram ID from their `user.id`, or null when they joined
- * without Telegram (their id is then their account ID).
+ * The Telegram ID an old-shape `user.id` is (a Telegram member not re-keyed
+ * yet), else null. Not how to find a member's Telegram ID: that is
+ * `user.telegram_id` (telegramIdOfMember).
  */
 export const telegramIdOf = (userId: string): string | null =>
   isTelegramId(userId) ? userId : null;
@@ -99,3 +102,40 @@ export function botUserSelector(
   // number holds them exactly, as the bot's JSON expects.
   return isTelegramId(ref) ? { telegram_id: Number(ref) } : { account_id: ref };
 }
+
+/** A random (v4-style) account ID: a wallet without Telegram (an app wallet) */
+export const isAppAccountId = (id: string): boolean =>
+  isAccountId(id) && id[14] !== '5';
+
+/** A version-5 account ID: worked out from a Telegram ID (a Telegram wallet) */
+export const isTelegramAccountId = (id: string): boolean =>
+  isAccountId(id) && id[14] === '5';
+
+/** The member columns these helpers read */
+export interface MemberIds {
+  id: string;
+  telegram_id?: string | number | null;
+}
+
+/**
+ * The member's Telegram ID, or null without Telegram: `user.telegram_id`, or
+ * an old-shape `user.id` on a row written before that column existed.
+ */
+export function telegramIdOfMember(member: MemberIds): string | null {
+  if (member.telegram_id !== null && member.telegram_id !== undefined) {
+    return String(member.telegram_id);
+  }
+  return telegramIdOf(member.id);
+}
+
+/**
+ * The id other systems were given for this member before the re-key, and
+ * keep: a Telegram member's Telegram ID (their `user.id` back then), else
+ * `user.id` (a member who joined without Telegram keeps it even after adding
+ * Telegram). Used where an outside record is keyed by it and must not change
+ * (the passkey user handle, CeyPay's externalUserId).
+ */
+export const stableMemberRef = (member: MemberIds): string =>
+  isAppAccountId(member.id)
+    ? member.id
+    : (telegramIdOfMember(member) ?? member.id);

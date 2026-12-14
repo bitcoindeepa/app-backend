@@ -7,6 +7,7 @@ import {
   sats,
   TestContext,
   USER,
+  OTHER_USER,
   PACKAGE_WEEKLY,
 } from './support/test-app';
 import { SettlementService } from '../src/modules/settlement/settlement.service';
@@ -98,6 +99,38 @@ describe('Settlement (e2e)', () => {
 
     await settlement.retryUnsettledTransactions();
     expect(ctx.bitcoinDeepa.transferFunds).toHaveBeenCalledTimes(1); // never twice
+  });
+
+  it("waits while the member's CeyPass account is on hold, then settles once it's lifted", async () => {
+    // Another member's paid buy, settled as usual meanwhile
+    const p1 = await tx();
+    await ctx.knex('transaction').insert({
+      ...p1,
+      payhere_pay_id: 'P2',
+      user_id: OTHER_USER,
+      transfer_memo: 'DCA purchase (Ref: P2)',
+    });
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_state: 'on_hold' });
+
+    await settlement.retryUnsettledTransactions();
+    await settlement.retryUnsettledTransactions();
+    expect(ctx.bitcoinDeepa.transferFunds).toHaveBeenCalledTimes(1);
+    expect(ctx.bitcoinDeepa.transferFunds.mock.calls[0][1]).toBe(OTHER_USER);
+    // Untouched: no attempt used, no backoff
+    expect(await tx()).toMatchObject({
+      settled: false,
+      retry_count: 0,
+      last_retry_at: null,
+    });
+
+    await ctx.knex('user').where({ id: USER }).update({ ceypass_state: null });
+    await settlement.retryUnsettledTransactions();
+    expect(ctx.bitcoinDeepa.transferFunds).toHaveBeenCalledTimes(2);
+    expect(ctx.bitcoinDeepa.transferFunds.mock.calls[1][1]).toBe(USER);
+    expect(await tx()).toMatchObject({ settled: true });
   });
 
   it('settles a plan charge saved without an owner once the owner is filled in', async () => {

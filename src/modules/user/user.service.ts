@@ -5,15 +5,19 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { usernameUnavailableReason } from './username';
-import { accountIdForTelegramId, isTelegramId } from './member-id';
+import { accountIdForTelegramId, telegramIdOfMember } from './member-id';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
+import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import {
   TelegramLoggerService,
   userField,
 } from '../telegram-logger/telegram-logger.service';
 import { LarkService } from '../lark/lark.service';
+import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
+import { CeyPassAccountService } from '../ceypass/ceypass-account.service';
+import type { CeyPassState } from '../ceypass/ceypass-state';
 import { kycIssuesFrom } from '../didit/kyc-issues.util';
 import { verifiedNameFrom } from '../didit/verified-name.util';
 import { diditSessionConsoleUrl } from '../didit/console-url.util';
@@ -55,6 +59,7 @@ export interface User {
   country: string | null;
   kyc_status?: KycStatusType;
   kyc_session_id?: string;
+  kyc_provider?: 'didit' | 'ceypass' | null;
   kyc_verified_at?: Date;
   kyc_rejection_reason?: string;
   /** Name Didit verified from the ID (first/last_name are the Telegram name) */
@@ -71,6 +76,14 @@ export interface User {
   telegram_id?: string | null;
   /** Their CeyPass link (`lnk_...`), from their first Sign in with CeyPass */
   ceypass_link_id?: string | null;
+  /** CeyPass's word on the linked account (ceypass-state.ts); null = fine */
+  ceypass_state?: CeyPassState | null;
+  /** Folded into another member (CeyPass switchover): can't sign in */
+  retired_at?: Date | null;
+  /** The member they were folded into */
+  retired_into?: string | null;
+  /** 'pending': the app asks this CeyPass member whether they use Telegram */
+  telegram_question?: string | null;
 }
 
 export interface TelegramProfile {
@@ -83,31 +96,27 @@ export interface TelegramProfile {
 
 export { cleanTgUsername };
 
-export interface ProfileDetails {
-  first_name: string;
-  last_name: string;
-  email: string;
-  phone: string;
-  address: string;
-  city: string;
-  country: string;
-}
-
-export type UserWithCompleteProfile = User & ProfileDetails;
-
 export interface KycStatusUpdate {
   kyc_status: KycStatusType;
   kyc_verified_at?: Date | null;
+  /** Who runs their KYC; Didit writes 'didit' */
+  kyc_provider?: 'didit' | 'ceypass';
   kyc_rejection_reason?: string | null;
   kyc_full_name?: string | null;
 }
 
 export interface KycStatusInfo {
   status: KycStatusType;
-  verified_at?: Date;
-  rejection_reason?: string;
-  session_id?: string;
+  verified_at?: Date | null;
+  rejection_reason?: string | null;
+  session_id?: string | null;
 }
+
+/** A CeyPass member's name until CeyPass shares one (`profile` scope) */
+export const DEFAULT_MEMBER_NAME = 'Bitcoin Deepa member';
+
+const cleanName = (name?: string): string | undefined =>
+  name?.trim().slice(0, 100) || undefined;
 
 @Injectable()
 export class UserService {
@@ -118,48 +127,92 @@ export class UserService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly larkService: LarkService,
     private readonly configService: ConfigService,
+    private readonly ceypassKyc: CeyPassKycService,
+    private readonly ceypassAccount: CeyPassAccountService,
   ) {}
 
-  async upsertTelegramUser(profile: TelegramProfile): Promise<void> {
+  /**
+   * The member with this Telegram ID: by `user.telegram_id`, else a row from
+   * before that column whose `user.id` is still the Telegram ID. Never by
+   * `user.id` alone: after the re-key `user.id` is the account ID.
+   */
+  async findTelegramMember(telegramId: string): Promise<User | undefined> {
+    if (!/^[1-9][0-9]{0,18}$/.test(telegramId)) return undefined;
+    return (
+      this.knexService
+        .knex<User>('user')
+        // A retired member (folded into another one) is never found
+        .whereNull('retired_at')
+        .where((w) => {
+          void w.where('telegram_id', telegramId).orWhere((q) => {
+            void q.where('id', telegramId).whereNull('telegram_id');
+          });
+        })
+        // Both can't match two rows (telegram_id is unique, and a row whose id
+        // is a Telegram ID has that telegram_id or none); prefer the column
+        .orderByRaw('(telegram_id IS NULL)')
+        .first()
+    );
+  }
+
+  /**
+   * A Telegram login: the member with this Telegram ID (their names and
+   * Telegram username refreshed), else a new one whose `user.id` is their
+   * account ID (uuidv5 of the Telegram ID, member-id.ts). Returns the member.
+   */
+  async upsertTelegramUser(profile: TelegramProfile): Promise<User> {
     const tgUsername = cleanTgUsername(profile.tg_username);
-    await this.knexService
-      .knex('user')
-      .insert({
-        id: profile.id,
-        first_name: profile.first_name,
-        last_name: profile.last_name ?? null,
-        tg_username: tgUsername,
-        account_id: accountIdForTelegramId(profile.id),
-        telegram_id: profile.id,
-      })
-      .onConflict('id')
-      .merge({
-        first_name: profile.first_name,
-        last_name: profile.last_name ?? null,
-      })
-      // Once the user completes their profile (legal name used for PayHere
-      // billing), stop overwriting it with their Telegram display name.
-      .whereNull('user.email');
+    const knex = this.knexService.knex;
+    let member = await this.findTelegramMember(profile.id);
+    if (!member) {
+      const accountId = accountIdForTelegramId(profile.id);
+      // Two first logins racing (or the previous release inserting the same
+      // person with their Telegram ID as id): the unique indexes decide, and
+      // the loser reads the winner's row below
+      await knex('user')
+        .insert({
+          id: accountId,
+          account_id: accountId,
+          telegram_id: profile.id,
+          first_name: profile.first_name,
+          last_name: profile.last_name ?? null,
+          tg_username: tgUsername,
+        })
+        .onConflict()
+        .ignore();
+      member = await this.findTelegramMember(profile.id);
+      if (!member) throw new Error('Telegram member was not created');
+      return member;
+    }
+    // Once the member completes their profile (legal name used for PayHere
+    // billing), stop overwriting it with their Telegram display name
+    if (!member.email) {
+      await knex('user')
+        .where('id', member.id)
+        .whereNull('email')
+        .update({
+          first_name: profile.first_name,
+          last_name: profile.last_name ?? null,
+        });
+    }
     // The Telegram username follows Telegram on every login, profile or not
-    // (a rename, or removing it, clears the old one). A separate statement on
-    // purpose: the insert above covers new users, but its merge() stops at
-    // the whereNull('user.email') guard, so for members with a completed
-    // profile only this one updates it. Don't fold it into the merge.
-    await this.knexService
-      .knex('user')
-      .where('id', profile.id)
+    // (a rename, or removing it, clears the old one)
+    await knex('user')
+      .where('id', member.id)
       .whereRaw('tg_username IS DISTINCT FROM ?', [tgUsername])
       .update({ tg_username: tgUsername });
-    // Members who signed up before these columns (or through the previous
-    // release while the migration ran) get them on their next login.
-    await this.knexService
-      .knex('user')
-      .where('id', profile.id)
-      .whereNull('account_id')
-      .update({
-        account_id: accountIdForTelegramId(profile.id),
-        telegram_id: profile.id,
-      });
+    // Rows written before these columns get them on their next login
+    if (!member.account_id || !member.telegram_id) {
+      await knex('user')
+        .where('id', member.id)
+        .whereNull('account_id')
+        .update({ account_id: accountIdForTelegramId(profile.id) });
+      await knex('user')
+        .where('id', member.id)
+        .whereNull('telegram_id')
+        .update({ telegram_id: profile.id, telegram_question: null });
+    }
+    return (await this.getUserById(member.id)) ?? member;
   }
 
   /** The member signed in to CeyPass with this link (CeyPass's per-app id) */
@@ -167,7 +220,47 @@ export class UserService {
     return this.knexService
       .knex<User>('user')
       .where('ceypass_link_id', linkId)
+      .whereNull('retired_at')
       .first();
+  }
+
+  /**
+   * "Telegram added to a web member": a member who joined with Sign in with
+   * CeyPass opened the Mini App, and CeyPass says it's them. Saves their
+   * Telegram ID (and Telegram username) on that member, only if they have
+   * none; their `user.id` (their app account ID) stays. False when it
+   * couldn't (they got one meanwhile, or the Telegram ID is someone else's).
+   */
+  async attachTelegram(
+    memberId: string,
+    profile: TelegramProfile,
+  ): Promise<boolean> {
+    try {
+      const updated = await this.knexService
+        .knex('user')
+        .where('id', memberId)
+        .whereNull('telegram_id')
+        .whereNull('retired_at')
+        .update({
+          telegram_id: profile.id,
+          tg_username: cleanTgUsername(profile.tg_username),
+          // They have Telegram now: nothing to ask
+          telegram_question: null,
+        });
+      return updated === 1;
+    } catch (error) {
+      if ((error as { code?: string })?.code === '23505') return false;
+      throw error;
+    }
+  }
+
+  /** The member answered the "do you use Telegram?" question (either way) */
+  async answerTelegramQuestion(memberId: string): Promise<void> {
+    await this.knexService
+      .knex('user')
+      .where('id', memberId)
+      .whereNotNull('telegram_question')
+      .update({ telegram_question: null });
   }
 
   /**
@@ -187,8 +280,9 @@ export class UserService {
         id: accountId,
         account_id: accountId,
         ceypass_link_id: profile.linkId,
-        first_name:
-          profile.name?.trim().slice(0, 100) || 'Bitcoin Deepa member',
+        // The app asks whether they also use Telegram (GET /user/me)
+        telegram_question: 'pending',
+        first_name: cleanName(profile.name) ?? DEFAULT_MEMBER_NAME,
       })
       .onConflict('ceypass_link_id')
       .ignore()
@@ -199,23 +293,70 @@ export class UserService {
   }
 
   /**
+   * The name a member asked CeyPass to call them (`profile` scope), for a
+   * member still on the default name. A name they already have (Telegram's,
+   * or one set earlier) is never replaced.
+   */
+  async adoptCeyPassName(userId: string, name?: string): Promise<void> {
+    const clean = cleanName(name);
+    if (!clean) return;
+    await this.knexService
+      .knex('user')
+      .where('id', userId)
+      .where((q) => {
+        void q
+          .whereNull('first_name')
+          .orWhere('first_name', DEFAULT_MEMBER_NAME);
+      })
+      .update({ first_name: clean, last_name: null });
+  }
+
+  /**
    * Connect a CeyPass account to an existing member (a Telegram member who
    * signs in to CeyPass from settings). 'in_use': that CeyPass account is
    * another member's; 'other_account': this member already has a different
-   * one. Connecting the same one again is fine.
+   * one. Connecting the same one again is fine. A member who must connect
+   * again (needs_reconnect) gets their link back by connecting the same
+   * account (CeyPass gives the same link back). A different account replaces
+   * the dead link only when the old account is gone (reconnectRule);
+   * otherwise 'reconnect_same_account', and nothing changes (no switchover
+   * either: that only runs on 'in_use'). Throws when CeyPass can't say which.
    */
   async connectCeyPass(
     userId: string,
     linkId: string,
-  ): Promise<'connected' | 'in_use' | 'other_account'> {
+  ): Promise<
+    'connected' | 'in_use' | 'other_account' | 'reconnect_same_account'
+  > {
+    const current = await this.getUserOrThrow(userId);
+    if (
+      current.ceypass_state === 'needs_reconnect' &&
+      current.ceypass_link_id &&
+      current.ceypass_link_id !== linkId &&
+      (await this.ceypassAccount.reconnectRule(current.ceypass_link_id)) ===
+        'same'
+    ) {
+      return 'reconnect_same_account';
+    }
     const owner = await this.getUserByCeyPassLink(linkId);
-    if (owner) return owner.id === userId ? 'connected' : 'in_use';
+    if (owner) {
+      if (owner.id !== userId) return 'in_use';
+      await this.clearReconnect(userId, linkId);
+      return 'connected';
+    }
     try {
       const updated = await this.knexService
         .knex('user')
         .where('id', userId)
-        .whereNull('ceypass_link_id')
-        .update({ ceypass_link_id: linkId });
+        .where((q) => {
+          void q
+            .whereNull('ceypass_link_id')
+            .orWhere('ceypass_state', 'needs_reconnect');
+        })
+        .update({
+          ceypass_link_id: linkId,
+          ceypass_state: this.endReconnect(),
+        });
       if (updated === 1) return 'connected';
     } catch (error) {
       if ((error as { code?: string })?.code === '23505') return 'in_use';
@@ -223,6 +364,28 @@ export class UserService {
     }
     const user = await this.getUserOrThrow(userId);
     return user.ceypass_link_id === linkId ? 'connected' : 'other_account';
+  }
+
+  /** ceypass_state without needs_reconnect (on_hold stays: CeyPass ends it) */
+  private endReconnect(): Knex.Raw {
+    return this.knexService.knex.raw(
+      "CASE WHEN ceypass_state = 'needs_reconnect' THEN NULL ELSE ceypass_state END",
+    );
+  }
+
+  /**
+   * The member signed in to CeyPass with their link again: it works, so
+   * needs_reconnect is over (never on_hold: only CeyPass's status ends that)
+   */
+  async clearReconnect(userId: string, linkId: string): Promise<void> {
+    await this.knexService
+      .knex('user')
+      .where({
+        id: userId,
+        ceypass_link_id: linkId,
+        ceypass_state: 'needs_reconnect',
+      })
+      .update({ ceypass_state: null });
   }
 
   /**
@@ -234,41 +397,29 @@ export class UserService {
   ): Promise<'disconnected' | 'not_connected' | 'only_sign_in'> {
     const user = await this.getUserOrThrow(userId);
     if (!user.ceypass_link_id) return 'not_connected';
-    if (!isTelegramId(user.id)) return 'only_sign_in';
+    if (!telegramIdOfMember(user)) return 'only_sign_in';
     const updated = await this.knexService
       .knex('user')
       .where({ id: userId, ceypass_link_id: user.ceypass_link_id })
-      .update({ ceypass_link_id: null });
+      .update({ ceypass_link_id: null, ceypass_state: this.endReconnect() });
     return updated === 1 ? 'disconnected' : 'not_connected';
   }
 
   /**
-   * Remember the web login's OIDC `sub` (unique when set). Accounts link on
-   * the Telegram ID (user.id), so this is a record only: a clash with another
-   * row is logged and ignored, never used to pick an account.
+   * What the checkout step asked for: the phone (ours), and an address used
+   * only until CeyPass has the one on their ID. Never name or email: CeyPass
+   * holds those.
    */
-  async setTelegramSub(id: string, sub: string | undefined): Promise<void> {
-    if (!sub) return;
-    try {
-      await this.knexService
-        .knex('user')
-        .where('id', id)
-        .where((q) => {
-          void q.whereNull('telegram_sub').orWhereNot('telegram_sub', sub);
-        })
-        .update({ telegram_sub: sub });
-    } catch (error) {
-      this.logger.warn(
-        `Could not store telegram_sub for user ${id}: ${String(error)}`,
-      );
-    }
-  }
-
-  async updateProfileDetails(
+  async saveCheckoutDetails(
     id: string,
-    profile: ProfileDetails,
+    details: { phone?: string; address?: string; city?: string },
   ): Promise<void> {
-    await this.knexService.knex('user').where('id', id).update(profile);
+    const update: Record<string, string> = {};
+    if (details.phone) update.phone = details.phone;
+    if (details.address) update.address = details.address.trim();
+    if (details.city) update.city = details.city.trim();
+    if (!Object.keys(update).length) return;
+    await this.knexService.knex('user').where('id', id).update(update);
   }
 
   async setAvatarSeed(id: string, seed: string): Promise<void> {
@@ -336,25 +487,16 @@ export class UserService {
     return user;
   }
 
-  async userExists(id: string): Promise<boolean> {
-    const user = await this.getUserById(id);
-    return !!user;
-  }
-
-  isProfileComplete(user: User): user is UserWithCompleteProfile {
-    return !!(
-      user.email &&
-      user.phone &&
-      user.address &&
-      user.city &&
-      user.country
-    );
+  /** Whether someone with this Telegram ID has signed up */
+  async telegramMemberExists(telegramId: string): Promise<boolean> {
+    return !!(await this.findTelegramMember(telegramId));
   }
 
   async updateKycSessionId(userId: string, sessionId: string): Promise<void> {
     await this.knexService.knex('user').where('id', userId).update({
       kyc_session_id: sessionId,
       kyc_status: KycStatus.IN_PROGRESS,
+      kyc_provider: 'didit',
     });
   }
 
@@ -406,6 +548,7 @@ export class UserService {
     await this.updateKycStatus(userId, {
       kyc_status: dbStatus,
       kyc_verified_at: approved ? new Date() : null,
+      kyc_provider: 'didit',
       kyc_rejection_reason: rejectionReason,
       kyc_full_name: approved ? (didit.verifiedName ?? null) : null,
     });
@@ -530,8 +673,21 @@ export class UserService {
       .first();
   }
 
+  /**
+   * The member's KYC as every gate reads it (KycVerifiedGuard, /user/me,
+   * /user/kyc/status): live from CeyPass while it runs KYC (not in CeyPass =
+   * not started), else the stored Didit result.
+   */
   async getKycStatus(userId: string): Promise<KycStatusInfo> {
-    return this.toKycStatus(await this.getUserOrThrow(userId));
+    const user = await this.getUserOrThrow(userId);
+    if (!this.ceypassKyc.isEnabled()) return this.toKycStatus(user);
+    const kyc = await this.ceypassKyc.kycFor(user);
+    return {
+      status: kyc.status,
+      verified_at: kyc.verified_at,
+      rejection_reason: kyc.rejection_reason,
+      session_id: null,
+    };
   }
 
   toKycStatus(user: User): KycStatusInfo {

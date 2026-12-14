@@ -7,7 +7,14 @@ import {
   Logger,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { Reflector } from '@nestjs/core';
+import {
+  ALLOW_WITHOUT_CEYPASS,
+  ceypassRequired,
+  isCeyPassRequired,
+} from './ceypass-required';
 import { Request } from 'express';
+import { accountOnHold } from '../ceypass/ceypass-state';
 import { JwtPayload } from './auth.service';
 import { looksLikeSessionToken, SessionService } from './session.service';
 import { appOrigins, readCookie, sessionCookieName } from './cookies';
@@ -20,6 +27,10 @@ export interface RequestWithUser extends Request {
     sessionKind?: string;
     /** Set for real sessions only (see SessionUser.locked) */
     locked?: boolean;
+    /** Set for real sessions only (see SessionUser.ceypassLinked) */
+    ceypassLinked?: boolean;
+    /** Real sessions and legacy JWTs (see SessionUser.ceypassOnHold) */
+    ceypassOnHold?: boolean;
   };
 }
 
@@ -41,6 +52,7 @@ export class ConditionalAuthGuard implements CanActivate {
   constructor(
     private readonly jwtService: JwtService,
     private readonly sessions: SessionService,
+    private readonly reflector: Reflector,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -63,7 +75,29 @@ export class ConditionalAuthGuard implements CanActivate {
     }
 
     request.user = await this.authenticate(request);
+    this.checkCeyPassRequired(context, request.user);
     return true;
+  }
+
+  /**
+   * CeyPass gate (ceypass-required.ts): a Mini App member without CeyPass
+   * may only connect it; a member whose CeyPass account is on hold (any
+   * session) gets the same few routes, and 403 `account_on_hold` elsewhere
+   */
+  private checkCeyPassRequired(
+    context: ExecutionContext,
+    user: RequestWithUser['user'],
+  ): void {
+    if (!isCeyPassRequired()) return;
+    const onHold = !!user.ceypassOnHold;
+    const notLinked = user.sessionKind === 'miniapp' && !user.ceypassLinked;
+    if (!onHold && !notLinked) return;
+    const allowed = this.reflector.getAllAndOverride<boolean>(
+      ALLOW_WITHOUT_CEYPASS,
+      [context.getHandler(), context.getClass()],
+    );
+    if (allowed) return;
+    throw onHold ? accountOnHold() : ceypassRequired();
   }
 
   private async authenticate(
@@ -93,14 +127,23 @@ export class ConditionalAuthGuard implements CanActivate {
   ): Promise<RequestWithUser['user'] | null> {
     if (looksLikeSessionToken(token)) return this.sessions.validate(token);
     // Legacy 7-day JWT (issued before sessions); removed once they expired
+    let payload: JwtPayload;
     try {
-      const { id, username } = this.jwtService.verify<JwtPayload>(token);
-      // A legacy JWT carries the Telegram username, never the app's
-      return { id, tgUsername: username, sessionKind: 'legacy' };
+      payload = this.jwtService.verify<JwtPayload>(token);
     } catch (error) {
       this.logger.debug(`Legacy JWT rejected: ${errorMessage(error)}`);
       return null;
     }
+    // A legacy JWT carries the Telegram username, never the app's, and names
+    // the member by Telegram ID (their user.id before the re-key). A hold
+    // on their CeyPass account stops it like any session
+    const member = await this.sessions.legacyMember(payload.id);
+    return {
+      id: member.id,
+      tgUsername: payload.username,
+      sessionKind: 'legacy',
+      ceypassOnHold: member.ceypassOnHold,
+    };
   }
 
   /** CSRF: a cookie-authenticated write must come from the app's origin */

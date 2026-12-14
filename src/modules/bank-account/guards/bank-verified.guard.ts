@@ -22,6 +22,8 @@ export class BankVerifiedGuard implements CanActivate {
       .getRequest<{ user?: JwtPayload }>().user;
     if (!user) throw new ForbiddenException('User not authenticated');
 
+    // Linked to CeyPass: the chosen account may have gone there
+    await this.bankAccounts.refreshPayoutAccount(user.id);
     if (await this.bankAccounts.getVerifiedAccount(user.id)) return true;
 
     const accounts = await this.bankAccounts.listForUser(user.id);

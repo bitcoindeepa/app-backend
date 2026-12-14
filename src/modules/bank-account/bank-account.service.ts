@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  type OnModuleInit,
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
@@ -27,6 +28,14 @@ import {
 import { type User, UserService } from '../user/user.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
 import { DiditService } from '../didit/didit.service';
+import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
+import {
+  CeyPassApiError,
+  CeyPassApiService,
+  type CeyPassBankAccount,
+} from '../ceypass/ceypass-api.service';
+import { CeyPassEventsService } from '../ceypass/ceypass-events.service';
+import { safeReturnTo } from '../auth/login-redirect';
 import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
 import { OriginatorUnavailableError } from '../ceypay/originator';
 import { errorMessage } from '../../common/error-message';
@@ -41,6 +50,7 @@ import {
   type StatementContentType,
 } from './bank-account.constants';
 import { matchAccountName } from './name-match.util';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
 import { adminDashboardUrl } from '../admin/auth/admin-auth.constants';
 import type {
   AddBankAccountDto,
@@ -103,7 +113,10 @@ export interface BankAccountRow {
   account_name: string;
   status: BankAccountStatus;
   name_match_score: string | null;
-  statement_key: string;
+  /** Null for an account added on CeyPass (CeyPass keeps its statement) */
+  statement_key: string | null;
+  /** The account on CeyPass; then `account_number` holds only its last 4 digits */
+  ceypass_bank_account_id: string | null;
   rejection_reason: string | null;
   reviewed_by: string | null;
   reviewed_at: Date | null;
@@ -126,7 +139,30 @@ export interface UserBankAccountView {
   rejectionReason: string | null;
   createdAt: string;
   reviewedAt: string | null;
+  /** Added on CeyPass: CeyPass reviews it */
+  onCeyPass: boolean;
 }
+
+/** GET /bank-accounts item for a member whose accounts are on CeyPass (`id` = the CeyPass account id) */
+export interface PayoutPickerItem extends UserBankAccountView {
+  ceypassId: string;
+  /** The member's default account on CeyPass */
+  isDefault: boolean;
+  /** Payouts go to this one */
+  chosen: boolean;
+  /** Verified on CeyPass: can be chosen */
+  selectable: boolean;
+  /** This read moved payouts to it: the chosen one was removed or is no longer verified on CeyPass */
+  fellBack: boolean;
+}
+
+/** How often a list of the member's accounts may ask CeyPass (its webhook keeps us current between) */
+const CEYPASS_SYNC_EVERY_SECONDS = 10;
+
+const lastFour = (masked: string) => masked.replace(/\D/g, '').slice(-4);
+
+const ceypassRequired = (message: string) =>
+  new ConflictException({ code: 'ceypass_required', message });
 
 export const maskAccountNumber = (n: string) =>
   n.length <= 4 ? n : `${'•'.repeat(Math.min(n.length - 4, 6))}${n.slice(-4)}`;
@@ -141,6 +177,7 @@ const toUserView = (row: BankAccountRow): UserBankAccountView => ({
   rejectionReason: row.rejection_reason,
   createdAt: new Date(row.created_at).toISOString(),
   reviewedAt: row.reviewed_at ? new Date(row.reviewed_at).toISOString() : null,
+  onCeyPass: row.ceypass_bank_account_id !== null,
 });
 
 const STATEMENT_KEY_PATTERN =
@@ -152,7 +189,7 @@ const STATEMENT_KEY_PATTERN =
  * registered with CeyPay at approval time, so payouts can be sent to them.
  */
 @Injectable()
-export class BankAccountService {
+export class BankAccountService implements OnModuleInit {
   private readonly logger = new Logger(BankAccountService.name);
 
   constructor(
@@ -164,15 +201,36 @@ export class BankAccountService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly diditService: DiditService,
     private readonly originator: CeyPayOriginatorService,
+    private readonly ceypassKyc: CeyPassKycService,
+    private readonly ceypass: CeyPassApiService,
+    private readonly ceypassEvents: CeyPassEventsService,
   ) {}
 
+  onModuleInit(): void {
+    // CeyPass decided (or the member removed) an account: read them again
+    this.ceypassEvents.on('bank_account.updated', (userId, linkId) =>
+      this.syncFromCeyPass(userId, linkId),
+    );
+  }
+
   /**
-   * The name Didit read from the member's ID. Stored when KYC is approved;
-   * fetched from Didit (and stored) if it is missing. first_name / last_name
-   * are the Telegram profile name, which the member can change, so they are
-   * never used to judge whose account this is.
+   * The name read from the member's ID, or null when it can't be read now.
+   * While CeyPass runs KYC: live from CeyPass (kyc.profile, once verified;
+   * a Didit approval no longer counts). Otherwise the stored Didit name,
+   * fetched (and stored) if missing. first_name / last_name are the
+   * Telegram profile name, which the member can change, so they are never
+   * used to judge whose account this is.
    */
   async verifiedNameFor(user: User): Promise<string | null> {
+    if (this.ceypassKyc.isEnabled()) {
+      const kyc = await this.ceypassKyc.kycFor(user).catch((error: unknown) => {
+        this.logger.warn(
+          `Could not fetch the verified name for user ${user.id}: ${errorMessage(error)}`,
+        );
+        return null;
+      });
+      return kyc?.full_name ?? null;
+    }
     if (user.kyc_full_name) return user.kyc_full_name;
     if (!user.kyc_session_id) return null;
     const session = await this.diditService
@@ -190,6 +248,16 @@ export class BankAccountService {
         .update({ kyc_full_name: name });
     }
     return name;
+  }
+
+  /**
+   * The member's KYC status read live from CeyPass while it runs KYC, or
+   * null: then the stored (Didit) status is the answer.
+   */
+  private async liveKycStatus(userId: string): Promise<KycStatus | null> {
+    if (!this.ceypassKyc.isEnabled()) return null;
+    const user = await this.userService.getUserOrThrow(userId);
+    return (await this.ceypassKyc.kycFor(user)).status;
   }
 
   private get knex(): Knex {
@@ -218,6 +286,7 @@ export class BankAccountService {
   }
 
   async createStatementUpload(userId: string, dto: StatementUploadDto) {
+    await this.refuseWhenOnCeyPass(userId);
     if (!this.storage.isConfigured()) {
       throw new ServiceUnavailableException('Uploads are not available');
     }
@@ -238,6 +307,8 @@ export class BankAccountService {
   }
 
   async listForUser(userId: string): Promise<UserBankAccountView[]> {
+    const linkId = await this.ceypassLinkOf(userId);
+    if (linkId) return this.payoutPicker(userId, linkId);
     const rows = await this.knex<BankAccountRow>('user_bank_account')
       .where({ user_id: userId, is_active: true })
       .orderBy('created_at', 'desc');
@@ -249,19 +320,33 @@ export class BankAccountService {
     userId: string,
     db: Knex | Knex.Transaction = this.knex,
   ): Promise<BankAccountRow | undefined> {
-    return db<BankAccountRow>('user_bank_account')
-      .where({
-        user_id: userId,
-        is_active: true,
-        status: BankAccountStatus.VERIFIED,
-      })
-      .first();
+    const query = db('user_bank_account as b')
+      .select('b.*')
+      .where('b.user_id', userId)
+      .where('b.is_active', true)
+      .where('b.status', BankAccountStatus.VERIFIED);
+    // A member linked to CeyPass is paid only to the account they chose
+    // there; an older account reviewed here stays in the table, unused
+    if (this.ceypass.isEnabled()) {
+      void query.where((q) => {
+        void q
+          .whereNotNull('b.ceypass_bank_account_id')
+          .orWhereNotExists(
+            db('user as u')
+              .select(db.raw('1'))
+              .whereRaw('u.id = b.user_id')
+              .whereNotNull('u.ceypass_link_id'),
+          );
+      });
+    }
+    return query.first() as Promise<BankAccountRow | undefined>;
   }
 
   async submit(
     userId: string,
     dto: AddBankAccountDto,
   ): Promise<UserBankAccountView> {
+    await this.refuseWhenOnCeyPass(userId);
     await this.assertStatementUploaded(userId, dto.statementKey);
 
     const bank = (await this.getBanks()).find((b) => b.code === dto.bankCode);
@@ -349,6 +434,12 @@ export class BankAccountService {
         .forUpdate()
         .first();
       if (!row) throw new NotFoundException('Bank account not found');
+      if (row.ceypass_bank_account_id) {
+        throw new ConflictException({
+          code: 'ceypass_bank_managed',
+          message: 'Manage this account on CeyPass.',
+        });
+      }
 
       const inFlight = await trx('sell_order')
         .select('id')
@@ -398,13 +489,450 @@ export class BankAccountService {
     }
   }
 
+  // ---- Accounts on CeyPass ---------------------------------------------
+  //
+  // A member linked to CeyPass keeps their accounts there: they add them on
+  // CeyPass's own page (the statement goes to CeyPass, which reviews it), and
+  // `GET /bank-accounts` lists them live. We only keep a pointer to the one
+  // they chose for payouts: a row with the CeyPass account id, the CeyPay
+  // bank id it was registered as (CeyPay pays only to a registered account)
+  // and the last 4 digits. No full number, holder name or statement. The
+  // chosen row is the only active one; switching back to an account chosen
+  // before reuses its row, so it is registered with CeyPay once.
+
+  /** A member linked to CeyPass adds accounts there (409 ceypass_bank_required), not with a statement here. */
+  private async refuseWhenOnCeyPass(userId: string): Promise<void> {
+    if (!this.ceypass.isEnabled()) return;
+    const member = await this.userService.getUserOrThrow(userId);
+    if (member.ceypass_link_id) {
+      throw new ConflictException({
+        code: 'ceypass_bank_required',
+        message: 'Add your bank account on CeyPass.',
+      });
+    }
+  }
+
+  /** The member's CeyPass link, or 409 ceypass_required. */
+  private async linkOf(userId: string): Promise<string> {
+    const user = await this.userService.getUserOrThrow(userId);
+    const linkId = liveCeyPassLink(user);
+    if (!this.ceypass.isEnabled() || !linkId) {
+      throw ceypassRequired('Connect CeyPass first.');
+    }
+    return linkId;
+  }
+
+  /** The member's CeyPass link while CeyPass holds their accounts, else null. */
+  private async ceypassLinkOf(userId: string): Promise<string | null> {
+    if (!this.ceypass.isEnabled()) return null;
+    const user = await this.userService.getUserOrThrow(userId);
+    return liveCeyPassLink(user);
+  }
+
+  /**
+   * A one-time link (15 min) to CeyPass's Add a bank account page. CeyPass
+   * sends the member back to `APP_URL` + `returnTo` with `?bank=submitted` or
+   * `?bank=cancelled`; the account then shows in the list.
+   */
+  async createCeyPassSession(
+    userId: string,
+    returnTo: string,
+  ): Promise<{ url: string }> {
+    const linkId = await this.linkOf(userId);
+    const appUrl = process.env.APP_URL?.replace(/\/$/, '');
+    if (!appUrl) throw new ServiceUnavailableException('APP_URL is not set');
+    try {
+      return await this.ceypass.createBankAccountSession(
+        linkId,
+        `${appUrl}${safeReturnTo(returnTo)}`,
+      );
+    } catch (error) {
+      throw this.fromCeyPass(error);
+    }
+  }
+
+  private async ceypassAccounts(linkId: string): Promise<CeyPassBankAccount[]> {
+    try {
+      return await this.ceypass.listBankAccounts(linkId);
+    } catch (error) {
+      throw this.fromCeyPass(error);
+    }
+  }
+
+  /**
+   * The payout picker: the member's CeyPass accounts, read live, the one
+   * payouts go to first (`chosen`). Verified ones can be chosen; ones in
+   * review or rejected are shown, not selectable. With nothing chosen yet,
+   * CeyPass's default is chosen; when the chosen one was removed or is no
+   * longer verified on CeyPass, payouts move to the default and that item
+   * says so (`fellBack`).
+   */
+  async payoutPicker(
+    userId: string,
+    linkId: string,
+  ): Promise<PayoutPickerItem[]> {
+    const accounts = await this.ceypassAccounts(linkId);
+    const { chosenId, fellBack } = await this.ensureChosen(
+      userId,
+      linkId,
+      accounts,
+    );
+    const rank = (a: CeyPassBankAccount) =>
+      a.id === chosenId
+        ? 0
+        : a.status === 'VERIFIED'
+          ? 1
+          : a.status === 'PENDING_REVIEW'
+            ? 2
+            : 3;
+    return [...accounts]
+      .sort((a, b) => rank(a) - rank(b))
+      .map((a) => ({
+        id: a.id,
+        ceypassId: a.id,
+        bankCode: a.bankCode,
+        bankName: a.bankName,
+        accountNumber: maskAccountNumber(lastFour(a.accountNumberMasked)),
+        accountName: a.holderName,
+        status: a.status as BankAccountStatus,
+        rejectionReason: a.rejectionReason,
+        createdAt: a.createdAt ?? new Date(0).toISOString(),
+        reviewedAt: a.reviewedAt,
+        onCeyPass: true,
+        isDefault: a.isDefault,
+        chosen: a.id === chosenId,
+        selectable: a.status === 'VERIFIED',
+        fellBack: a.id === chosenId && fellBack,
+      }));
+  }
+
+  /** The member chose where payouts go: registered with CeyPay once, then the only active one. */
+  async chooseCeyPassAccount(
+    userId: string,
+    ceypassId: string,
+  ): Promise<PayoutPickerItem> {
+    const linkId = await this.linkOf(userId);
+    const accounts = await this.ceypassAccounts(linkId);
+    const account = accounts.find((a) => a.id === ceypassId);
+    if (!account) throw new NotFoundException('Bank account not found');
+    if (account.status !== 'VERIFIED') {
+      throw new ConflictException({
+        code: 'bank_account_not_verified',
+        message: 'CeyPass is still checking this account.',
+      });
+    }
+    await this.choose(userId, linkId, account);
+    const chosen = (await this.payoutPicker(userId, linkId)).find(
+      (a) => a.ceypassId === ceypassId,
+    );
+    if (!chosen) throw new NotFoundException('Bank account not found');
+    return chosen;
+  }
+
+  /**
+   * Keeps the chosen account usable (webhook `bank_account.updated`, every
+   * list, and before a sale). Gone from CeyPass or no longer verified: moves
+   * to CeyPass's default (else the first verified one) and tells the member;
+   * none left: nothing is chosen, and selling asks them to add one.
+   */
+  async syncFromCeyPass(userId: string, linkId: string): Promise<void> {
+    await this.ensureChosen(
+      userId,
+      linkId,
+      await this.ceypass.listBankAccounts(linkId),
+    );
+  }
+
+  private async ensureChosen(
+    userId: string,
+    linkId: string,
+    accounts: CeyPassBankAccount[],
+  ): Promise<{ chosenId: string | null; fellBack: boolean }> {
+    const active = await this.knex<BankAccountRow>('user_bank_account')
+      .where({ user_id: userId, is_active: true })
+      .whereNotNull('ceypass_bank_account_id')
+      .whereNotNull('ceypay_user_bank_id')
+      .where('status', BankAccountStatus.VERIFIED)
+      .first();
+    const byId = new Map(accounts.map((a) => [a.id, a]));
+    if (
+      active &&
+      byId.get(active.ceypass_bank_account_id!)?.status === 'VERIFIED'
+    ) {
+      return { chosenId: active.ceypass_bank_account_id, fellBack: false };
+    }
+    // Registering needs approved KYC (CeyPay's originator record)
+    if ((await this.liveKycStatus(userId)) !== KycStatus.APPROVED) {
+      return { chosenId: null, fellBack: false };
+    }
+    const candidates = accounts
+      .filter((a) => a.status === 'VERIFIED')
+      .sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+    for (const target of candidates) {
+      try {
+        await this.choose(userId, linkId, target);
+      } catch (error) {
+        // Not this member's account (holder name), or a sale on the old one
+        // is still in flight: leave it for now
+        if (error instanceof UnprocessableEntityException) continue;
+        if (error instanceof ConflictException) {
+          this.logger.warn(
+            `Payout account for ${userId} not moved to ${target.id}: ${errorMessage(error)}`,
+          );
+          return {
+            chosenId: active?.ceypass_bank_account_id ?? null,
+            fellBack: false,
+          };
+        }
+        throw error;
+      }
+      if (active) {
+        await this.telegramLogger.notifyUser(
+          userId,
+          `🏦 <b>Payout account changed</b>\n` +
+            `${escapeHtml(active.bank_name)} ${maskAccountNumber(active.account_number)} is no longer available on CeyPass, so sales now pay ` +
+            `${escapeHtml(target.bankName)} ${maskAccountNumber(lastFour(target.accountNumberMasked))}.`,
+        );
+      }
+      return { chosenId: target.id, fellBack: !!active };
+    }
+    if (active) await this.retireChosen(active);
+    return { chosenId: null, fellBack: false };
+  }
+
+  /**
+   * Make `account` the payout account: reuse its row when it was registered
+   * with CeyPay before, else register it (the full number read from CeyPass
+   * for that call only). One change at a time per member.
+   */
+  private async choose(
+    userId: string,
+    linkId: string,
+    account: CeyPassBankAccount,
+  ): Promise<BankAccountRow> {
+    const lock = `dca:bank-choose:${userId}`;
+    if (!(await this.redisService.setIfAbsent(lock, 60))) {
+      throw new ConflictException(
+        'Your payout account is being changed. Try again in a minute.',
+      );
+    }
+    try {
+      let row = await this.knex<BankAccountRow>('user_bank_account')
+        .where({ user_id: userId, ceypass_bank_account_id: account.id })
+        .orderByRaw('ceypay_user_bank_id IS NULL, created_at DESC')
+        .first();
+      if (!row?.ceypay_user_bank_id) {
+        await this.assertHolderIsMember(userId, account.holderName);
+        const userBankId = await this.registerCeyPassAccount(
+          userId,
+          linkId,
+          account,
+        );
+        const fields = {
+          bank_code: account.bankCode,
+          bank_name: account.bankName,
+          account_number: lastFour(account.accountNumberMasked),
+          // Read live from CeyPass whenever shown: not kept here
+          account_name: '',
+          status: BankAccountStatus.VERIFIED,
+          statement_key: null,
+          name_match_score: null,
+          ceypay_user_bank_id: userBankId,
+          rejection_reason: null,
+          reviewed_by: 'ceypass',
+          reviewed_at: this.knex.fn.now(),
+          approving_at: null,
+        };
+        [row] = row
+          ? await this.knex<BankAccountRow>('user_bank_account')
+              .where('id', row.id)
+              .update(fields)
+              .returning('*')
+          : await this.knex<BankAccountRow>('user_bank_account')
+              .insert({
+                ...fields,
+                user_id: userId,
+                ceypass_bank_account_id: account.id,
+                is_active: false,
+              })
+              .returning('*');
+      }
+      const chosen = row;
+      await this.knex.transaction(async (trx) => {
+        await trx('user').where('id', userId).forNoKeyUpdate().first();
+        // Every other active row, older ones reviewed here too: one current
+        // account per member (uq_user_bank_account_current)
+        const others = await trx<BankAccountRow>('user_bank_account')
+          .where({ user_id: userId, is_active: true })
+          .whereNot('id', chosen.id)
+          .pluck('id');
+        const inFlight = await trx('sell_order')
+          .whereIn('user_bank_account_id', others)
+          .whereIn('status', IN_FLIGHT_SELL_STATUSES)
+          .first<{ id: string } | undefined>('id');
+        if (inFlight) {
+          throw new ConflictException(
+            'A sale to your current payout account is in progress. Try again once it finishes.',
+          );
+        }
+        await trx('user_bank_account')
+          .whereIn('id', others)
+          .update({ is_active: false });
+        await trx('user_bank_account')
+          .where('id', chosen.id)
+          .update({ is_active: true, status: BankAccountStatus.VERIFIED });
+      });
+      return chosen;
+    } finally {
+      await this.redisService.del(lock);
+    }
+  }
+
+  /** Register a CeyPass account with CeyPay; its CeyPay bank id. */
+  private async registerCeyPassAccount(
+    userId: string,
+    linkId: string,
+    account: CeyPassBankAccount,
+  ): Promise<string> {
+    let detail: { bankCode: number; accountNumber: string };
+    try {
+      detail = await this.ceypass.getPayoutDetail(linkId, account.id);
+    } catch (error) {
+      throw this.fromCeyPass(error);
+    }
+    // Pay only the account the member picked: a mixed-up answer would send
+    // their rupees to someone else's number
+    if (
+      String(detail.bankCode) !== String(account.bankCode) ||
+      lastFour(detail.accountNumber) !== lastFour(account.accountNumberMasked)
+    ) {
+      await this.telegramLogger.logAlert(
+        'Bank account',
+        "CeyPass's payout detail doesn't match the account it lists, so it wasn't registered with CeyPay.",
+        {
+          level: 'stopped',
+          fields: [userField(userId), ['CeyPass account', account.id, 'code']],
+        },
+      );
+      throw new ConflictException(
+        "We couldn't check this bank account. Please contact support.",
+      );
+    }
+    const user = await this.knex('user').where('id', userId).first<{
+      id: string;
+      ceypay_user_id: string | null;
+    }>('id', 'ceypay_user_id');
+    const bank = await this.ceyPayBankFor(user, {
+      bankCode: account.bankCode,
+      accountNumber: detail.accountNumber,
+      accountName: account.holderName,
+    });
+    return bank.userBankId;
+  }
+
+  /** No verified account left on CeyPass: nothing is chosen (unless a sale on it is in flight). */
+  private async retireChosen(row: BankAccountRow): Promise<void> {
+    const inFlight = await this.knex('sell_order')
+      .where('user_bank_account_id', row.id)
+      .whereIn('status', IN_FLIGHT_SELL_STATUSES)
+      .first<{ id: string } | undefined>('id');
+    if (inFlight) {
+      this.logger.warn(
+        `Bank account ${row.id} is gone from CeyPass but stays for a sale in flight`,
+      );
+      return;
+    }
+    await this.knex('user_bank_account')
+      .where('id', row.id)
+      .update({ is_active: false });
+    this.logger.log(
+      `Bank account ${row.id} retired: no longer verified on CeyPass`,
+    );
+  }
+
+  /** Reads CeyPass again before a sale (at most every 10 s); the stored choice when it can't. */
+  async refreshPayoutAccount(userId: string): Promise<void> {
+    const linkId = await this.ceypassLinkOf(userId);
+    if (!linkId) return;
+    const due = await this.redisService.setIfAbsent(
+      `dca:ceypass-bank-sync:${userId}`,
+      CEYPASS_SYNC_EVERY_SECONDS,
+    );
+    if (!due) return;
+    try {
+      await this.syncFromCeyPass(userId, linkId);
+    } catch (error) {
+      this.logger.warn(
+        `CeyPass bank sync for ${userId} failed: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * The account's holder must be the person on this member's verified ID
+   * (CeyPass checks it against its own verified person; this is a second
+   * look before we pay out to it). 422 otherwise.
+   */
+  private async assertHolderIsMember(
+    userId: string,
+    holderName: string,
+  ): Promise<void> {
+    const user = await this.userService.getUserOrThrow(userId);
+    const kycName = await this.verifiedNameFor(user);
+    if (!kycName || !matchAccountName(holderName, kycName).isMatch) {
+      throw new UnprocessableEntityException({
+        code: 'holder_name_mismatch',
+        message:
+          "The name on this bank account doesn't match your verified ID, so it can't be used here.",
+      });
+    }
+  }
+
+  private async assertNoCurrentAccount(
+    db: Knex | Knex.Transaction,
+    userId: string,
+  ): Promise<void> {
+    const current = await db<BankAccountRow>('user_bank_account')
+      .where({ user_id: userId, is_active: true })
+      .whereIn('status', [
+        BankAccountStatus.PENDING_REVIEW,
+        BankAccountStatus.VERIFIED,
+      ])
+      .first();
+    if (current) {
+      throw new ConflictException(
+        'You already have a bank account in review or verified. Remove it before adding another.',
+      );
+    }
+  }
+
+  /** A CeyPass refusal as our answer: its 4xx means our setup or the member's consent. */
+  private fromCeyPass(error: unknown): Error {
+    if (error instanceof CeyPassApiError && error.status === 403) {
+      // Linked before bank accounts were asked for: connecting again asks
+      return new ConflictException({
+        code: 'ceypass_consent_required',
+        message: 'Allow Bitcoin Deepa to use your bank accounts on CeyPass.',
+      });
+    }
+    if (error instanceof CeyPassApiError && error.status === 404) {
+      return new NotFoundException('Bank account not found');
+    }
+    this.logger.error(`CeyPass bank call failed: ${errorMessage(error)}`);
+    return new ServiceUnavailableException(
+      'Bank accounts are unavailable right now. Try again in a minute.',
+    );
+  }
+
   // ---- Admin review ----------------------------------------------------
 
   async statementUrl(id: string): Promise<{ url: string }> {
     const row = await this.knex<BankAccountRow>('user_bank_account')
       .where('id', id)
       .first();
-    if (!row) throw new NotFoundException('Bank account not found');
+    if (!row?.statement_key) {
+      throw new NotFoundException('Bank account not found');
+    }
     return { url: await this.storage.presignDownload(row.statement_key) };
   }
 
@@ -431,13 +959,29 @@ export class BankAccountService {
    *    this approve's claim still holds.
    */
   async approve(id: string, reviewer: string): Promise<BankAccountRow> {
-    const { account, user, claimedAt } = await this.claimApproval(id);
+    const claim = await this.claimApproval(id);
+    return this.registerAndVerify(
+      claim,
+      reviewer,
+      claim.account.account_number,
+    );
+  }
 
-    let ceypayBank: CeyPayBankAccount;
+  /**
+   * The member's CeyPay bank account for this number and name: posts their
+   * originator record (Travel Rule; idempotent on our user id, and a re-post
+   * refreshes it), then reuses an account CeyPay already lists with the same
+   * bank, number and name (CeyPay doesn't dedupe), else adds it. The same
+   * number under another name is added anew: payouts go out under the
+   * approved name. 422 when the member's KYC can't give an originator
+   * record, 502 when CeyPay fails. `accountNumber` is the full number, used
+   * for these calls only.
+   */
+  private async ceyPayBankFor(
+    user: { id: string; ceypay_user_id: string | null },
+    account: { bankCode: number; accountNumber: string; accountName: string },
+  ): Promise<CeyPayBankAccount> {
     try {
-      // Posted on every approve, with the identity Didit verified: CeyPay keeps
-      // it as the member's originator record (Travel Rule), and a re-post
-      // refreshes it. Idempotent on our user id, so it's the same CeyPay user
       const posted = await this.originator.post(user.id);
       let ceypayUserId = user.ceypay_user_id;
       if (!ceypayUserId) {
@@ -462,28 +1006,24 @@ export class BankAccountService {
         );
       }
       const known = (listed as CeyPayBankAccount[]).filter((b) =>
-        sameAccount(b, account),
+        sameAccount(b, {
+          bank_code: account.bankCode,
+          account_number: account.accountNumber,
+        }),
       );
       const existing = known.find((b) =>
-        sameName(b.accountName, account.account_name),
+        sameName(b.accountName, account.accountName),
       );
       if (!existing && known.length > 0) {
         this.logger.warn(
-          `Bank account ${id}: CeyPay already has ${known.map((b) => b.userBankId).join(', ')} for this number under another name; adding it under the approved name`,
+          `Member ${user.id}: CeyPay already has ${known.map((b) => b.userBankId).join(', ')} for this number under another name; adding it under the approved name`,
         );
       }
-      ceypayBank =
+      return (
         existing ??
-        (await this.ceyPayService.addBankAccount(ceypayUserId, {
-          bankCode: account.bank_code,
-          accountNumber: account.account_number,
-          accountName: account.account_name,
-        }));
-    } catch (error) {
-      await this.releaseApprovalClaim(id, claimedAt);
-      this.logger.error(
-        `Registering bank account ${id} with CeyPay failed: ${errorMessage(error)}`,
+        (await this.ceyPayService.addBankAccount(ceypayUserId, account))
       );
+    } catch (error) {
       if (error instanceof OriginatorUnavailableError) {
         throw new UnprocessableEntityException(
           `Could not register the member with CeyPay: ${error.message}`,
@@ -493,7 +1033,40 @@ export class BankAccountService {
         `Could not register the account with CeyPay: ${errorMessage(error)}`,
       );
     }
+  }
 
+  /**
+   * Steps 2 and 3 of `approve`, for a claimed account: `accountNumber` is the
+   * full number (an account added on CeyPass keeps only the last 4 digits
+   * here, so it is read from CeyPass for this call).
+   */
+  private async registerAndVerify(
+    {
+      account,
+      user,
+      claimedAt,
+    }: Awaited<ReturnType<BankAccountService['claimApproval']>>,
+    reviewer: string,
+    accountNumber: string,
+  ): Promise<BankAccountRow> {
+    const id = account.id;
+    let ceypayBank: CeyPayBankAccount;
+    try {
+      ceypayBank = await this.ceyPayBankFor(user, {
+        bankCode: account.bank_code,
+        accountNumber,
+        accountName: account.account_name,
+      });
+    } catch (error) {
+      await this.releaseApprovalClaim(id, claimedAt);
+      this.logger.error(
+        `Registering bank account ${id} with CeyPay failed: ${errorMessage(error)}`,
+      );
+      throw error;
+    }
+
+    // KYC on CeyPass: read live with nothing held (never across a lock)
+    const liveKyc = await this.liveKycStatus(account.user_id);
     const outcome = await this.knex.transaction(async (trx) => {
       // FOR SHARE: holds off a KYC change until we commit, without blocking
       // inserts that reference the member (they only need FOR KEY SHARE)
@@ -501,8 +1074,9 @@ export class BankAccountService {
         .where('id', account.user_id)
         .forShare()
         .first<{ kyc_status: KycStatus }>();
-      if (current.kyc_status !== KycStatus.APPROVED) {
-        return { kycStatus: current.kyc_status } as const;
+      const kycStatus = liveKyc ?? current.kyc_status;
+      if (kycStatus !== KycStatus.APPROVED) {
+        return { kycStatus } as const;
       }
       const [updated] = await trx<BankAccountRow>('user_bank_account')
         .where({
@@ -586,12 +1160,28 @@ export class BankAccountService {
   private async lockPending(
     trx: Knex.Transaction,
     id: string,
+    source: 'admin' | 'ceypass' = 'admin',
   ): Promise<BankAccountRow> {
     const account = await trx<BankAccountRow>('user_bank_account')
-      .where({ id, is_active: true })
+      .where({ id })
       .forUpdate()
       .first();
     if (!account) throw new NotFoundException('Bank account not found');
+    // Replaced (the member removed it or chose another): nothing to review
+    if (!account.is_active) {
+      throw new ConflictException({
+        code: 'bank_account_inactive',
+        message: 'This bank account is no longer in use',
+      });
+    }
+    // CeyPass reviews the accounts added there; ours only the rest
+    if ((account.ceypass_bank_account_id !== null) !== (source === 'ceypass')) {
+      throw new ConflictException(
+        source === 'admin'
+          ? 'CeyPass reviews this bank account'
+          : 'This bank account is reviewed here',
+      );
+    }
     if (account.status !== BankAccountStatus.PENDING_REVIEW) {
       throw new ConflictException(
         `Bank account is not pending review (${account.status})`,
@@ -605,17 +1195,29 @@ export class BankAccountService {
    * member's KYC and claim the approval. Nothing remote happens inside, and
    * the member's `user` row is only read, not locked.
    */
-  private async claimApproval(id: string) {
+  private async claimApproval(
+    id: string,
+    source: 'admin' | 'ceypass' = 'admin',
+  ) {
+    // KYC on CeyPass: read live before the transaction (nothing held)
+    const owner = await this.knex('user_bank_account')
+      .where('id', id)
+      .first<{ user_id: string } | undefined>('user_id');
+    const liveKyc = owner ? await this.liveKycStatus(owner.user_id) : null;
     return this.knex.transaction(async (trx) => {
-      const account = await this.lockPending(trx, id);
+      const account = await this.lockPending(trx, id, source);
       const user = await trx('user').where('id', account.user_id).first<{
         id: string;
         ceypay_user_id: string | null;
         kyc_status: KycStatus;
       }>();
-      if (user.kyc_status !== KycStatus.APPROVED) {
+      const kycStatus =
+        account.user_id === owner?.user_id && liveKyc
+          ? liveKyc
+          : user.kyc_status;
+      if (kycStatus !== KycStatus.APPROVED) {
         throw new ConflictException(
-          `The member's KYC is no longer approved (${user.kyc_status})`,
+          `The member's KYC is no longer approved (${kycStatus})`,
         );
       }
       const [claimed] = await trx<BankAccountRow>('user_bank_account')

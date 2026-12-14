@@ -27,6 +27,8 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
     telegramLogger as never,
     lark as never,
     userConfig as never,
+    {} as never,
+    {} as never,
   );
   jest.spyOn(realUserService, 'getUserById').mockResolvedValue({
     id: 'u1',
@@ -161,6 +163,7 @@ describe('DiditController webhook', () => {
       expect(userService.updateKycStatus).toHaveBeenCalledWith('u1', {
         kyc_status: KycStatus.APPROVED,
         kyc_verified_at: expect.any(Date),
+        kyc_provider: 'didit',
         kyc_rejection_reason: null,
         kyc_full_name: 'Freja Nielsen',
       });

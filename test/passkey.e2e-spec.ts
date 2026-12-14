@@ -1,4 +1,6 @@
 import * as request from 'supertest';
+import { rekeyMember } from '../src/modules/user/rekey-members';
+import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import { createHash, randomUUID } from 'crypto';
 import {
   createTestApp,
@@ -813,6 +815,33 @@ describe('Passkeys (e2e)', () => {
         .concat(res.headers['set-cookie'] ?? [])
         .find((c) => c.startsWith('sid='))
         ?.split(';')[0];
+
+    it('keeps working across the re-key: same user handle, signs in as the account ID', async () => {
+      const handle = createHash('sha256')
+        .update(`bdb-user:${OTHER_USER}`)
+        .digest('base64url');
+      const before = await http()
+        .post('/passkey/register/options')
+        .set(await webSession(OTHER_USER))
+        .expect(200);
+      expect(before.body.user.id).toBe(handle);
+      const { key } = await register(await webSession(OTHER_USER));
+
+      await rekeyMember(ctx.knex, OTHER_USER, { execute: true });
+      const accountId = accountIdForTelegramId(OTHER_USER);
+      const { res } = await signIn(key);
+      expect(res.status).toBe(200);
+      // `telegram_id` is the member id under its old name
+      expect(res.body).toEqual({ user: { telegram_id: accountId } });
+      // A second passkey gets the same handle as the first
+      const unlocked = await webSession(accountId);
+      await unlock(unlocked, key);
+      const after = await http()
+        .post('/passkey/register/options')
+        .set(unlocked)
+        .expect(200);
+      expect(after.body.user.id).toBe(handle);
+    });
 
     it("starts an unlocked web session for the passkey's owner", async () => {
       const { key } = await register(await webSession(OTHER_USER));

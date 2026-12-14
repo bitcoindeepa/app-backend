@@ -7,72 +7,172 @@ import {
   Param,
   Patch,
   Query,
-  UsePipes,
-  ValidationPipe,
+  Put,
+  GoneException,
+  BadRequestException,
   HttpException,
   HttpStatus,
+  ConflictException,
+  ServiceUnavailableException,
+  HttpCode,
+  Logger,
 } from '@nestjs/common';
-import { UserService } from './user.service';
-import { telegramIdOf } from './member-id';
+import { UserService, type User } from './user.service';
+import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
+import { CeyPassApiError } from '../ceypass/ceypass-api.service';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
+import { telegramIdOfMember } from './member-id';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
-import { UpdateProfileDto } from './dto/update-profile.dto';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
+import { CheckoutDetailsDto } from './dto/checkout-details.dto';
+import { KycInitiateDto } from './dto/kyc-initiate.dto';
+import { MemberContactService } from '../ceypass/member-contact.service';
 import { SetAvatarDto } from './dto/set-avatar.dto';
+import { TelegramQuestionDto } from './dto/telegram-question.dto';
 import { ClaimUsernameDto, UsernameQueryDto } from './dto/claim-username.dto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
-import { DiditService } from '../didit/didit.service';
 import { KycStatus } from './enums/kyc-status.enum';
+import { TelegramLinkHintService } from './telegram-link-hint.service';
+import type { RequestWithUser } from '../auth/conditional-auth.guard';
 
 @Controller('user')
 export class UserController {
+  private readonly logger = new Logger(UserController.name);
+
   constructor(
     private readonly userService: UserService,
     private readonly telegramLoggerService: TelegramLoggerService,
-    private readonly diditService: DiditService,
+    private readonly ceypassKyc: CeyPassKycService,
+    private readonly memberContact: MemberContactService,
+    private readonly telegramLinkHint: TelegramLinkHintService,
   ) {}
 
-  // Basic registration (id, first_name, last_name) happens automatically
-  // on Telegram login (see AuthController) — this completes the profile
-  // with the details Telegram doesn't provide.
+  /**
+   * The old profile form. Name, email and address live in CeyPass now, and
+   * the phone is asked for at checkout (PUT /user/checkout-details), so this
+   * saves nothing: 410 for older apps.
+   */
   @Post()
   @UseGuards(ConditionalAuthGuard)
-  @UsePipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-      transformOptions: { enableImplicitConversion: true },
-    }),
-  )
-  async updateProfile(
-    @CurrentUser() user: JwtPayload,
-    @Body() updateProfileDto: UpdateProfileDto,
-  ) {
-    await this.userService.getUserOrThrow(user.id);
+  updateProfile(): never {
+    throw new GoneException({
+      code: 'profile_managed_by_ceypass',
+      message:
+        'Your details are managed in CeyPass. Bitcoin Deepa asks for anything else at checkout.',
+    });
+  }
 
-    return this.telegramLoggerService.trackAction(
-      '🪪 Profile completed',
-      user,
-      async () => {
-        await this.userService.updateProfileDetails(user.id, updateProfileDto);
-        return { success: true };
-      },
-    );
+  /**
+   * The checkout step: a PayHere checkout answered 409
+   * `checkout_details_required` with `missing`; the app asks for the phone
+   * and/or address, saves them here, then tries the checkout again. Returns
+   * what is still missing (`email` = confirm it on CeyPass).
+   */
+  @Put('checkout-details')
+  @UseGuards(ConditionalAuthGuard)
+  async saveCheckoutDetails(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: CheckoutDetailsDto,
+  ) {
+    if (!body.address !== !body.city) {
+      throw new BadRequestException('Give the address and city together');
+    }
+    await this.userService.getUserOrThrow(user.id);
+    await this.userService.saveCheckoutDetails(user.id, body);
+    const member = await this.userService.getUserOrThrow(user.id);
+    const contact = await this.memberContact.contactFor(member);
+    return { missing: contact.missing };
   }
 
   @Get('me')
+  @AllowWithoutCeyPass()
   @UseGuards(ConditionalAuthGuard)
   async getMe(@CurrentUser() user: JwtPayload) {
     const currentUser = await this.userService.getUserOrThrow(user.id);
+    // Internal (a retired member can't sign in anyway)
+    const profile: Partial<User> = { ...currentUser };
+    if (this.ceypassKyc.isEnabled()) {
+      // KYC is CeyPass's: same fields, read live (never the stored copies).
+      // The profile loads even while CeyPass can't be read (the app needs
+      // it to show anything): then the KYC fields are null, never old ones
+      const kyc = await this.ceypassKyc.kycFor(currentUser).catch(() => null);
+      Object.assign(profile, {
+        kyc_status: kyc?.status ?? null,
+        kyc_verified_at: kyc?.verified_at ?? null,
+        kyc_rejection_reason: kyc?.rejection_reason ?? null,
+        kyc_full_name: kyc?.full_name ?? null,
+        kyc_session_id: null,
+        kyc_provider: 'ceypass',
+      });
+    }
+    delete profile.retired_at;
+    delete profile.retired_into;
+    // The web "Link your Telegram wallet" step's launch ended on a Telegram
+    // account linked to another CeyPass account (see TelegramLinkHintService)
+    const telegramLink = await this.telegramLinkHint
+      .hintFor(currentUser)
+      .catch(() => null);
 
     return {
-      ...currentUser,
-      // Rows the previous release wrote have no telegram_id until the next
-      // login: derive it, so null only ever means "joined without Telegram"
-      telegram_id: currentUser.telegram_id ?? telegramIdOf(currentUser.id),
-      is_profile_complete: this.userService.isProfileComplete(currentUser),
+      ...profile,
+      // Rows from before the column have none until the next login: an
+      // old-shape id is the Telegram ID, so null only means "no Telegram"
+      telegram_id: telegramIdOfMember(currentUser),
+      // 'pending': ask whether they also use Telegram (POST
+      // /user/telegram-question answers it); never asked once they have it
+      telegram_question:
+        currentUser.telegram_question === 'pending' &&
+        !telegramIdOfMember(currentUser)
+          ? 'pending'
+          : null,
+      telegram_link: telegramLink,
+      // Kept for older apps: there is no profile form any more (CeyPass
+      // holds the details; the checkout asks for anything missing)
+      is_profile_complete: true,
     };
+  }
+
+  /**
+   * The answer to "do you also use Telegram?" (asked of members who joined
+   * with Sign in with CeyPass). Either answer clears the question. Returns
+   * the profile like GET /user/me.
+   */
+  @Post('telegram-question')
+  @UseGuards(ConditionalAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async answerTelegramQuestion(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: TelegramQuestionDto,
+  ) {
+    await this.userService.getUserOrThrow(user.id);
+    await this.userService.answerTelegramQuestion(user.id);
+    this.logger.log(
+      `Member ${user.id} answered the Telegram question: ${body.answer}`,
+    );
+    return this.getMe(user);
+  }
+
+  /**
+   * Web only: a one-time Mini App start param for the "Link your Telegram
+   * wallet" step (30 min). The launch it opens tells this member when their
+   * Telegram account is linked to another CeyPass account (`telegram_link`
+   * in GET /user/me). `start_param` is null once the member has Telegram.
+   */
+  @Post('telegram-link-ticket')
+  @UseGuards(ConditionalAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async telegramLinkTicket(@CurrentUser() user: RequestWithUser['user']) {
+    if (user.sessionKind !== 'web') {
+      throw new BadRequestException({
+        code: 'web_only',
+        message: 'Only on the web.',
+      });
+    }
+    if (!this.telegramLinkHint.isEnabled()) return { start_param: null };
+    const member = await this.userService.getUserOrThrow(user.id);
+    return { start_param: await this.telegramLinkHint.startParamFor(member) };
   }
 
   /** Save the user's avatar seed (the app draws the picture). Returns the profile like GET /user/me. */
@@ -107,93 +207,95 @@ export class UserController {
 
   @Get('exists/:telegramId')
   async checkUserExists(@Param('telegramId') telegramId: string) {
-    const exists = await this.userService.userExists(telegramId);
+    const exists = await this.userService.telegramMemberExists(telegramId);
     return { registered: exists };
   }
 
+  /**
+   * Start (or resume) identity verification: only on CeyPass. Bitcoin
+   * Deepa's own Didit start is off: while CeyPass isn't set up this answers
+   * 410 `kyc_moved_to_ceypass`.
+   */
   @Post('kyc/initiate')
   @UseGuards(ConditionalAuthGuard)
-  async initiateKyc(@CurrentUser() user: JwtPayload) {
-    const currentStatus = this.userService.toKycStatus(
-      await this.userService.getUserOrThrow(user.id),
-    );
-    if (currentStatus.status === KycStatus.APPROVED) {
+  async initiateKyc(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: KycInitiateDto,
+  ) {
+    const member = await this.userService.getUserOrThrow(user.id);
+    if (!this.ceypassKyc.isEnabled()) {
+      throw new GoneException({
+        code: 'kyc_moved_to_ceypass',
+        message: 'Identity verification runs on CeyPass.',
+      });
+    }
+    return this.initiateCeyPassKyc(user, member, body?.returnTo);
+  }
+
+  /** `{ status, verified_at, rejection_reason, session_id, url }`, read live from CeyPass */
+  @Get('kyc/status')
+  @UseGuards(ConditionalAuthGuard)
+  async getKycStatus(@CurrentUser() user: JwtPayload) {
+    // CeyPass's session link is the member's only, never kept here
+    return {
+      ...(await this.userService.getKycStatus(user.id)),
+      session_id: null,
+      url: null,
+    };
+  }
+
+  /**
+   * KYC through CeyPass: the member must have connected CeyPass (409
+   * ceypass_required: the app sends them to Connect CeyPass). Resumes their
+   * unfinished CeyPass session, else starts one.
+   */
+  private async initiateCeyPassKyc(
+    user: JwtPayload,
+    member: User,
+    returnTo?: string,
+  ) {
+    const linkId = liveCeyPassLink(member);
+    if (!linkId) {
+      throw new ConflictException({
+        code: 'ceypass_required',
+        message: 'Connect CeyPass to verify your identity.',
+      });
+    }
+    const kyc = await this.ceypassKyc.kycFor(member).catch(() => null);
+    if (kyc?.status === KycStatus.APPROVED) {
       throw new HttpException('KYC already verified', HttpStatus.BAD_REQUEST);
     }
-
-    if (currentStatus.status === KycStatus.IN_REVIEW) {
+    if (kyc?.status === KycStatus.IN_REVIEW) {
       throw new HttpException(
         'KYC verification is under review',
         HttpStatus.BAD_REQUEST,
       );
     }
-
-    // IN_PROGRESS can get stuck if Didit's final webhook never arrives. Resume
-    // the existing session if Didit says it is still open; otherwise start a
-    // new one instead of blocking the user forever.
-    if (
-      currentStatus.status === KycStatus.IN_PROGRESS &&
-      currentStatus.session_id
-    ) {
-      const existing = await this.diditService
-        .getSession(currentStatus.session_id)
-        .catch(() => null);
-      if (
-        existing?.url &&
-        (existing.status === 'Not Started' || existing.status === 'In Progress')
-      ) {
-        return { session_id: currentStatus.session_id, url: existing.url };
-      }
-
-      // Didit already finished this session but its webhook never reached
-      // us. Record the result; a new session would throw away a passed (or
-      // pending) verification, and Didit's retried webhook for the old
-      // session would no longer find the user.
-      if (existing?.status === 'Approved' || existing?.status === 'In Review') {
-        await this.userService.applyDiditResult(user.id, currentStatus.status, {
-          status: existing.status,
-          verifiedName: existing.verifiedName,
-          session_id: currentStatus.session_id,
-        });
-        throw new HttpException(
-          existing.status === 'Approved'
-            ? 'KYC already verified'
-            : 'KYC verification is under review',
-          HttpStatus.BAD_REQUEST,
-        );
-      }
-    }
-
     return this.telegramLoggerService.trackAction(
-      '🪪 KYC started',
+      '🪪 KYC started (CeyPass)',
       user,
       async () => {
-        const session = await this.diditService.createVerificationSession(
-          user.id,
-        );
-        await this.userService.updateKycSessionId(user.id, session.session_id);
-        return { session_id: session.session_id, url: session.url };
+        try {
+          return await this.ceypassKyc.start(linkId, returnTo);
+        } catch (error) {
+          if (
+            error instanceof CeyPassApiError &&
+            error.status === 403 &&
+            error.code === 'insufficient_scope'
+          ) {
+            // Linked before KYC was asked for: connecting again asks for it
+            throw new ConflictException({
+              code: 'ceypass_consent_required',
+              message:
+                'Allow Bitcoin Deepa on CeyPass to verify your identity.',
+            });
+          }
+          throw new ServiceUnavailableException({
+            code: 'ceypass_unavailable',
+            message: 'Verification is not available right now. Try again soon.',
+          });
+        }
       },
     );
-  }
-
-  @Get('kyc/status')
-  @UseGuards(ConditionalAuthGuard)
-  async getKycStatus(@CurrentUser() user: JwtPayload) {
-    const status = await this.userService.getKycStatus(user.id);
-
-    let url: string | null = null;
-
-    if (status.session_id) {
-      const session = await this.diditService
-        .getSession(status.session_id)
-        .catch(() => null);
-      url = session?.url ?? null;
-    }
-
-    return {
-      ...status,
-      url,
-    };
   }
 }

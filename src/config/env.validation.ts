@@ -270,28 +270,14 @@ class EnvironmentVariables {
   @Validate(NotNoneInProduction)
   APP_COOKIE_SAME_SITE?: string;
 
-  // Log In with Telegram (OIDC redirect flow). Client ID = the bot ID,
-  // secret from BotFather > Login Widget. Redirect URI defaults to
-  // BASE_URL + /auth/telegram/callback and must be registered there.
-  @ValidateIf(presentOrProduction('TELEGRAM_OIDC_CLIENT_ID'))
+  // Bot ID, only for the legacy POST /auth/telegram-oidc (7-day JWT) until
+  // LEGACY_JWT_ISSUE=false. The web Telegram login (redirect flow) was
+  // removed, so TELEGRAM_OIDC_CLIENT_SECRET / _REDIRECT_URI / _SCOPE are no
+  // longer read.
+  @ValidateIf(whenSet('TELEGRAM_OIDC_CLIENT_ID'))
   @IsString()
   @Matches(/^\d+$/)
   TELEGRAM_OIDC_CLIENT_ID?: string;
-
-  @ValidateIf(presentOrProduction('TELEGRAM_OIDC_CLIENT_ID'))
-  @IsString()
-  @IsNotEmpty()
-  TELEGRAM_OIDC_CLIENT_SECRET?: string;
-
-  @IsOptional()
-  @IsUrl({ require_tld: false, require_protocol: true })
-  TELEGRAM_OIDC_REDIRECT_URI?: string;
-
-  // Defaults to 'openid profile' (profile carries the numeric id we link on)
-  @IsOptional()
-  @IsString()
-  @Matches(/(^| )profile( |$)/)
-  TELEGRAM_OIDC_SCOPE?: string;
 
   // Sign in with CeyPass (the shared Ceylon Cash account). Off until
   // CEYPASS_CLIENT_ID is set: the app's client ID from CeyPass (a public
@@ -315,6 +301,26 @@ class EnvironmentVariables {
   @IsString()
   @Matches(/(^| )openid( |$)/)
   CEYPASS_SCOPE?: string;
+
+  // CeyPass server API key (ak_live_<id>.sk_live_<secret>). With
+  // CEYPASS_CLIENT_ID it turns on the Mini App's CeyPass check at launch
+  @ValidateIf(whenSet('CEYPASS_API_KEY'))
+  @Matches(/^ak_[A-Za-z0-9_]+\.sk_[A-Za-z0-9_-]+$/, {
+    message: 'CEYPASS_API_KEY must look like ak_live_<id>.sk_live_<secret>',
+  })
+  CEYPASS_API_KEY?: string;
+
+  // CeyPass webhook signing secret (the app's webhook in CeyPass, URL
+  // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current.
+  // Required in production once the API key is set (else every event is 401)
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      !!env.CEYPASS_WEBHOOK_SECRET ||
+      (isProduction(env) && !!env.CEYPASS_API_KEY),
+  )
+  @IsString()
+  @MinLength(16)
+  CEYPASS_WEBHOOK_SECRET?: string;
 
   // Express "trust proxy": hops in front of us (Railway's edge), so req.ip is
   // the real client for the login rate limits. A number of hops, or a
