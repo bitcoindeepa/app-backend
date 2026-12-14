@@ -198,12 +198,18 @@ export class CeyPassSwitchoverService {
     return db<User>('user').where('id', id).whereNull('retired_at').first();
   }
 
-  /** No rows anywhere, no finished KYC, and a bot balance of exactly 0 */
-  async isEmpty(memberId: string): Promise<boolean> {
+  /**
+   * No rows anywhere, no finished KYC, and a bot balance of exactly 0.
+   * `balanceTimeoutMs`: a shorter wait for the bot (a timeout = not empty)
+   */
+  async isEmpty(memberId: string, balanceTimeoutMs?: number): Promise<boolean> {
     const member = await this.member(this.knex, memberId);
     if (!member || (await this.holdsData(this.knex, member))) return false;
     try {
-      const balance = await this.bitcoinDeepa.getUserBalance(memberId);
+      const balance = await this.bitcoinDeepa.getUserBalance(
+        memberId,
+        balanceTimeoutMs,
+      );
       // Unreadable = not empty: never retire someone who might hold sats
       return balance.success === true && Number(balance.balance) === 0;
     } catch (error) {

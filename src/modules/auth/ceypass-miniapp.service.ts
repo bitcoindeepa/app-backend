@@ -10,6 +10,8 @@ import { TelegramLoggerService } from '../telegram-logger/telegram-logger.servic
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 import { telegramIdOfMember } from '../user/member-id';
 
+/** How long the launch waits for the bot balance behind `can_switch` */
+export const CAN_SWITCH_BALANCE_TIMEOUT_MS = 2000;
 /**
  * Where the member is with CeyPass after a Mini App launch, for the app:
  * - off: CeyPass isn't set up here (show nothing)
@@ -172,7 +174,12 @@ export class CeyPassMiniAppService {
       code: 'ceypass_in_use',
       reason: 'other_telegram',
       telegram_username: owner?.tg_username || null,
-      can_switch: await this.switchover.isEmpty(userId),
+      // Only decides whether to offer a link: don't hold the launch for a
+      // slow bot (a timeout = not empty = no link)
+      can_switch: await this.switchover.isEmpty(
+        userId,
+        CAN_SWITCH_BALANCE_TIMEOUT_MS,
+      ),
     };
   }
 }

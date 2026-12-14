@@ -10,6 +10,7 @@ import {
   USER,
 } from './support/test-app';
 import { signedInitData } from './support/init-data';
+import { CAN_SWITCH_BALANCE_TIMEOUT_MS } from '../src/modules/auth/ceypass-miniapp.service';
 import { hashToken } from '../src/modules/auth/session.service';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
@@ -578,6 +579,11 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         telegram_username: 'kasun',
         can_switch: true,
       });
+      // The launch waits for the balance only briefly
+      expect(ctx.bitcoinDeepa.getUserBalance).toHaveBeenLastCalledWith(
+        expect.any(String),
+        CAN_SWITCH_BALANCE_TIMEOUT_MS,
+      );
       // Nothing moved
       expect((await member(USER)).ceypass_link_id).toBe(LINK);
       expect(await member(OTHER_USER)).toMatchObject({
