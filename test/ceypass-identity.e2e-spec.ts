@@ -516,27 +516,27 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
   });
 
   describe('"already in use" by a member with Telegram (two Telegram accounts, one CeyPass)', () => {
-    /** USER (@kasun) holds the link; OTHER_USER opens the Mini App */
-    const kasunHoldsTheLink = () =>
+    /** USER (@first_account) holds the link; OTHER_USER opens the Mini App */
+    const firstAccountHoldsTheLink = () =>
       ctx
         .knex('user')
         .where({ id: USER })
-        .update({ ceypass_link_id: LINK, tg_username: 'kasun' });
+        .update({ ceypass_link_id: LINK, tg_username: 'first_account' });
     const otherLaunch = async () => {
       answers.push(signedIn());
       return (await launch(signedInitData(OTHER_USER))).ceypass;
     };
 
     it('this Telegram account, holding nothing, becomes a wallet of the member: signed in as them', async () => {
-      await kasunHoldsTheLink();
+      await firstAccountHoldsTheLink();
       answers.push(signedIn());
-      // Telegram says this account is @kasun_work: the wallet's name
+      // Telegram says this account is @second_account: the wallet's name
       const res = await launch(
         signedInitData(OTHER_USER, {
           user: JSON.stringify({
             id: Number(OTHER_USER),
-            first_name: 'Kasun',
-            username: 'kasun_work',
+            first_name: 'Member',
+            username: 'second_account',
           }),
         }),
       );
@@ -557,7 +557,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         .whereNull('closed_at')
         .orderBy('created_at');
       expect(wallets).toMatchObject([
-        { kind: 'telegram', telegram_id: OTHER_USER, label: '@kasun_work' },
+        { kind: 'telegram', telegram_id: OTHER_USER, label: '@second_account' },
       ]);
       // The session works with that wallet, which the bot names by its
       // Telegram account's account ID
@@ -568,7 +568,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(me.body.wallet).toEqual({
         id: wallets[0].id,
         kind: 'telegram',
-        label: '@kasun_work',
+        label: '@second_account',
       });
       ctx.p2pBot.request.mockResolvedValue({ status: 200, body: {} });
       await http()
@@ -590,7 +590,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('a Telegram account nobody has yet becomes a wallet of the member at once', async () => {
-      await kasunHoldsTheLink();
+      await firstAccountHoldsTheLink();
       answers.push(signedIn());
       const res = await launch(signedInitData(NEW_TG));
       expect(res.user.telegram_id).toBe(USER);
@@ -612,7 +612,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('names the Telegram account it is used with when this one holds sats', async () => {
-      await kasunHoldsTheLink();
+      await firstAccountHoldsTheLink();
       ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
         success: true,
         balance: 5,
@@ -622,7 +622,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         status: 'conflict',
         code: 'ceypass_in_use',
         reason: 'other_telegram',
-        telegram_username: 'kasun',
+        telegram_username: 'first_account',
         can_switch: false,
       });
       // The launch waits for the balance only briefly
@@ -639,7 +639,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('no switch when this one holds sats, data, a finished KYC, or its balance is unreadable', async () => {
-      await kasunHoldsTheLink();
+      await firstAccountHoldsTheLink();
       const noSwitch = expect.objectContaining({
         reason: 'other_telegram',
         can_switch: false,
@@ -672,7 +672,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('a started but unfinished KYC is not data: still attached', async () => {
-      await kasunHoldsTheLink();
+      await firstAccountHoldsTheLink();
       await ctx
         .knex('user')
         .where({ id: OTHER_USER })
