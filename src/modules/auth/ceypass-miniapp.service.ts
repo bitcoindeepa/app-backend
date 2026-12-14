@@ -8,6 +8,7 @@ import {
 import { ceypassScopes } from './ceypass-oidc.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
+import { telegramIdOfMember } from '../user/member-id';
 
 /**
  * Where the member is with CeyPass after a Mini App launch, for the app:
@@ -20,10 +21,30 @@ import { CeyPassSwitchoverService } from './ceypass-switchover.service';
  */
 export type CeyPassMiniAppState =
   | { status: 'off' | 'connected' | 'connect_required' | 'unavailable' }
+  | CeyPassConflict;
+
+/**
+ * `ceypass_in_use`: CeyPass says this Telegram account is a CeyPass account
+ * another member already uses. `reason` says which kind, for the app's words:
+ * - other_telegram: that member has Telegram too (one person, two Telegram
+ *   accounts). `telegram_username` is theirs (no @, null when they have
+ *   none): only someone signed in to that same CeyPass account gets here.
+ *   `can_switch`: this member holds nothing, so offering to connect a
+ *   different CeyPass account loses nothing.
+ * - web_account: that member joined on the web, and both hold data, so they
+ *   weren't joined (support does it)
+ * `ceypass_other_account`: this member is linked to another CeyPass account.
+ */
+export type CeyPassConflict =
   | {
       status: 'conflict';
-      code: 'ceypass_in_use' | 'ceypass_other_account';
-    };
+      code: 'ceypass_in_use';
+      reason: 'other_telegram';
+      telegram_username: string | null;
+      can_switch: boolean;
+    }
+  | { status: 'conflict'; code: 'ceypass_in_use'; reason: 'web_account' }
+  | { status: 'conflict'; code: 'ceypass_other_account' };
 
 /**
  * CeyPass's answer to the Mini App's initData (`POST /v1/auth/telegram`):
@@ -127,9 +148,31 @@ export class CeyPassMiniAppService {
     this.logger.warn(
       `CeyPass link ${signIn.linkId} not saved for ${userId}: ${linked}`,
     );
+    if (linked !== 'in_use') {
+      return { status: 'conflict', code: 'ceypass_other_account' };
+    }
+    return this.inUse(userId, signIn.linkId);
+  }
+
+  /** Which kind of "already in use", with only what the app's words need */
+  private async inUse(
+    userId: string,
+    linkId: string,
+  ): Promise<CeyPassConflict> {
+    const owner = await this.userService.getUserByCeyPassLink(linkId);
+    if (owner && !telegramIdOfMember(owner)) {
+      return {
+        status: 'conflict',
+        code: 'ceypass_in_use',
+        reason: 'web_account',
+      };
+    }
     return {
       status: 'conflict',
-      code: linked === 'in_use' ? 'ceypass_in_use' : 'ceypass_other_account',
+      code: 'ceypass_in_use',
+      reason: 'other_telegram',
+      telegram_username: owner?.tg_username || null,
+      can_switch: await this.switchover.isEmpty(userId),
     };
   }
 }
