@@ -5,6 +5,7 @@ import { BitcoinDeepaService } from '../bitcoindeepa/bitcoindeepa.service';
 import { telegramIdOfMember } from '../user/member-id';
 import type { User } from '../user/user.service';
 import { errorMessage } from '../../common/error-message';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
 
 /**
  * What a switchover did:
@@ -78,7 +79,8 @@ export class CeyPassSwitchoverService {
       .whereNull('retired_at')
       .first();
     const tg = t ? telegramIdOfMember(t) : null;
-    if (!t || !w || !tg || t.ceypass_link_id || w.id === t.id) {
+    // T may hold a dead link (needs_reconnect): it is replaced like none
+    if (!t || !w || !tg || liveCeyPassLink(t) || w.id === t.id) {
       return { kind: 'not_applicable' };
     }
     // The link's owner has Telegram too: two Telegram people, not one
@@ -111,7 +113,7 @@ export class CeyPassSwitchoverService {
         lw &&
         !lt.retired_at &&
         !lw.retired_at &&
-        !lt.ceypass_link_id &&
+        !liveCeyPassLink(lt) &&
         lw.ceypass_link_id === linkId &&
         telegramIdOfMember(lt) === tg &&
         !telegramIdOfMember(lw);
@@ -127,7 +129,9 @@ export class CeyPassSwitchoverService {
           retired_at: now,
           retired_into: t.id,
         });
-        await trx('user').where('id', t.id).update({ ceypass_link_id: linkId });
+        await trx('user')
+          .where('id', t.id)
+          .update({ ceypass_link_id: linkId, ceypass_state: null });
       } else {
         await trx('user')
           .where('id', t.id)

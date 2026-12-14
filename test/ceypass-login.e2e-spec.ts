@@ -319,6 +319,60 @@ describe('Sign in with CeyPass (e2e)', () => {
     );
   });
 
+  it('a member who must connect again after a revoke can only use the CeyPass account they had', async () => {
+    const OLD_LINK = 'lnk_OldOldOldOldOldOl';
+    process.env.CEYPASS_API_KEY =
+      'ak_live_0123456789abcdef.sk_live_test-secret';
+    const token = ctx.tokenFor(USER);
+    await ctx.knex('user_session').update({ kind: 'web' });
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_link_id: OLD_LINK, ceypass_state: 'needs_reconnect' });
+    let reason = 'revoked';
+    const tokenFetch = mockCeyPass(idToken());
+    const fallback = tokenFetch.getMockImplementation()!;
+    tokenFetch.mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith(`${CEYPASS}/v1/user/status`)) {
+        expect(url).toContain(OLD_LINK);
+        return new Response(
+          JSON.stringify({ link_id: OLD_LINK, active: false, reason }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return fallback(input, init);
+    });
+
+    // Another CeyPass account (LINK): refused, nothing changes
+    const refused = await signIn({ cookie: `sid=${token}`, connect: true });
+    expect(refused.back.headers.location).toBe(
+      `${APP}/dashboard?ceypass_error=ceypass_reconnect_same_account`,
+    );
+    expect(
+      await ctx
+        .knex('user')
+        .where({ id: USER })
+        .first('ceypass_link_id', 'ceypass_state'),
+    ).toEqual({ ceypass_link_id: OLD_LINK, ceypass_state: 'needs_reconnect' });
+    expect(
+      await ctx.knex('user').where({ ceypass_link_id: LINK }).first(),
+    ).toBeUndefined();
+
+    // Once the old account is deleted, any account works
+    reason = 'deleted';
+    const allowed = await signIn({ cookie: `sid=${token}`, connect: true });
+    expect(allowed.back.headers.location).toBe(
+      `${APP}/dashboard?ceypass=connected`,
+    );
+    expect(
+      await ctx
+        .knex('user')
+        .where({ id: USER })
+        .first('ceypass_link_id', 'ceypass_state'),
+    ).toEqual({ ceypass_link_id: LINK, ceypass_state: null });
+  });
+
   it('connects from the Mini App through a one-time link opened in its webview', async () => {
     const auth = { Authorization: `Bearer ${ctx.tokenFor(USER)}` };
     const connect = await http()

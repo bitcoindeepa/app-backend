@@ -19,8 +19,10 @@ import { CeyPassKycService } from './ceypass-kyc.service';
  * its secret as CEYPASS_WEBHOOK_SECRET). Events say what changed, never the
  * values: on `kyc.updated` we drop our short cache of their KYC (read live), on
  * `bank_account.updated` their bank accounts (handler registered by the bank
- * account module, CeyPassEventsService). Other events are acknowledged and
- * ignored. A failed read answers 503 so
+ * account module, CeyPassEventsService), on `consent.revoked`,
+ * `user.deleted`, `user.suspended` and `user.restored` their account status
+ * (CeyPassAccountService). Other events, and events for a link that is no
+ * member's, are acknowledged and ignored. A failed read answers 503 so
  * CeyPass retries.
  */
 @Controller('ceypass')
