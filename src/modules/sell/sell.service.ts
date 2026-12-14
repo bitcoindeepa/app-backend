@@ -25,7 +25,7 @@ import {
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
-import { botUserOf } from '../member-wallet/member-wallet';
+import { botUserOf, walletRequired } from '../member-wallet/member-wallet';
 import { RedisService } from '../redis/redis.service';
 import {
   BitcoinDeepaService,
@@ -444,7 +444,15 @@ export class SellService {
     };
   }
 
-  async quote(userId: string, sats: number): Promise<SellOrderView> {
+  /**
+   * `walletId`: the wallet the sale collects from (the request's; undefined:
+   * the member's primary wallet)
+   */
+  async quote(
+    userId: string,
+    sats: number,
+    walletId?: string,
+  ): Promise<SellOrderView> {
     if (sats < SellService.minSats()) {
       throw new BadRequestException(
         `Minimum sale is ${SellService.minSats()} sats`,
@@ -460,11 +468,13 @@ export class SellService {
     const account = await this.bankAccounts.getVerifiedAccount(userId);
     if (!account) throw new BadRequestException('No verified bank account');
 
-    // The sale collects from the member's primary wallet (the only one today)
-    const walletId = await this.memberWallets.primaryWalletIdFor(userId);
+    // The sale collects from that wallet, only ever one of the member's
     const wallet = walletId
-      ? await this.memberWallets.walletById(walletId)
-      : undefined;
+      ? await this.memberWallets.openWalletOf(userId, walletId)
+      : await this.memberWallets
+          .primaryWalletIdFor(userId)
+          .then((id) => (id ? this.memberWallets.walletById(id) : undefined));
+    if (walletId && !wallet) throw walletRequired();
     const balance = await this.bitcoinDeepa.getUserBalance(
       wallet ? botUserOf(wallet) : userId,
     );
@@ -504,7 +514,7 @@ export class SellService {
       const [inserted] = await trx<SellOrderRow>('sell_order')
         .insert({
           user_id: userId,
-          wallet_id: walletId,
+          wallet_id: wallet?.id ?? null,
           user_bank_account_id: account.id,
           status: SellStatus.QUOTED,
           sats: String(sats),
@@ -756,7 +766,11 @@ export class SellService {
       await this.syncCollect(order);
       throw new GoneException('The time to pay has passed. Nothing was sold.');
     }
-    await this.p2p.approveCollect(userId, order.bot_collect_id);
+    // From the wallet the sale collects from (the order's, not the selected)
+    await this.p2p.approveCollect(
+      await this.botUserOfOrder(order),
+      order.bot_collect_id,
+    );
     // Not getOrder: its read throttle could skip the sync the user waits for
     await this.syncCollect(await this.findOrder(userId, id));
     return toSellOrderView(await this.findOrder(userId, id));
@@ -907,6 +921,9 @@ export class SellService {
     if (!collected) return;
     await this.redisService.del(
       CacheKeys.transaction.dcaSummary(order.user_id),
+    );
+    await this.redisService.delByPattern(
+      CacheKeys.transaction.dcaSummaryWallets(order.user_id),
     );
     await this.sendPayout(collected);
   }

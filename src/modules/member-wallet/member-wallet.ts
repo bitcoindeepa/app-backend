@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import {
   accountIdForTelegramId,
   isAppAccountId,
@@ -15,8 +16,12 @@ import {
  * into or collect from (`wallet_id`); a null `wallet_id` (rows written by an
  * earlier release) means the member's primary wallet.
  *
- * Today every member has exactly one wallet, the one the backend always used
- * (their `user.id`), so `botUserOf` gives back the same name as before.
+ * Which wallet a request works with is the session's (`user_session.wallet_id`):
+ * a Mini App session's is the Telegram account it was opened from (fixed); a
+ * web session's is the one chosen in the switcher, else the most recently
+ * used Telegram wallet, else the web wallet, else none (`wallet_required`).
+ * Bot calls name that wallet (`botUserOf`); new plans, buys and sales record
+ * it. KYC, bank accounts and limits stay the member's.
  */
 export type MemberWalletKind = 'telegram' | 'web';
 
@@ -29,6 +34,73 @@ export interface MemberWallet {
   label: string | null;
   created_at: Date;
   closed_at: Date | null;
+  last_used_at?: Date | null;
+}
+
+/** The wallet a request works with (RequestWithUser.user.wallet) */
+export interface SelectedWallet {
+  id: string;
+  kind: MemberWalletKind;
+  /** For the switcher: "@username" / "Telegram" / "Web wallet" */
+  label: string;
+  /** How the bot names it (X-BDB-User, balance, history) */
+  botUserId: string;
+}
+
+/** A wallet as the app sees it (GET /wallets, GET /user/me) */
+export interface WalletView {
+  id: string;
+  kind: MemberWalletKind;
+  label: string;
+}
+
+export const walletView = (
+  wallet: Pick<SelectedWallet, 'id' | 'kind' | 'label'>,
+): WalletView => ({ id: wallet.id, kind: wallet.kind, label: wallet.label });
+
+export const WEB_WALLET_LABEL = 'Web wallet';
+
+/** The switcher's name for a wallet */
+export function walletLabel(
+  wallet: Pick<MemberWallet, 'kind' | 'label'>,
+): string {
+  if (wallet.kind === 'web') return WEB_WALLET_LABEL;
+  return wallet.label || 'Telegram';
+}
+
+/** A Telegram wallet's stored label: its @username when it has one */
+export const telegramWalletLabel = (
+  tgUsername: string | null | undefined,
+): string | null => {
+  const name = tgUsername?.trim().replace(/^@/, '');
+  return name ? `@${name}` : null;
+};
+
+/**
+ * The request's wallet (`user.wallet`): undefined when not resolved (the
+ * ENABLE_AUTH=false mock user, or a legacy JWT for an unknown member: the
+ * caller uses `user.id` as before); 409 `wallet_required` when the member
+ * has none yet (a web member who hasn't set one up: Link Telegram, or Use a
+ * web wallet). Money actions call it before anything else.
+ */
+export function requireWallet(user: {
+  wallet?: SelectedWallet | null;
+}): SelectedWallet | undefined {
+  if (user.wallet === null) throw walletRequired();
+  return user.wallet;
+}
+
+/** How the bot names the request's wallet (`user.id` when unresolved) */
+export const requestBotUser = (user: {
+  id: string;
+  wallet?: SelectedWallet | null;
+}): string => requireWallet(user)?.botUserId ?? user.id;
+
+export function walletRequired(): ConflictException {
+  return new ConflictException({
+    code: 'wallet_required',
+    message: 'Set up your wallet first: link Telegram, or use a web wallet.',
+  });
 }
 
 /** The wallet columns `botUserOf` reads (also from a join) */

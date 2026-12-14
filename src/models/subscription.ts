@@ -39,6 +39,8 @@ export interface SubscriptionDetails {
   package_id: string;
   is_active: boolean;
   payment_processor: PaymentProcessor;
+  /** The wallet the plan is bound to (member_wallet.id); null for old rows */
+  wallet_id: string | null;
   created_at?: Date;
   updated_at?: Date;
   subscription_start_date: Date;

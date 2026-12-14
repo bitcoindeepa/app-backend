@@ -31,6 +31,24 @@ export function ceypassScopes(): string[] {
     .split(/\s+/)
     .filter(Boolean);
 }
+
+/**
+ * CEYPASS_TELEGRAM_SCOPE=on (default off): the sign-in also asks for the
+ * person's linked Telegram accounts (scope `telegram`, CeyPass-Mono
+ * rr/telegram-scope), so a web sign-up can take over a Telegram wallet they
+ * already have (CeyPassSwitchoverService.attachLinkedTelegrams). Only the
+ * browser sign-in asks: CeyPass doesn't offer it on the Mini App's consent.
+ */
+export const isTelegramScopeOn = (): boolean =>
+  process.env.CEYPASS_TELEGRAM_SCOPE === 'on';
+
+/** The browser sign-in's scopes: ceypassScopes, plus `telegram` when on */
+export function ceypassWebScopes(): string[] {
+  const scopes = ceypassScopes();
+  return isTelegramScopeOn() && !scopes.includes('telegram')
+    ? [...scopes, 'telegram']
+    : scopes;
+}
 const TOKEN_TIMEOUT_MS = 10_000;
 const JWKS_TTL_MS = 10 * 60 * 1000;
 /** CeyPass's per-app id for a person (`lnk_` + base64url) */
@@ -263,7 +281,7 @@ export class CeyPassOidcService {
     url.searchParams.set('client_id', this.clientId as string);
     url.searchParams.set('redirect_uri', this.redirectUri() as string);
     url.searchParams.set('response_type', 'code');
-    url.searchParams.set('scope', ceypassScopes().join(' '));
+    url.searchParams.set('scope', ceypassWebScopes().join(' '));
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');

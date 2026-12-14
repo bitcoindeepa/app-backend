@@ -72,6 +72,11 @@ export interface CeyPassUser {
   email: string | null;
   /** The name they asked to be called (scope profile) */
   name: string | null;
+  /**
+   * Scope telegram: the Telegram accounts they verified on CeyPass, oldest
+   * first (username may be out of date). Undefined without the scope.
+   */
+  telegram?: { id: string; username: string | null }[];
 }
 
 export type CeyPassBankStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
@@ -190,6 +195,9 @@ export class CeyPassApiService {
       linkId: String(body.link_id),
       email: textOrNull(body.email),
       name: textOrNull(body.name),
+      ...(Array.isArray(body.telegram)
+        ? { telegram: telegramAccounts(body.telegram) }
+        : {}),
     };
   }
 
@@ -539,4 +547,25 @@ function signInResult(body: Json): CeyPassSignIn {
       : [],
     consentToken: String(body.consent_token),
   };
+}
+
+/** `telegram` of GET /v1/user: well-formed Telegram IDs only */
+function telegramAccounts(
+  list: unknown[],
+): { id: string; username: string | null }[] {
+  const out: { id: string; username: string | null }[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const { id, username } = item as Record<string, unknown>;
+    const tg = typeof id === 'number' ? String(id) : id;
+    if (typeof tg !== 'string' || !/^[1-9][0-9]{0,15}$/.test(tg)) continue;
+    out.push({
+      id: tg,
+      username:
+        typeof username === 'string' && username.trim()
+          ? username.trim()
+          : null,
+    });
+  }
+  return out;
 }

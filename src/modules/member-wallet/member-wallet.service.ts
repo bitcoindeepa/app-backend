@@ -1,12 +1,25 @@
 import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
-import type { MemberIds } from '../user/member-id';
+import {
+  isAppAccountId,
+  telegramIdOfMember,
+  type MemberIds,
+} from '../user/member-id';
 import {
   botUserOf,
-  primaryWalletKey,
+  walletLabel,
   type MemberWallet,
+  type SelectedWallet,
 } from './member-wallet';
+
+/** What a request says about its session, to pick its wallet */
+export interface WalletSession {
+  id: string;
+  sessionKind?: string;
+  /** user_session.wallet_id (real sessions only) */
+  walletId?: string | null;
+}
 
 /** Reads and keeps `member_wallet` (member-wallet.ts) */
 @Injectable()
@@ -33,38 +46,132 @@ export class MemberWalletService {
     return this.db(trx)<MemberWallet>('member_wallet').where('id', id).first();
   }
 
+  /** One of this member's open wallets (never another member's) */
+  async openWalletOf(
+    userId: string,
+    walletId: string,
+    trx?: Knex.Transaction,
+  ): Promise<MemberWallet | undefined> {
+    if (!UUID.test(walletId)) return undefined;
+    return this.db(trx)<MemberWallet>('member_wallet')
+      .where({ id: walletId, user_id: userId })
+      .whereNull('closed_at')
+      .first();
+  }
+
+  /** The open wallet of this Telegram account, whoever holds it */
+  async telegramWallet(
+    telegramId: string,
+    trx?: Knex.Transaction,
+  ): Promise<MemberWallet | undefined> {
+    return this.db(trx)<MemberWallet>('member_wallet')
+      .where('telegram_id', telegramId)
+      .whereNull('closed_at')
+      .first();
+  }
+
   /** How the bot names this wallet */
   botUserIdOf(wallet: MemberWallet): string {
     return botUserOf(wallet);
   }
 
+  /** For the request (`user.wallet`) */
+  selected(wallet: MemberWallet): SelectedWallet {
+    return {
+      id: wallet.id,
+      kind: wallet.kind,
+      label: walletLabel(wallet),
+      botUserId: botUserOf(wallet),
+    };
+  }
+
+  /**
+   * The wallet a request works with:
+   * - the session's (`wallet_id`), when it is still one of the member's open
+   *   wallets;
+   * - else, on the web, the default (defaultWalletOf), or null: none yet
+   *   (money actions answer 409 wallet_required);
+   * - else (a Mini App session from before wallet_id, a legacy JWT) the
+   *   member's primary wallet, as before.
+   * Undefined for an unknown member (the caller uses user.id, as before).
+   */
+  async selectedFor(
+    session: WalletSession,
+  ): Promise<SelectedWallet | null | undefined> {
+    const member = await this.knexService
+      .knex<MemberIds>('user')
+      .where('id', session.id)
+      .first('id', 'telegram_id');
+    if (!member) return undefined;
+    if (session.walletId) {
+      const chosen = await this.openWalletOf(member.id, session.walletId);
+      if (chosen) return this.selected(chosen);
+    }
+    if (session.sessionKind === 'web') {
+      const wallet = await this.defaultWalletOf(member);
+      return wallet ? this.selected(wallet) : null;
+    }
+    const primary = await this.primaryWalletOf(member);
+    return primary ? this.selected(primary) : undefined;
+  }
+
+  /**
+   * The web's wallet when the member hasn't chosen one: their most recently
+   * used Telegram wallet (opened in the Mini App), else their web wallet,
+   * else none. Never creates a web wallet (only POST /wallets/web does).
+   */
+  async defaultWalletOf(
+    member: MemberIds,
+    trx?: Knex.Transaction,
+  ): Promise<MemberWallet | undefined> {
+    const wallets = await this.walletsOf(member.id, trx);
+    const telegram = wallets
+      .filter((w) => w.kind === 'telegram')
+      .sort(
+        (a, b) =>
+          time(b.last_used_at) - time(a.last_used_at) ||
+          time(b.created_at) - time(a.created_at),
+      );
+    if (telegram[0]) return telegram[0];
+    const web = wallets.find((w) => w.kind === 'web');
+    if (web) return web;
+    // A Telegram member from before member_wallet: theirs is made here
+    return telegramIdOfMember(member)
+      ? this.primaryWalletOf(member, trx)
+      : undefined;
+  }
+
   /**
    * The wallet the backend has always used for this member (named by their
-   * `user.id`), created if they have none yet. Undefined when it can't be
-   * theirs (another live member's Telegram wallet, or a member with no
-   * Telegram and no app account ID): callers then leave `wallet_id` null,
-   * which means the member's own wallet, as before.
+   * `user.id`): a web member's app wallet when they have one, else their
+   * Telegram wallet, created here if missing (every Telegram member has a
+   * bot wallet from /init). A web wallet is never created here: only POST
+   * /wallets/web makes one (no wallet is ever made silently). Undefined
+   * when there is none (or it is another live member's): callers then leave
+   * `wallet_id` null, which means the member's own wallet, as before.
    */
   async primaryWalletOf(
     member: MemberIds,
     trx?: Knex.Transaction,
   ): Promise<MemberWallet | undefined> {
-    const key = primaryWalletKey(member);
-    if (!key) return undefined;
     const db = this.db(trx);
+    if (isAppAccountId(member.id)) {
+      const web = await db<MemberWallet>('member_wallet')
+        .where({ user_id: member.id, app_account_id: member.id })
+        .whereNull('closed_at')
+        .first();
+      if (web) return web;
+    }
+    const tg = telegramIdOfMember(member);
+    if (!tg) return undefined;
     const find = () =>
-      key.kind === 'web'
-        ? db<MemberWallet>('member_wallet')
-            .where({ user_id: member.id, app_account_id: key.app_account_id })
-            .whereNull('closed_at')
-            .first()
-        : db<MemberWallet>('member_wallet')
-            .where({ user_id: member.id, telegram_id: key.telegram_id })
-            .whereNull('closed_at')
-            .first();
+      db<MemberWallet>('member_wallet')
+        .where({ user_id: member.id, telegram_id: tg })
+        .whereNull('closed_at')
+        .first();
     const found = await find();
     if (found) return found;
-    await this.ensure(member.id, key, db);
+    await this.insertTelegram(member.id, tg, null, db);
     return find();
   }
 
@@ -85,28 +192,87 @@ export class MemberWalletService {
   }
 
   /**
-   * Adds the member's wallet if it isn't there (idempotent; a wallet already
-   * open for this Telegram ID or account ID is left alone)
+   * Gives the member the wallet of this Telegram account (idempotent), and
+   * refreshes its label. Undefined when another member holds it open: never
+   * taken from them here (the caller retires that member first).
    */
-  private async ensure(
+  async attachTelegram(
     userId: string,
-    key: NonNullable<ReturnType<typeof primaryWalletKey>>,
+    telegramId: string,
+    label: string | null,
+    trx?: Knex.Transaction,
+  ): Promise<MemberWallet | undefined> {
+    const db = this.db(trx);
+    await this.insertTelegram(userId, telegramId, label, db);
+    const wallet = await this.telegramWallet(telegramId, trx);
+    if (!wallet || wallet.user_id !== userId) return undefined;
+    if (label && wallet.label !== label) {
+      await db('member_wallet').where('id', wallet.id).update({ label });
+      wallet.label = label;
+    }
+    return wallet;
+  }
+
+  /** Adds the member's web wallet row for this app account ID (idempotent) */
+  async addWeb(
+    userId: string,
+    appAccountId: string,
+    trx?: Knex.Transaction,
+  ): Promise<MemberWallet | undefined> {
+    const db = this.db(trx);
+    await db.raw(
+      `INSERT INTO member_wallet (user_id, kind, app_account_id)
+       VALUES (?, 'web', ?)
+       ON CONFLICT (app_account_id) DO NOTHING`,
+      [userId, appAccountId],
+    );
+    return db<MemberWallet>('member_wallet')
+      .where({ user_id: userId, app_account_id: appAccountId })
+      .whereNull('closed_at')
+      .first();
+  }
+
+  /** Whether this app account ID is an open web wallet of ours */
+  async isWebWallet(appAccountId: string): Promise<boolean> {
+    const row = await this.knexService
+      .knex('member_wallet')
+      .where({ app_account_id: appAccountId })
+      .whereNull('closed_at')
+      .first<{ id: string } | undefined>('id');
+    return !!row;
+  }
+
+  /** The member's open web wallet, if any */
+  async webWalletOf(
+    userId: string,
+    trx?: Knex.Transaction,
+  ): Promise<MemberWallet | undefined> {
+    return this.db(trx)<MemberWallet>('member_wallet')
+      .where({ user_id: userId, kind: 'web' })
+      .whereNull('closed_at')
+      .orderBy('created_at')
+      .first();
+  }
+
+  /** Opened in the Mini App just now: the web's default follows it */
+  async touch(walletId: string): Promise<void> {
+    await this.knexService
+      .knex('member_wallet')
+      .where('id', walletId)
+      .update({ last_used_at: new Date() });
+  }
+
+  private async insertTelegram(
+    userId: string,
+    telegramId: string,
+    label: string | null,
     db: Knex,
   ): Promise<void> {
-    if (key.kind === 'web') {
-      await db.raw(
-        `INSERT INTO member_wallet (user_id, kind, app_account_id)
-         VALUES (?, 'web', ?)
-         ON CONFLICT (app_account_id) DO NOTHING`,
-        [userId, key.app_account_id],
-      );
-      return;
-    }
     await db.raw(
-      `INSERT INTO member_wallet (user_id, kind, telegram_id)
-       VALUES (?, 'telegram', ?)
+      `INSERT INTO member_wallet (user_id, kind, telegram_id, label)
+       VALUES (?, 'telegram', ?, ?)
        ON CONFLICT (telegram_id) WHERE closed_at IS NULL DO NOTHING`,
-      [userId, key.telegram_id],
+      [userId, telegramId, label],
     );
   }
 
@@ -123,3 +289,8 @@ export class MemberWalletService {
       .update({ closed_at: trx.fn.now() });
   }
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const time = (value: Date | string | null | undefined): number =>
+  value ? new Date(value).getTime() : 0;

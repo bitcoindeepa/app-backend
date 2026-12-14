@@ -18,7 +18,10 @@ import {
 import { Response } from 'express';
 import { TransactionService, isNoPaymentId } from './transaction.service';
 import { PayHereNotificationDto } from './dto/payhere-notification.dto';
-import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
+import {
+  ConditionalAuthGuard,
+  type RequestWithUser,
+} from '../auth/conditional-auth.guard';
 import { AdminKeyGuard } from '../auth/admin-key.guard';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
@@ -234,15 +237,26 @@ export class TransactionController {
   @UseGuards(ConditionalAuthGuard)
   @AllowWithoutCeyPass()
   async getBotTransactionHistory(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
   ) {
     const limitNum = parseIntParam(limit, 100, 1, 250);
     const offsetNum = parseIntParam(offset, 0, 0, Number.MAX_SAFE_INTEGER);
 
+    // The request's wallet; none yet (a web member who hasn't set one up)
+    // has no history
+    if (user.wallet === null) {
+      return {
+        success: true,
+        count: 0,
+        limit: limitNum,
+        offset: offsetNum,
+        transactions: [],
+      };
+    }
     const history = await this.bitcoinDeepaService.getUserTransactions(
-      user.id,
+      user.wallet?.botUserId ?? user.id,
       limitNum,
       offsetNum,
     );
@@ -266,7 +280,8 @@ export class TransactionController {
   @Get('dca-summary')
   @UseGuards(ConditionalAuthGuard)
   @AllowWithoutCeyPass()
-  async getDCASummary(@CurrentUser() user: JwtPayload) {
-    return this.transactionService.getDCASummaryForUser(user.id);
+  async getDCASummary(@CurrentUser() user: RequestWithUser['user']) {
+    // The request's wallet only (null: none yet, no balance to read)
+    return this.transactionService.getDCASummaryForUser(user.id, user.wallet);
   }
 }

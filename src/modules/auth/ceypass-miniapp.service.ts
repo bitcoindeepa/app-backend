@@ -38,7 +38,9 @@ export type CeyPassMiniAppState =
  * `ceypass_in_use`: CeyPass says this Telegram account is a CeyPass account
  * another member already uses. `reason` says which kind, for the app's words:
  * - other_telegram: that member has Telegram too (one person, two Telegram
- *   accounts). `telegram_username` is theirs (no @, null when they have
+ *   accounts), and this member holds data, so this Telegram account couldn't
+ *   simply become one of their wallets (attachTelegramWallet).
+ *   `telegram_username` is theirs (no @, null when they have
  *   none): only someone signed in to that same CeyPass account gets here.
  *   `can_switch`: this member holds nothing, so offering to connect a
  *   different CeyPass account loses nothing.
@@ -79,6 +81,9 @@ export type CeyPassMiniAppResult = CeyPassMiniAppState & {
   /** A switchover moved this Telegram account to another member: sign in as them */
   switchedTo?: string;
 };
+
+const ATTACHED_DM =
+  "A Telegram account linked to your CeyPass account was added to Bitcoin Deepa as another wallet. If this wasn't you, contact support.";
 
 const CONNECTED_DM =
   "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.";
@@ -209,6 +214,20 @@ export class CeyPassMiniAppService {
         return switched.kind === 'moved_to_web'
           ? { status: 'connected', switchedTo: switched.memberId }
           : { status: 'connected' };
+      }
+      // The link's member has another Telegram account: one person, several
+      // Telegram accounts. This one (holding nothing) becomes their wallet
+      const attached = await this.switchover
+        .attachTelegramWallet(userId, signIn.linkId)
+        .catch((error: unknown) => {
+          this.logger.error(
+            `Telegram wallet attach for ${userId} failed: ${describe(error)}`,
+          );
+          return null;
+        });
+      if (attached) {
+        void this.telegramLogger.notifyUser(attached.memberId, ATTACHED_DM);
+        return { status: 'connected', switchedTo: attached.memberId };
       }
     }
     this.logger.warn(

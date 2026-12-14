@@ -19,6 +19,8 @@ import { JwtPayload } from './auth.service';
 import { looksLikeSessionToken, SessionService } from './session.service';
 import { appOrigins, readCookie, sessionCookieName } from './cookies';
 import { errorMessage } from '../../common/error-message';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import type { SelectedWallet } from '../member-wallet/member-wallet';
 
 export interface RequestWithUser extends Request {
   /** sessionKind 'legacy' = a pre-session 7-day JWT (SessionRequiredGuard) */
@@ -31,6 +33,14 @@ export interface RequestWithUser extends Request {
     ceypassLinked?: boolean;
     /** Real sessions and legacy JWTs (see SessionUser.ceypassOnHold) */
     ceypassOnHold?: boolean;
+    /** Real sessions only (see SessionUser.walletId) */
+    walletId?: string | null;
+    /**
+     * The wallet this request works with (MemberWalletService.selectedFor):
+     * null = none yet (money actions: 409 wallet_required, requireWallet);
+     * undefined = not resolved (mock user, unknown member: user.id as before)
+     */
+    wallet?: SelectedWallet | null;
   };
 }
 
@@ -53,6 +63,7 @@ export class ConditionalAuthGuard implements CanActivate {
     private readonly jwtService: JwtService,
     private readonly sessions: SessionService,
     private readonly reflector: Reflector,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -76,6 +87,7 @@ export class ConditionalAuthGuard implements CanActivate {
 
     request.user = await this.authenticate(request);
     this.checkCeyPassRequired(context, request.user);
+    request.user.wallet = await this.memberWallets.selectedFor(request.user);
     return true;
   }
 

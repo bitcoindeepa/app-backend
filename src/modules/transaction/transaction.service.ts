@@ -27,6 +27,8 @@ import {
 } from '../bitcoin-price/bitcoin-price.service';
 import { RedisService } from '../redis/redis.service';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import type { SelectedWallet } from '../member-wallet/member-wallet';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
   BitcoinDeepaService,
@@ -278,6 +280,7 @@ export class TransactionService {
     private readonly telegramLoggerService: TelegramLoggerService,
     private readonly bitcoinDeepaService: BitcoinDeepaService,
     private readonly payHereService: PayHereService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   /**
@@ -2191,11 +2194,23 @@ export class TransactionService {
     };
   }
 
-  async getDCASummaryForUser(user_id: string): Promise<DcaSummary> {
-    const key = CacheKeys.transaction.dcaSummary(user_id);
+  /**
+   * `wallet`: the request's (member-wallet.ts). Its bot balance and the
+   * purchases paid into it (records without a wallet are the member's
+   * primary wallet's); null = none yet (nothing bought, no balance read);
+   * undefined = the whole member, as before.
+   */
+  async getDCASummaryForUser(
+    user_id: string,
+    wallet?: SelectedWallet | null,
+  ): Promise<DcaSummary> {
+    const key = CacheKeys.transaction.dcaSummary(
+      user_id,
+      wallet === null ? 'none' : wallet?.botUserId,
+    );
     const cached = await this.redisService.get<DcaSummary>(key);
     if (cached) return cached;
-    const summary = await this.computeDcaSummary(user_id);
+    const summary = await this.computeDcaSummary(user_id, wallet);
     // Short on purpose: the wallet balance and savings pots change in the bot
     // (deposits, pot moves) without telling us, so a refresh should show them
     // within seconds. This only absorbs bursts of requests (one bot call per
@@ -2206,13 +2221,28 @@ export class TransactionService {
     return summary;
   }
 
-  private async computeDcaSummary(user_id: string): Promise<DcaSummary> {
+  private async computeDcaSummary(
+    user_id: string,
+    wallet?: SelectedWallet | null,
+  ): Promise<DcaSummary> {
+    const primaryId =
+      wallet && (await this.memberWallets.primaryWalletIdFor(user_id));
     // Subscription charges and one-time buys alike
-    const transactions: Transaction[] = await this.knexService
-      .knex<Transaction>('transaction')
-      .where('user_id', user_id)
-      .whereNotNull('satoshis_purchased')
-      .where('status', 'SUCCESS');
+    let transactions: Transaction[] = [];
+    if (wallet !== null) {
+      const query = this.knexService
+        .knex<Transaction>('transaction')
+        .where('user_id', user_id)
+        .whereNotNull('satoshis_purchased')
+        .where('status', 'SUCCESS');
+      transactions = await (wallet
+        ? query.where((w) => {
+            void w.where('wallet_id', wallet.id);
+            // Records without a wallet are the primary wallet's
+            if (primaryId === wallet.id) void w.orWhereNull('wallet_id');
+          })
+        : query);
+    }
 
     let totalSatoshis = toMoney(0);
     // "Invested" excludes fees so Current Value vs Invested shows market
@@ -2244,7 +2274,9 @@ export class TransactionService {
         ? totalBtcCost.div(totalSatoshis.div(SATOSHIS_PER_BTC))
         : toMoney(0);
 
-    const market = await this.fetchBalanceAndMarket(user_id);
+    const market = await this.fetchBalanceAndMarket(
+      wallet === null ? null : (wallet?.botUserId ?? user_id),
+    );
 
     return {
       dca: {
@@ -2272,7 +2304,8 @@ export class TransactionService {
 
   /** Wallet balance (BitcoinDeepa) + BTC price and 24h change. Never throws. */
   private async fetchBalanceAndMarket(
-    user_id: string,
+    /** How the bot names the wallet; null: none yet (no balance) */
+    user_id: string | null,
   ): Promise<Omit<DcaSummary, 'dca' | 'currency'>> {
     let total_balance = 0;
     let botLkr = '0.00';
@@ -2280,7 +2313,7 @@ export class TransactionService {
     let spendable_balance = 0;
     let pot_balance = 0;
     let pots: UserBalancePot[] = [];
-    if (this.bitcoinDeepaService.isConfigured()) {
+    if (user_id !== null && this.bitcoinDeepaService.isConfigured()) {
       const balance = await this.bitcoinDeepaService.getUserBalance(user_id);
       if (balance.success) {
         total_balance = balance.balance ?? 0;
@@ -2331,6 +2364,9 @@ export class TransactionService {
   async invalidateUserCaches(user_id: string): Promise<void> {
     await this.redisService.del(CacheKeys.transaction.latest(user_id));
     await this.redisService.del(CacheKeys.transaction.dcaSummary(user_id));
+    await this.redisService.delByPattern(
+      CacheKeys.transaction.dcaSummaryWallets(user_id),
+    );
     await this.redisService.del(CacheKeys.user.subscription(user_id));
     await this.redisService.delByPattern(
       CacheKeys.patterns.userTransactionLists(user_id),

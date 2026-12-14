@@ -36,6 +36,7 @@ import { TelegramLoggerService } from '../telegram-logger/telegram-logger.servic
 import { KycStatus } from './enums/kyc-status.enum';
 import { TelegramLinkHintService } from './telegram-link-hint.service';
 import type { RequestWithUser } from '../auth/conditional-auth.guard';
+import { walletView } from '../member-wallet/member-wallet';
 
 @Controller('user')
 export class UserController {
@@ -89,7 +90,7 @@ export class UserController {
   @Get('me')
   @AllowWithoutCeyPass()
   @UseGuards(ConditionalAuthGuard)
-  async getMe(@CurrentUser() user: JwtPayload) {
+  async getMe(@CurrentUser() user: RequestWithUser['user']) {
     const currentUser = await this.userService.getUserOrThrow(user.id);
     // Internal (a retired member can't sign in anyway)
     const profile: Partial<User> = { ...currentUser };
@@ -128,6 +129,12 @@ export class UserController {
           ? 'pending'
           : null,
       telegram_link: telegramLink,
+      // 'none': a web member without a wallet yet: the app shows "Set up
+      // your wallet" (Link Telegram, or Use a web wallet) and money actions
+      // answer 409 wallet_required. `wallet`: the one this session works
+      // with (the Mini App's Telegram account, or the web's selection)
+      wallet_status: user.wallet === null ? 'none' : 'ready',
+      wallet: user.wallet ? walletView(user.wallet) : null,
       // Kept for older apps: there is no profile form any more (CeyPass
       // holds the details; the checkout asks for anything missing)
       is_profile_complete: true,

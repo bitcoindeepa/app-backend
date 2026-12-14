@@ -88,6 +88,8 @@ export class BuyService {
   async createPayHereLink(
     userId: string,
     amountLkr: number,
+    /** The wallet it pays into (the request's; undefined: the primary) */
+    walletId?: string,
   ): Promise<{ link: string; order_id: string }> {
     this.payHereService.checkoutUrls(); // 503 before storing an order nobody can pay
     const min = buyLimits.minLkr();
@@ -112,7 +114,9 @@ export class BuyService {
       await trx('buy_order').insert({
         order_id: orderId,
         user_id: userId,
-        wallet_id: await this.memberWallets.primaryWalletIdFor(userId, trx),
+        wallet_id:
+          walletId ??
+          (await this.memberWallets.primaryWalletIdFor(userId, trx)),
         package_id: null,
         kind: 'ONE_TIME',
         amount: amountLkr,

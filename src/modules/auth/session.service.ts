@@ -42,6 +42,12 @@ export interface SessionUser extends JwtPayload {
   ceypassLinked: boolean;
   /** CeyPass suspended their account (`ceypass_state` on_hold): 403 `account_on_hold` */
   ceypassOnHold: boolean;
+  /**
+   * The session's wallet (`user_session.wallet_id`): fixed for the Mini App,
+   * the switcher's choice on the web (null: the default). The guard turns it
+   * into `user.wallet` (MemberWalletService.selectedFor).
+   */
+  walletId: string | null;
 }
 
 /** How long an unlocked web session may move money before unlocking again */
@@ -83,6 +89,7 @@ interface SessionRow {
   has_passkey: boolean;
   ceypass_link_id: string | null;
   ceypass_state: string | null;
+  wallet_id: string | null;
 }
 
 export const hashToken = (token: string): Buffer =>
@@ -112,6 +119,8 @@ export class SessionService {
     userId: string,
     kind: SessionKind,
     meta: { userAgent?: string; ip?: string } = {},
+    /** The Mini App's wallet (the Telegram account it was opened from) */
+    walletId: string | null = null,
   ): Promise<CreatedSession> {
     const policy = SESSION_POLICY[kind];
     const token = randomBytes(32).toString('base64url');
@@ -129,6 +138,7 @@ export class SessionService {
         absolute_expires_at: absoluteExpiresAt,
         user_agent: meta.userAgent?.slice(0, 512) ?? null,
         ip: meta.ip?.slice(0, 64) ?? null,
+        wallet_id: walletId,
       })
       .returning<{ id: string }[]>('id');
     return { token, sessionId: row.id, idleExpiresAt, absoluteExpiresAt };
@@ -161,6 +171,7 @@ export class SessionService {
         'u.ceypass_link_id',
         'u.ceypass_state',
         's.unlocked_at',
+        's.wallet_id',
         this.knex.raw(
           'exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey',
         ),
@@ -202,7 +213,15 @@ export class SessionService {
       ceypassLinked:
         !!row.ceypass_link_id && row.ceypass_state !== 'needs_reconnect',
       ceypassOnHold: row.ceypass_state === 'on_hold',
+      walletId: row.wallet_id ?? null,
     };
+  }
+
+  /** The web switcher's choice for this session (checked by the caller) */
+  async selectWallet(sessionId: string, walletId: string): Promise<void> {
+    await this.knex('user_session')
+      .where({ id: sessionId })
+      .update({ wallet_id: walletId });
   }
 
   /**

@@ -7,6 +7,10 @@ import { telegramIdOfMember } from '../user/member-id';
 import type { User } from '../user/user.service';
 import { errorMessage } from '../../common/error-message';
 import { liveCeyPassLink } from '../ceypass/ceypass-state';
+import { telegramWalletLabel } from '../member-wallet/member-wallet';
+
+/** How long Case A waits for the bot to say whether a Telegram wallet exists */
+const WALLET_CHECK_TIMEOUT_MS = 2000;
 
 /**
  * What a switchover did:
@@ -54,8 +58,8 @@ export const KYC_UNFINISHED: readonly string[] = [
  * (`ceypass_in_use`), fold the one without data into the other:
  * - T has data, W empty → L moves to T; W is retired (sessions ended)
  * - T empty, W has data → T's Telegram ID moves to W; T is retired (sessions
- *   ended) and the caller continues as W (the bot's wallet join runs at W's
- *   next Mini App login, which has the initData it needs)
+ *   ended) and the caller continues as W (that Telegram wallet becomes one
+ *   of W's at W's Mini App login, which has the initData /init needs)
  * - both empty → like the first (keep the Telegram member)
  * - both hold data → conflict, unchanged
  * The retired member's app @username moves to the one kept when they have
@@ -174,8 +178,9 @@ export class CeyPassSwitchoverService {
         }
       }
       // The retired member's wallet is no longer used (it held nothing). The
-      // one kept keeps its own: when it took T's Telegram ID it is an app
-      // member, named by its user.id, and the bot joins the two wallets.
+      // one kept keeps its own; when it took T's Telegram ID, that Telegram
+      // wallet becomes another of its wallets at its next Mini App launch
+      // (wallets are kept apart, never joined on the bot).
       await this.memberWallets.closeAll(retiring.id, trx);
       // Its passkeys could still sign in to nothing: removed
       await trx('user_passkey').where('user_id', retiring.id).del();
@@ -202,6 +207,229 @@ export class CeyPassSwitchoverService {
       `Telegram ${tg} moved from member ${t.id} (retired) to web member ${w.id} (CeyPass link ${linkId})`,
     );
     return { kind: 'moved_to_web', memberId: w.id };
+  }
+
+  /**
+   * "One CeyPass account, several Telegram accounts" at Mini App launch: T
+   * (`telegramMemberId`, Telegram X, no live CeyPass link) was refused link
+   * `linkId` because member M holds it, and M has another Telegram account.
+   * When T holds nothing, T is retired into M and X becomes one of M's
+   * wallets: sign in as M with that wallet. Null when it doesn't apply or
+   * T holds data (the caller keeps today's `ceypass_in_use` other_telegram).
+   */
+  async attachTelegramWallet(
+    telegramMemberId: string,
+    linkId: string,
+  ): Promise<{ memberId: string } | null> {
+    const t = await this.member(this.knex, telegramMemberId);
+    const m = await this.knex<User>('user')
+      .where('ceypass_link_id', linkId)
+      .whereNull('retired_at')
+      .first();
+    const tg = t ? telegramIdOfMember(t) : null;
+    if (
+      !t ||
+      !m ||
+      !tg ||
+      t.id === m.id ||
+      liveCeyPassLink(t) ||
+      // Without Telegram, M is a web member: resolve() folds those
+      !telegramIdOfMember(m)
+    ) {
+      return null;
+    }
+    if (!(await this.isEmpty(t.id))) {
+      this.logger.warn(
+        `CeyPass link ${linkId}: Telegram ${tg} is member ${t.id}, who holds data; not attached to ${m.id}`,
+      );
+      return null;
+    }
+    const done = await this.retireInto(t.id, m.id, tg, linkId);
+    return done ? { memberId: m.id } : null;
+  }
+
+  /**
+   * Case A (CEYPASS_TELEGRAM_SCOPE=on): a web sign-in whose CeyPass account
+   * shares linked Telegram accounts (scope `telegram`). Each becomes one of
+   * the member's wallets when it can without losing anything:
+   * - already theirs: nothing to do;
+   * - another member's (T) that holds nothing and has no live CeyPass link
+   *   of its own: T is retired into this member (as at Mini App launch);
+   * - another member's that holds data, or is linked to another CeyPass
+   *   account: left alone (logged): never merged here;
+   * - nobody's here: attached only when the bot has a wallet for it (they
+   *   used the bot). Without one there is nothing to show, and nothing can
+   *   make it: the bot only creates a Telegram wallet from that account's
+   *   own Telegram login (/init). Their first Mini App launch attaches it.
+   * Returns how many were attached. Never throws for one account.
+   */
+  async attachLinkedTelegrams(
+    memberId: string,
+    accounts: { id: string; username: string | null }[],
+  ): Promise<number> {
+    let attached = 0;
+    for (const account of accounts) {
+      try {
+        if (await this.attachLinkedTelegram(memberId, account)) attached++;
+      } catch (error) {
+        this.logger.warn(
+          `Telegram ${account.id} not attached to ${memberId}: ${errorMessage(error)}`,
+        );
+      }
+    }
+    return attached;
+  }
+
+  private async attachLinkedTelegram(
+    memberId: string,
+    account: { id: string; username: string | null },
+  ): Promise<boolean> {
+    const m = await this.member(this.knex, memberId);
+    if (!m) return false;
+    const held = await this.memberWallets.telegramWallet(account.id);
+    if (held?.user_id === m.id) return false;
+    const t = held
+      ? await this.member(this.knex, held.user_id)
+      : await this.telegramMember(account.id);
+    if (t) {
+      if (t.id === m.id) return false;
+      if (liveCeyPassLink(t)) {
+        this.logger.warn(
+          `Telegram ${account.id} is member ${t.id}, linked to another CeyPass account; not attached to ${m.id}`,
+        );
+        return false;
+      }
+      if (!(await this.isEmpty(t.id))) {
+        this.logger.warn(
+          `Telegram ${account.id} is member ${t.id}, who holds data; not attached to ${m.id}`,
+        );
+        return false;
+      }
+      return this.retireInto(t.id, m.id, account.id);
+    }
+    // Nobody here: only a wallet the bot has (a 404 / no answer = none)
+    const balance = await this.bitcoinDeepa.getUserBalance(
+      account.id,
+      WALLET_CHECK_TIMEOUT_MS,
+    );
+    if (balance.success !== true) return false;
+    const wallet = await this.memberWallets.attachTelegram(
+      m.id,
+      account.id,
+      telegramWalletLabel(account.username),
+    );
+    if (!wallet) return false;
+    if (!telegramIdOfMember(m))
+      await this.giveTelegram(this.knex, m.id, account);
+    this.logger.log(
+      `Telegram wallet ${account.id} attached to ${m.id} (CeyPass)`,
+    );
+    return true;
+  }
+
+  /** The live member with this Telegram ID (UserService.findTelegramMember) */
+  private telegramMember(telegramId: string): Promise<User | undefined> {
+    return this.knex<User>('user')
+      .whereNull('retired_at')
+      .where((w) => {
+        void w.where('telegram_id', telegramId).orWhere((q) => {
+          void q.where('id', telegramId).whereNull('telegram_id');
+        });
+      })
+      .orderByRaw('(telegram_id IS NULL)')
+      .first();
+  }
+
+  /** A member without Telegram takes this one as theirs (DMs, @username sends) */
+  private async giveTelegram(
+    db: Knex,
+    memberId: string,
+    account: { id: string; username: string | null },
+  ): Promise<void> {
+    await db('user').where('id', memberId).whereNull('telegram_id').update({
+      telegram_id: account.id,
+      tg_username: account.username,
+      telegram_question: null,
+    });
+  }
+
+  /**
+   * T (holding nothing, Telegram `tg`) is retired into M, and Telegram `tg`
+   * becomes one of M's wallets, in one transaction that locks both rows and
+   * checks again that nothing changed and T still holds nothing (its sats
+   * were read before). `linkId`: M must still hold that CeyPass link.
+   */
+  private async retireInto(
+    tId: string,
+    mId: string,
+    tg: string,
+    linkId?: string,
+  ): Promise<boolean> {
+    const done = await this.knex.transaction(async (trx) => {
+      await trx.raw("SET LOCAL lock_timeout = '5s'");
+      const locked = await trx<User>('user')
+        .whereIn('id', [tId, mId])
+        .orderBy('id')
+        .forUpdate()
+        .select('*');
+      const lt = locked.find((u) => u.id === tId);
+      const lm = locked.find((u) => u.id === mId);
+      const unchanged =
+        lt &&
+        lm &&
+        !lt.retired_at &&
+        !lm.retired_at &&
+        !liveCeyPassLink(lt) &&
+        telegramIdOfMember(lt) === tg &&
+        (!linkId || lm.ceypass_link_id === linkId);
+      if (!unchanged) return false;
+      if (await this.holdsData(trx, lt)) return false;
+
+      const now = new Date();
+      await trx('user').where('id', lt.id).update({
+        telegram_id: null,
+        retired_at: now,
+        retired_into: lm.id,
+      });
+      if (lt.username) {
+        await trx('user').where('id', lt.id).update({ username: null });
+        if (!lm.username) {
+          await trx('user')
+            .where('id', lm.id)
+            .update({ username: lt.username });
+        }
+      }
+      await this.memberWallets.closeAll(lt.id, trx);
+      const wallet = await this.memberWallets.attachTelegram(
+        lm.id,
+        tg,
+        telegramWalletLabel(lt.tg_username),
+        trx,
+      );
+      if (!wallet) throw new Error(`Telegram wallet ${tg} still held`);
+      if (!telegramIdOfMember(lm)) {
+        await this.giveTelegram(trx, lm.id, {
+          id: tg,
+          username: lt.tg_username ?? null,
+        });
+      }
+      await trx('user_passkey').where('user_id', lt.id).del();
+      await trx('user_session')
+        .where('user_id', lt.id)
+        .whereNull('revoked_at')
+        .update({ revoked_at: now });
+      return true;
+    });
+    if (done) {
+      this.logger.log(
+        `Telegram ${tg}: member ${tId} (retired) attached to ${mId} as a wallet`,
+      );
+    } else {
+      this.logger.warn(
+        `Telegram ${tg}: ${tId} not attached to ${mId} (changed meanwhile)`,
+      );
+    }
+    return done;
   }
 
   private member(db: Knex, id: string): Promise<User | undefined> {

@@ -31,8 +31,14 @@ export class CacheKeys {
       `${CacheKeys.PREFIX}:history:user:${userId}:page:${page}:limit:${limit}${includePending ? ':pending' : ''}`,
     latest: (userId: string): string =>
       `${CacheKeys.PREFIX}:transaction:latest:user:${userId}`,
-    dcaSummary: (userId: string): string =>
-      `${CacheKeys.PREFIX}:dca:summary:user:${userId}`,
+    /**
+     * Per member, and per wallet (as the bot names it) once a request picks
+     * one: clearing the member's key clears theirs too (dcaSummaryWallets)
+     */
+    dcaSummary: (userId: string, botUserId?: string): string =>
+      `${CacheKeys.PREFIX}:dca:summary:user:${userId}${botUserId ? `:wallet:${botUserId}` : ''}`,
+    dcaSummaryWallets: (userId: string): string =>
+      `${CacheKeys.PREFIX}:dca:summary:user:${userId}:wallet:*`,
   };
 
   // Bitcoin price cache keys
