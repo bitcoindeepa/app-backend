@@ -313,10 +313,12 @@ describe('BitcoinDeepaService', () => {
     );
   });
 
-  describe('getMemberTotal', () => {
+  describe('getMembersWithWallet', () => {
     it('signs a GET of the analytics stats with the analytics line and key id', async () => {
-      request.mockResolvedValueOnce({ data: { users: { total: 1234 } } });
-      await expect(service.getMemberTotal()).resolves.toBe(1234);
+      request.mockResolvedValueOnce({
+        data: { users: { total: 9999, with_wallet: 1234 } },
+      });
+      await expect(service.getMembersWithWallet()).resolves.toBe(1234);
       const config = call();
       const h = headersOf(config);
       const url = new URL(config.url!);
@@ -347,8 +349,8 @@ describe('BitcoinDeepaService', () => {
       process.env.BITCOINDEEPA_ANALYTICS_KEY_ID = 'other-id';
       try {
         service = new BitcoinDeepaService();
-        request.mockResolvedValueOnce({ data: { users: { total: 1 } } });
-        await service.getMemberTotal();
+        request.mockResolvedValueOnce({ data: { users: { with_wallet: 1 } } });
+        await service.getMembersWithWallet();
         expect(headersOf(call())['X-Key-ID']).toBe('other-id');
       } finally {
         delete process.env.BITCOINDEEPA_ANALYTICS_KEY_ID;
@@ -357,9 +359,9 @@ describe('BitcoinDeepaService', () => {
 
     it('throws on an answer without a count, or no answer', async () => {
       request.mockResolvedValueOnce({ data: { users: {} } });
-      await expect(service.getMemberTotal()).rejects.toThrow();
+      await expect(service.getMembersWithWallet()).rejects.toThrow();
       request.mockRejectedValueOnce(apiError(401, 'Invalid signature'));
-      await expect(service.getMemberTotal()).rejects.toThrow();
+      await expect(service.getMembersWithWallet()).rejects.toThrow();
     });
   });
 

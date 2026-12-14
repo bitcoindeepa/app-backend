@@ -616,13 +616,14 @@ export class BitcoinDeepaService {
   }
 
   /**
-   * How many users the bot has, all time (`users.total` of GET
-   * /api/v1/analytics/stats). Signed with the same key pair as everything
+   * How many of the bot's users have a wallet (`users.with_wallet` of GET
+   * /api/v1/analytics/stats; `users.total` also counts people who were only
+   * tipped and never started the bot). Signed with the same key pair as everything
    * else, under the analytics version line and `X-Key-ID`. The range only
    * shapes the stats' other parts, so ask for today alone. Throws when the
    * bot doesn't answer with a count.
    */
-  async getMemberTotal(): Promise<number> {
+  async getMembersWithWallet(): Promise<number> {
     if (!this.apiUrl || !this.privateKey) {
       throw new Error('BitcoinDeepa API is not configured');
     }
@@ -635,17 +636,19 @@ export class BitcoinDeepaService {
       hashedLines: [sha256hex('')],
       key: this.privateKey,
     });
-    const response = await axios.request<{ users?: { total?: unknown } }>({
-      method: 'GET',
-      url: `${this.apiUrl}${pathWithQuery}`,
-      headers: { 'X-Key-ID': this.analyticsKeyId, ...signed },
-      timeout: this.timeout,
-    });
-    const total = response.data?.users?.total;
-    if (typeof total !== 'number' || !Number.isFinite(total) || total < 0) {
+    const response = await axios.request<{ users?: { with_wallet?: unknown } }>(
+      {
+        method: 'GET',
+        url: `${this.apiUrl}${pathWithQuery}`,
+        headers: { 'X-Key-ID': this.analyticsKeyId, ...signed },
+        timeout: this.timeout,
+      },
+    );
+    const count = response.data?.users?.with_wallet;
+    if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
       throw new Error('The bot answered without a user count');
     }
-    return total;
+    return count;
   }
 
   async getUserBalance(userId: string): Promise<UserBalanceResponse> {

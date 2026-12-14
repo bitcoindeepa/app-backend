@@ -63,7 +63,7 @@ export interface TestContext {
     getUserTransactions: jest.Mock;
     getSendStatus: jest.Mock;
     findSettlementTransfer: jest.Mock;
-    getMemberTotal: jest.Mock;
+    getMembersWithWallet: jest.Mock;
   };
   didit: {
     createVerificationSession: jest.Mock;
@@ -126,7 +126,7 @@ export async function createTestApp(): Promise<TestContext> {
     }),
     getSendStatus: jest.fn().mockResolvedValue(null),
     findSettlementTransfer: jest.fn().mockResolvedValue(false),
-    getMemberTotal: jest.fn().mockResolvedValue(0),
+    getMembersWithWallet: jest.fn().mockResolvedValue(0),
   };
   const didit = {
     createVerificationSession: jest.fn(),
