@@ -1,7 +1,6 @@
 import {
   Body,
   Controller,
-  Delete,
   Get,
   HttpCode,
   HttpException,
@@ -75,8 +74,11 @@ export class NotificationController {
     });
   }
 
-  /** Stop push to this device (sign-out, or switched off). Idempotent. */
-  @Delete('push')
+  /**
+   * Stop push to this device (sign-out, or switched off). Idempotent. A POST,
+   * not DELETE with a body: some proxies drop a DELETE's body.
+   */
+  @Post('push/remove')
   @HttpCode(HttpStatus.NO_CONTENT)
   async remove(@CurrentUser() user: RequestUser, @Body() dto: PushEndpointDto) {
     await this.push.unsubscribe(user.id, dto.endpoint);

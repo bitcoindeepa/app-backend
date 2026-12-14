@@ -278,7 +278,7 @@ describe('Push notifications (e2e)', () => {
     const phone = device('off');
     await register(phone).expect(200);
     await http()
-      .delete('/push')
+      .post('/push/remove')
       .set(auth())
       .send({ endpoint: phone.endpoint })
       .expect(204);

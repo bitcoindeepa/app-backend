@@ -412,11 +412,11 @@ PORT=3000
 - `GET /push/key` - `{ key }`: the VAPID public key to subscribe with, null when push is off
 - `POST /push { endpoint, p256dh, auth, platform: ios_pwa|android|desktop|browser, userAgent? }` - register this device (upsert; the app calls it on every start) → `{ endpoint, platform, categories: { MONEY, ACCOUNT } }`; 400 for an endpoint that isn't a browser push service, 503 when push is off
 - `PATCH /push { endpoint, money?, account? }` - this device's category switches; 404 when the device isn't the caller's
-- `DELETE /push { endpoint }` - stop push to this device (204, idempotent)
+- `POST /push/remove { endpoint }` - stop push to this device (204, idempotent)
 - `POST /push/test { endpoint }` - a sample push to this device → `{ delivered }`; 429 within 20 s of the last
 - `GET /notifications?before=&limit=` - newest first (`limit` 1-50, default 20) → `{ items: [{ id, kind, category, title, body, url, read, createdAt }], unread, next }`
 - `POST /notifications/read { ids? }` - mark these (or all) read → `{ unread }`
-Writes need a real session (a legacy JWT gets 403 `relogin_required`), except `DELETE /push`.
+Writes need a real session (a legacy JWT gets 403 `relogin_required`), except `POST /push/remove`.
 
 ### Bank accounts
 - `GET /bank-accounts/banks` - Supported banks (CeyPay list, cached 1h)
