@@ -22,6 +22,11 @@ export type LoginErrorCode =
   | 'ceypass_in_use'
   /** Connecting CeyPass: this member already has another CeyPass account */
   | 'ceypass_other_account'
+  /**
+   * Connecting CeyPass again after the member stopped sharing: only the
+   * CeyPass account they used before (user.service connectCeyPass)
+   */
+  | 'ceypass_reconnect_same_account'
   /** Connecting CeyPass needs a signed-in web session */
   | 'signed_out'
   /** Connecting CeyPass needs a session unlocked with the member's passkey */

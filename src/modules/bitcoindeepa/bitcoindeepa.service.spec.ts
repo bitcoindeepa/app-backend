@@ -313,6 +313,58 @@ describe('BitcoinDeepaService', () => {
     );
   });
 
+  describe('getMembersWithWallet', () => {
+    it('signs a GET of the analytics stats with the analytics line and key id', async () => {
+      request.mockResolvedValueOnce({
+        data: { users: { total: 9999, with_wallet: 1234 } },
+      });
+      await expect(service.getMembersWithWallet()).resolves.toBe(1234);
+      const config = call();
+      const h = headersOf(config);
+      const url = new URL(config.url!);
+      expect(config.method).toBe('GET');
+      expect(url.pathname).toBe('/api/v1/analytics/stats');
+      expect(h['X-Key-ID']).toBe('bitcoindeepa-app');
+      expect(h['X-Wallet-ID']).toBeUndefined();
+      const message = [
+        'BDB-ANALYTICS-ED25519-V1',
+        'GET',
+        url.pathname,
+        url.search.replace(/^\?/, ''),
+        h['X-Timestamp'],
+        h['X-Nonce'],
+        createHash('sha256').update('').digest('hex'),
+      ].join('\n');
+      expect(
+        verify(
+          null,
+          Buffer.from(message),
+          publicKey,
+          Buffer.from(h['X-Signature'], 'base64'),
+        ),
+      ).toBe(true);
+    });
+
+    it('uses BITCOINDEEPA_ANALYTICS_KEY_ID when set', async () => {
+      process.env.BITCOINDEEPA_ANALYTICS_KEY_ID = 'other-id';
+      try {
+        service = new BitcoinDeepaService();
+        request.mockResolvedValueOnce({ data: { users: { with_wallet: 1 } } });
+        await service.getMembersWithWallet();
+        expect(headersOf(call())['X-Key-ID']).toBe('other-id');
+      } finally {
+        delete process.env.BITCOINDEEPA_ANALYTICS_KEY_ID;
+      }
+    });
+
+    it('throws on an answer without a count, or no answer', async () => {
+      request.mockResolvedValueOnce({ data: { users: {} } });
+      await expect(service.getMembersWithWallet()).rejects.toThrow();
+      request.mockRejectedValueOnce(apiError(401, 'Invalid signature'));
+      await expect(service.getMembersWithWallet()).rejects.toThrow();
+    });
+  });
+
   describe('getSendStatus', () => {
     it('returns the approval status', async () => {
       request.mockResolvedValue({

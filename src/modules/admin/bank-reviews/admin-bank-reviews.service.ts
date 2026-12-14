@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import type { CeyPassState } from '../../ceypass/ceypass-state';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
 import { CeyPassKycService } from '../../ceypass/ceypass-kyc.service';
@@ -57,6 +58,7 @@ type Row = {
   kyc_full_name: string | null;
   kyc_status: KycStatus;
   ceypass_link_id: string | null;
+  ceypass_state: CeyPassState | null;
   account_name: string;
   name_match_score: string | null;
   bank_code: number;
@@ -131,6 +133,7 @@ export class AdminBankReviewsService {
           'u.kyc_full_name',
           'u.kyc_status',
           'u.ceypass_link_id',
+          'u.ceypass_state',
           'b.account_name',
           'b.name_match_score',
           'b.bank_code',
@@ -148,10 +151,12 @@ export class AdminBankReviewsService {
     ]);
 
     // KYC (status and the name on the ID) is read live per row. A failed
-    // read blanks that row, never the whole page
+    // read blanks that row, never the whole page. A member whose link is dead
+    // or on hold isn't asked (CeyPass answers 404 / 403): `ceypassState`
     let failed = 0;
     let lastError = '';
     const kycs = await mapLimit(rows, 8, async (row) => {
+      if (row.ceypass_state) return undefined;
       try {
         return await this.ceypassKyc.kycFor({ ...row, id: row.user_id });
       } catch (error) {
@@ -174,6 +179,7 @@ export class AdminBankReviewsService {
       verifiedName: kycs[index]?.full_name ?? null,
       kycStatus: kycs[index]?.status ?? null,
       liveUnavailable: kycs[index] === null,
+      ceypassState: row.ceypass_state,
       accountName: row.account_name,
       nameMatchScore:
         row.name_match_score === null ? null : Number(row.name_match_score),

@@ -13,6 +13,7 @@ import {
   CeyPassApiService,
   type CeyPassKycStatus,
 } from './ceypass-api.service';
+import { liveCeyPassLink } from './ceypass-state';
 
 /**
  * How long a member's CeyPass KYC read is reused (a request reads it a few
@@ -35,6 +36,7 @@ const STATUS_MAP: Record<CeyPassKycStatus, KycStatus> = {
 export interface StoredKyc {
   id: string;
   ceypass_link_id?: string | null;
+  ceypass_state?: string | null;
   kyc_status?: string | null;
   kyc_verified_at?: Date | string | null;
   kyc_rejection_reason?: string | null;
@@ -84,8 +86,9 @@ export class CeyPassKycService {
   /** The member's KYC. CeyPass not answering is 503 `ceypass_unavailable`. */
   async kycFor(member: StoredKyc): Promise<MemberKyc> {
     if (!this.api.isEnabled()) return storedKyc(member);
-    if (!member.ceypass_link_id) return notStarted();
-    const linkId = member.ceypass_link_id;
+    // A dead link (they must connect again) is not asked
+    const linkId = liveCeyPassLink(member);
+    if (!linkId) return notStarted();
     let cached: CachedKyc | null;
     try {
       cached = await this.redis.getOrSet<CachedKyc>(

@@ -471,13 +471,17 @@ export class AuthController {
             throw new CeyPassConnectError('passkey_required', login.returnTo);
           }
         }
-        let result: 'connected' | 'in_use' | 'other_account' | 'failed' =
-          await this.userService
-            .connectCeyPass(login.linkUserId, linkId)
-            .catch((err: unknown) => {
-              this.logger.error(`CeyPass connect failed: ${errorMessage(err)}`);
-              return 'failed' as const;
-            });
+        let result:
+          | 'connected'
+          | 'in_use'
+          | 'other_account'
+          | 'reconnect_same_account'
+          | 'failed' = await this.userService
+          .connectCeyPass(login.linkUserId, linkId)
+          .catch((err: unknown) => {
+            this.logger.error(`CeyPass connect failed: ${errorMessage(err)}`);
+            return 'failed' as const;
+          });
         // The link is a web member's (no Telegram): the same person, so
         // fold the one without data into the other (ceypass-switchover)
         let memberId = login.linkUserId;
@@ -504,7 +508,9 @@ export class AuthController {
               ? 'ceypass_in_use'
               : result === 'other_account'
                 ? 'ceypass_other_account'
-                : 'exchange_failed',
+                : result === 'reconnect_same_account'
+                  ? 'ceypass_reconnect_same_account'
+                  : 'exchange_failed',
             login.returnTo,
           );
         }
@@ -535,8 +541,11 @@ export class AuthController {
         return;
       }
 
+      const known = await this.userService.getUserByCeyPassLink(linkId);
+      // Signed in with it again: the link works (CeyPass brought it back)
+      if (known) await this.userService.clearReconnect(known.id, linkId);
       const member =
-        (await this.userService.getUserByCeyPassLink(linkId)) ??
+        known ??
         (await this.userService.createCeyPassMember({
           linkId,
           name: login.claims.name,
