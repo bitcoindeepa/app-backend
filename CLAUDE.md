@@ -324,6 +324,9 @@ PORT=3000
 ### Price (public)
 - `GET /price` - `{ btcLkr, btcUsd, usdtLkr }` from `getBtcLkrRate()` (cached), no auth, for the website's sats converter and ticker. `Cache-Control: public, max-age=30`; 503 (uncached) while either rate is down. An estimate only, never a quote
 
+### Stats (public)
+- `GET /stats/members` - `{ count }`: everyone with a Bitcoin Deepa wallet, the bot's `users.with_wallet` from its analytics API (`GET /api/v1/analytics/stats`, `BitcoinDeepaService.getMembersWithWallet`; not `users.total`, which also counts people only tipped who never started the bot). No auth, per-IP limit (`AuthRateLimiter` `stats`, 60/min). Cached 10 min in Redis (`dca:stats:members`, one bot call per 10 min whatever the traffic); when the bot can't answer, the last count it gave (`dca:stats:members:last`, kept a year), and no bot call for 60 s after a failure (`dca:stats:members:down`: a down bot can take 10 s per call); `null` only before the first. For the app's welcome screen ("Members joined"). The bot needs our public key under `api.analytics.api_keys.<BITCOINDEEPA_ANALYTICS_KEY_ID>.ed25519_public_key` (default id `bitcoindeepa-app`) and `api.analytics.enabled: true`
+
 ### Authentication
 - `GET /auth/telegram/start`, `GET /auth/telegram/callback` - removed web Telegram login: redirect to `APP_URL/?login_error=telegram_web_login_removed` (the web is CeyPass + passkey)
 - `POST /auth/passkey/options`, `POST /auth/passkey/login { attempt_id, response }` - web sign-in with a passkey (sets the session cookie; 400 `challenge_expired` / `passkey_not_verified`, 503 `passkey_unavailable` without `APP_URL`)
