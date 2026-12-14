@@ -52,6 +52,7 @@ import {
   TelegramLoggerService,
   userField,
 } from '../telegram-logger/telegram-logger.service';
+import { InboxService } from '../notification/inbox.service';
 import {
   BankAccountService,
   maskAccountNumber,
@@ -340,6 +341,7 @@ export class SellService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly p2p: P2pService,
     private readonly originator: CeyPayOriginatorService,
+    private readonly inbox: InboxService,
   ) {}
 
   private get knex(): Knex {
@@ -1254,6 +1256,7 @@ export class SellService {
       row.user_id,
       `↩️ <b>Sale cancelled</b>\nWe couldn't pay out ${row.amount_lkr} LKR, so ${toApiNumber(row.sats).toLocaleString('en-US')} sats were returned to your wallet.`,
     );
+    await this.inbox.sellRefunded(row);
     return true;
   }
 
@@ -1344,6 +1347,11 @@ export class SellService {
       `💸 <b>Sale complete</b>\n${order.amount_lkr} LKR was sent to ` +
         `${account ? `${account.bank_name} ${maskAccountNumber(account.account_number)}` : 'your bank account'}.`,
     );
+    await this.inbox.sellCompleted({
+      ...order,
+      bank_name: account?.bank_name,
+      account_number: account?.account_number,
+    });
   }
 
   /** The rate we buy at (see BitcoinPriceService). 503 when unavailable. */
