@@ -5,6 +5,7 @@ import { CeyPassApiService } from '../ceypass/ceypass-api.service';
 import { UserService, type User } from './user.service';
 import { telegramIdOfMember } from './member-id';
 import { errorMessage } from '../../common/error-message';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
 
 /** The Mini App start param of a launch from the web "Link your Telegram wallet" step */
 export const WEB_LINK_PREFIX = 'wl_';
@@ -105,10 +106,12 @@ export class TelegramLinkHintService {
         this.userService.getUserById(loggedInAs),
       ]);
       if (!web || !other || telegramIdOfMember(web)) return;
-      // A Telegram member without CeyPass: the usual connect/switchover
-      // decides; nothing about another account to tell
-      if (!other.ceypass_link_id) return;
-      if (other.ceypass_link_id === web.ceypass_link_id) return;
+      // A Telegram member without a live CeyPass link (none, or a dead one
+      // they must connect again): the usual connect/switchover decides;
+      // nothing about another account to tell
+      const otherLink = liveCeyPassLink(other);
+      if (!otherLink) return;
+      if (otherLink === web.ceypass_link_id) return;
       const hint: StoredHint = { status: 'other_ceypass', memberId: other.id };
       await this.redis.set(hintKey(webId), hint, { ttl: HINT_TTL_SECONDS });
       this.logger.log(
@@ -127,16 +130,12 @@ export class TelegramLinkHintService {
     const other = await this.userService
       .getUserById(stored.memberId)
       .catch(() => null);
-    // Unlinked or gone since: the hint no longer holds
-    if (
-      !other?.ceypass_link_id ||
-      other.ceypass_link_id === member.ceypass_link_id
-    ) {
-      return null;
-    }
+    // Unlinked, its link dead, or gone since: the hint no longer holds
+    const otherLink = other ? liveCeyPassLink(other) : null;
+    if (!otherLink || otherLink === member.ceypass_link_id) return null;
     let emailHint: string | null = null;
     try {
-      const user = await this.ceypass.getUser(other.ceypass_link_id);
+      const user = await this.ceypass.getUser(otherLink);
       emailHint = user.email ? maskEmail(user.email) : null;
     } catch (error) {
       this.logger.warn(

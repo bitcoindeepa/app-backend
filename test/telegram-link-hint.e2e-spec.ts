@@ -281,4 +281,38 @@ describe('Web "Link your Telegram wallet": wrong CeyPass account hint (e2e)', ()
     await linkTelegramMember(USER, null);
     expect(await telegramLinkOf(web.auth)).toBeNull();
   });
+
+  it("says nothing when the Telegram member's CeyPass link is dead (needs reconnect)", async () => {
+    const web = await webMember();
+    await linkTelegramMember(USER, TG_LINK);
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_state: 'needs_reconnect' });
+    users[TG_LINK] = {
+      body: { link_id: TG_LINK, email: 'ruwan@gmail.com', name: null },
+    };
+    signIns.push({ body: { status: 'connect_required' } });
+    await launch(USER, (await ticketFor(web.auth))!);
+    expect(await telegramLinkOf(web.auth)).toBeNull();
+    expect(userReads).toHaveLength(0);
+  });
+
+  it("drops the hint once the other member's link goes dead", async () => {
+    const web = await webMember();
+    await linkTelegramMember(USER, TG_LINK);
+    users[TG_LINK] = {
+      body: { link_id: TG_LINK, email: 'ruwan@gmail.com', name: null },
+    };
+    await launch(USER, (await ticketFor(web.auth))!);
+    expect((await telegramLinkOf(web.auth))?.status).toBe('other_ceypass');
+
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_state: 'needs_reconnect' });
+    userReads.length = 0;
+    expect(await telegramLinkOf(web.auth)).toBeNull();
+    expect(userReads).toHaveLength(0);
+  });
 });
