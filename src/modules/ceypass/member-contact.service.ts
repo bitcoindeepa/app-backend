@@ -11,6 +11,7 @@ import {
   type CeyPassKyc,
   type CeyPassUser,
 } from './ceypass-api.service';
+import { liveCeyPassLink } from './ceypass-state';
 
 /** What we keep of a member's contact details ourselves */
 export interface StoredContact {
@@ -25,6 +26,7 @@ export interface StoredContact {
   city: string | null;
   country: string | null;
   ceypass_link_id?: string | null;
+  ceypass_state?: string | null;
 }
 
 /** A detail the checkout needs that nobody has yet */
@@ -74,14 +76,15 @@ export class MemberContactService {
 
   async contactFor(member: StoredContact): Promise<MemberContact> {
     if (!this.api.isEnabled()) return resolveContact(member, null, null);
-    if (!member.ceypass_link_id) {
-      // Every member is linked once CeyPass is on (the Mini App gate)
+    const linkId = liveCeyPassLink(member);
+    if (!linkId) {
+      // Every member is linked once CeyPass is on (the Mini App gate), or
+      // must connect again (needs_reconnect)
       throw new ConflictException({
         code: 'ceypass_required',
         message: 'Connect CeyPass first.',
       });
     }
-    const linkId = member.ceypass_link_id;
     try {
       const [user, kyc] = await Promise.all([
         this.api.getUser(linkId),

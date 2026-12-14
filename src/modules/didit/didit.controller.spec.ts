@@ -28,6 +28,7 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
     lark as never,
     userConfig as never,
     {} as never,
+    {} as never,
   );
   jest.spyOn(realUserService, 'getUserById').mockResolvedValue({
     id: 'u1',

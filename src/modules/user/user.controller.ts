@@ -20,6 +20,7 @@ import {
 import { UserService, type User } from './user.service';
 import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { CeyPassApiError } from '../ceypass/ceypass-api.service';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
 import { telegramIdOfMember } from './member-id';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
@@ -253,13 +254,13 @@ export class UserController {
     member: User,
     returnTo?: string,
   ) {
-    if (!member.ceypass_link_id) {
+    const linkId = liveCeyPassLink(member);
+    if (!linkId) {
       throw new ConflictException({
         code: 'ceypass_required',
         message: 'Connect CeyPass to verify your identity.',
       });
     }
-    const linkId = member.ceypass_link_id;
     const kyc = await this.ceypassKyc.kycFor(member).catch(() => null);
     if (kyc?.status === KycStatus.APPROVED) {
       throw new HttpException('KYC already verified', HttpStatus.BAD_REQUEST);
