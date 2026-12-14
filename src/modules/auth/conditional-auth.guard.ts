@@ -14,6 +14,7 @@ import {
   isCeyPassRequired,
 } from './ceypass-required';
 import { Request } from 'express';
+import { accountOnHold } from '../ceypass/ceypass-state';
 import { JwtPayload } from './auth.service';
 import { looksLikeSessionToken, SessionService } from './session.service';
 import { appOrigins, readCookie, sessionCookieName } from './cookies';
@@ -28,6 +29,8 @@ export interface RequestWithUser extends Request {
     locked?: boolean;
     /** Set for real sessions only (see SessionUser.ceypassLinked) */
     ceypassLinked?: boolean;
+    /** Set for real sessions only (see SessionUser.ceypassOnHold) */
+    ceypassOnHold?: boolean;
   };
 }
 
@@ -76,23 +79,25 @@ export class ConditionalAuthGuard implements CanActivate {
     return true;
   }
 
-  /** CeyPass gate (ceypass-required.ts): a Mini App member without CeyPass may only connect it */
+  /**
+   * CeyPass gate (ceypass-required.ts): a Mini App member without CeyPass
+   * may only connect it; a member whose CeyPass account is on hold (any
+   * session) gets the same few routes, and 403 `account_on_hold` elsewhere
+   */
   private checkCeyPassRequired(
     context: ExecutionContext,
     user: RequestWithUser['user'],
   ): void {
-    if (
-      !isCeyPassRequired() ||
-      user.sessionKind !== 'miniapp' ||
-      user.ceypassLinked
-    ) {
-      return;
-    }
+    if (!isCeyPassRequired()) return;
+    const onHold = !!user.ceypassOnHold;
+    const notLinked = user.sessionKind === 'miniapp' && !user.ceypassLinked;
+    if (!onHold && !notLinked) return;
     const allowed = this.reflector.getAllAndOverride<boolean>(
       ALLOW_WITHOUT_CEYPASS,
       [context.getHandler(), context.getClass()],
     );
-    if (!allowed) throw ceypassRequired();
+    if (allowed) return;
+    throw onHold ? accountOnHold() : ceypassRequired();
   }
 
   private async authenticate(

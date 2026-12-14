@@ -35,8 +35,13 @@ export interface SessionUser extends JwtPayload {
    * passkeys can't run (Telegram's webview).
    */
   locked: boolean;
-  /** The member has connected CeyPass (`user.ceypass_link_id`): the Mini App CeyPass gate */
+  /**
+   * The member has connected CeyPass (`user.ceypass_link_id`) and the link
+   * still works (not `needs_reconnect`): the Mini App CeyPass gate
+   */
   ceypassLinked: boolean;
+  /** CeyPass suspended their account (`ceypass_state` on_hold): 403 `account_on_hold` */
+  ceypassOnHold: boolean;
 }
 
 /** How long an unlocked web session may move money before unlocking again */
@@ -77,6 +82,7 @@ interface SessionRow {
   unlocked_at: Date | null;
   has_passkey: boolean;
   ceypass_link_id: string | null;
+  ceypass_state: string | null;
 }
 
 export const hashToken = (token: string): Buffer =>
@@ -153,6 +159,7 @@ export class SessionService {
         'u.username',
         'u.tg_username',
         'u.ceypass_link_id',
+        'u.ceypass_state',
         's.unlocked_at',
         this.knex.raw(
           'exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey',
@@ -192,7 +199,9 @@ export class SessionService {
         row.unlocked_at,
         now.getTime(),
       ),
-      ceypassLinked: !!row.ceypass_link_id,
+      ceypassLinked:
+        !!row.ceypass_link_id && row.ceypass_state !== 'needs_reconnect',
+      ceypassOnHold: row.ceypass_state === 'on_hold',
     };
   }
 

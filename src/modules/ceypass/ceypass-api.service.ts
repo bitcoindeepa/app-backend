@@ -103,6 +103,26 @@ export interface CeyPassWebhookEvent {
 
 const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
 
+/** GET /v1/user/status: whether we may still serve the member, and why not */
+export interface CeyPassUserStatus {
+  linkId: string;
+  active: boolean;
+  /** suspended or deleted by CeyPass, or revoked: they stopped sharing */
+  reason: 'suspended' | 'deleted' | 'revoked' | null;
+}
+
+/**
+ * Told when a call about a member answers that their link is gone (404
+ * `link_not_found`: they stopped sharing or deleted their account) or their
+ * account is suspended (403 `user_suspended`). Never for a transient error.
+ */
+export type CeyPassLinkErrorListener = (linkId: string) => Promise<void>;
+
+const isLinkError = (error: unknown): error is CeyPassApiError =>
+  error instanceof CeyPassApiError &&
+  ((error.status === 404 && error.code === 'link_not_found') ||
+    (error.status === 403 && error.code === 'user_suspended'));
+
 /**
  * CeyPass's server API (signed with CEYPASS_API_KEY, `ak_live_<id>.sk_live_<secret>`):
  * the Mini App sign-in at launch and KYC. Every call carries x-api-key (the
@@ -112,6 +132,13 @@ const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
  */
 @Injectable()
 export class CeyPassApiService {
+  private linkErrorListener: CeyPassLinkErrorListener | null = null;
+
+  /** CeyPassAccountService checks the member's account on such an answer */
+  onLinkError(listener: CeyPassLinkErrorListener): void {
+    this.linkErrorListener = listener;
+  }
+
   /** On when CEYPASS_CLIENT_ID and CEYPASS_API_KEY are set */
   isEnabled(): boolean {
     return !!process.env.CEYPASS_CLIENT_ID && !!process.env.CEYPASS_API_KEY;
@@ -152,7 +179,8 @@ export class CeyPassApiService {
    * CeyPass doesn't verify phone numbers.
    */
   async getUser(linkId: string): Promise<CeyPassUser> {
-    const body = await this.request(
+    const body = await this.linkRequest(
+      linkId,
       'GET',
       `/v1/user?link_id=${encodeURIComponent(linkId)}`,
     );
@@ -166,7 +194,8 @@ export class CeyPassApiService {
   }
 
   async getKyc(linkId: string): Promise<CeyPassKyc> {
-    const body = await this.request(
+    const body = await this.linkRequest(
+      linkId,
       'GET',
       `/v1/kyc?link_id=${encodeURIComponent(linkId)}`,
     );
@@ -210,7 +239,7 @@ export class CeyPassApiService {
     linkId: string,
     callbackUrl?: string,
   ): Promise<{ sessionId: string; url: string; status: CeyPassKycStatus }> {
-    const body = await this.request('POST', '/v1/kyc/session', {
+    const body = await this.linkRequest(linkId, 'POST', '/v1/kyc/session', {
       link_id: linkId,
       ...(callbackUrl ? { callback_url: callbackUrl } : {}),
     });
@@ -276,16 +305,22 @@ export class CeyPassApiService {
     linkId: string,
     returnUrl: string,
   ): Promise<{ url: string }> {
-    const body = await this.request('POST', '/v1/bank-account/session', {
-      link_id: linkId,
-      return_url: returnUrl,
-    });
+    const body = await this.linkRequest(
+      linkId,
+      'POST',
+      '/v1/bank-account/session',
+      {
+        link_id: linkId,
+        return_url: returnUrl,
+      },
+    );
     return { url: String(body.url) };
   }
 
   /** The member's verified accounts (bank.read), plus every one we submitted */
   async listBankAccounts(linkId: string): Promise<CeyPassBankAccount[]> {
-    const body = await this.request(
+    const body = await this.linkRequest(
+      linkId,
       'GET',
       `/v1/bank-account/list?link_id=${encodeURIComponent(linkId)}`,
     );
@@ -322,7 +357,8 @@ export class CeyPassApiService {
     linkId: string,
     bankAccountId: string,
   ): Promise<{ bankCode: number; accountNumber: string; holderName: string }> {
-    const body = await this.request(
+    const body = await this.linkRequest(
+      linkId,
       'GET',
       `/v1/bank-account/${encodeURIComponent(bankAccountId)}/payout-detail?link_id=${encodeURIComponent(linkId)}`,
     );
@@ -332,6 +368,53 @@ export class CeyPassApiService {
       accountNumber: String(row.account_number),
       holderName: String(row.holder_name),
     };
+  }
+
+  /**
+   * GET /v1/user/status: whether CeyPass still lets us serve the member
+   * (404 `link_not_found` for a link CeyPass doesn't know for us)
+   */
+  async getUserStatus(linkId: string): Promise<CeyPassUserStatus> {
+    const body = await this.request(
+      'GET',
+      `/v1/user/status?link_id=${encodeURIComponent(linkId)}`,
+    );
+    const reason = body.reason;
+    if (
+      typeof body.active !== 'boolean' ||
+      !(
+        reason === null ||
+        reason === 'suspended' ||
+        reason === 'deleted' ||
+        reason === 'revoked'
+      ) ||
+      body.active !== (reason === null)
+    ) {
+      throw new CeyPassApiError(
+        502,
+        'unexpected_response',
+        'CeyPass answered the user status in a shape we do not know',
+      );
+    }
+    return { linkId: String(body.link_id), active: body.active, reason };
+  }
+
+  /** A call about one member: a dead or suspended link is checked (onLinkError) */
+  private async linkRequest(
+    linkId: string,
+    method: 'GET' | 'POST',
+    path: string,
+    payload?: Json,
+  ): Promise<Json> {
+    try {
+      return await this.request(method, path, payload);
+    } catch (error) {
+      if (isLinkError(error) && this.linkErrorListener) {
+        // Never in the way of the answer: the listener logs its own failures
+        await this.linkErrorListener(linkId).catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   private post(path: string, payload: Json, timeoutMs = TIMEOUT_MS) {
@@ -397,7 +480,15 @@ export class CeyPassApiService {
     }
     const json = (await response.json().catch(() => ({}))) as Json;
     if (!response.ok) {
-      const { error, code, message, ...details } = json;
+      // CeyPass answers `{ error: { code, message, ...extra } }`; older
+      // answers had them at the top level
+      const nested =
+        json.error && typeof json.error === 'object'
+          ? (json.error as Json)
+          : null;
+      const { error, code, message, ...details } = nested
+        ? { ...json, ...nested, error: undefined }
+        : json;
       const text = (value: unknown) =>
         typeof value === 'string' ? value : undefined;
       throw new CeyPassApiError(

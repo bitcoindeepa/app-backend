@@ -530,8 +530,11 @@ export class AuthController {
         return;
       }
 
+      const known = await this.userService.getUserByCeyPassLink(linkId);
+      // Signed in with it again: the link works (CeyPass brought it back)
+      if (known) await this.userService.clearReconnect(known.id, linkId);
       const member =
-        (await this.userService.getUserByCeyPassLink(linkId)) ??
+        known ??
         (await this.userService.createCeyPassMember({
           linkId,
           name: login.claims.name,

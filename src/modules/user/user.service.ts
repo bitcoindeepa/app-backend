@@ -8,6 +8,7 @@ import { usernameUnavailableReason } from './username';
 import { accountIdForTelegramId, telegramIdOfMember } from './member-id';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
+import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import {
   TelegramLoggerService,
@@ -15,6 +16,7 @@ import {
 } from '../telegram-logger/telegram-logger.service';
 import { LarkService } from '../lark/lark.service';
 import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
+import type { CeyPassState } from '../ceypass/ceypass-state';
 import { kycIssuesFrom } from '../didit/kyc-issues.util';
 import { verifiedNameFrom } from '../didit/verified-name.util';
 import { diditSessionConsoleUrl } from '../didit/console-url.util';
@@ -73,6 +75,8 @@ export interface User {
   telegram_id?: string | null;
   /** Their CeyPass link (`lnk_...`), from their first Sign in with CeyPass */
   ceypass_link_id?: string | null;
+  /** CeyPass's word on the linked account (ceypass-state.ts); null = fine */
+  ceypass_state?: CeyPassState | null;
   /** Folded into another member (CeyPass switchover): can't sign in */
   retired_at?: Date | null;
   /** The member they were folded into */
@@ -309,20 +313,33 @@ export class UserService {
    * Connect a CeyPass account to an existing member (a Telegram member who
    * signs in to CeyPass from settings). 'in_use': that CeyPass account is
    * another member's; 'other_account': this member already has a different
-   * one. Connecting the same one again is fine.
+   * one. Connecting the same one again is fine. A member who must connect
+   * again (needs_reconnect) may connect any CeyPass account: it replaces
+   * the dead link (CeyPass gives the same link back for the same account).
    */
   async connectCeyPass(
     userId: string,
     linkId: string,
   ): Promise<'connected' | 'in_use' | 'other_account'> {
     const owner = await this.getUserByCeyPassLink(linkId);
-    if (owner) return owner.id === userId ? 'connected' : 'in_use';
+    if (owner) {
+      if (owner.id !== userId) return 'in_use';
+      await this.clearReconnect(userId, linkId);
+      return 'connected';
+    }
     try {
       const updated = await this.knexService
         .knex('user')
         .where('id', userId)
-        .whereNull('ceypass_link_id')
-        .update({ ceypass_link_id: linkId });
+        .where((q) => {
+          void q
+            .whereNull('ceypass_link_id')
+            .orWhere('ceypass_state', 'needs_reconnect');
+        })
+        .update({
+          ceypass_link_id: linkId,
+          ceypass_state: this.endReconnect(),
+        });
       if (updated === 1) return 'connected';
     } catch (error) {
       if ((error as { code?: string })?.code === '23505') return 'in_use';
@@ -330,6 +347,28 @@ export class UserService {
     }
     const user = await this.getUserOrThrow(userId);
     return user.ceypass_link_id === linkId ? 'connected' : 'other_account';
+  }
+
+  /** ceypass_state without needs_reconnect (on_hold stays: CeyPass ends it) */
+  private endReconnect(): Knex.Raw {
+    return this.knexService.knex.raw(
+      "CASE WHEN ceypass_state = 'needs_reconnect' THEN NULL ELSE ceypass_state END",
+    );
+  }
+
+  /**
+   * The member signed in to CeyPass with their link again: it works, so
+   * needs_reconnect is over (never on_hold: only CeyPass's status ends that)
+   */
+  async clearReconnect(userId: string, linkId: string): Promise<void> {
+    await this.knexService
+      .knex('user')
+      .where({
+        id: userId,
+        ceypass_link_id: linkId,
+        ceypass_state: 'needs_reconnect',
+      })
+      .update({ ceypass_state: null });
   }
 
   /**
@@ -345,7 +384,7 @@ export class UserService {
     const updated = await this.knexService
       .knex('user')
       .where({ id: userId, ceypass_link_id: user.ceypass_link_id })
-      .update({ ceypass_link_id: null });
+      .update({ ceypass_link_id: null, ceypass_state: this.endReconnect() });
     return updated === 1 ? 'disconnected' : 'not_connected';
   }
 
