@@ -22,6 +22,7 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
         ? 'https://business.didit.me/console/org1/app1/users'
         : undefined,
   };
+  const inbox = { kycResult: jest.fn().mockResolvedValue(undefined) };
   const realUserService = new UserService(
     {} as never,
     telegramLogger as never,
@@ -29,6 +30,7 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
     userConfig as never,
     {} as never,
     {} as never,
+    inbox as never,
   );
   jest.spyOn(realUserService, 'getUserById').mockResolvedValue({
     id: 'u1',
@@ -67,7 +69,7 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
     redis,
     didit as unknown as DiditService,
   );
-  return { controller, userService, didit, telegramLogger, lark };
+  return { controller, userService, didit, telegramLogger, lark, inbox };
 }
 
 function call(
@@ -330,6 +332,28 @@ describe('DiditController webhook', () => {
       const { controller, userService } = setup();
       await call(controller, { session_id: 's1', status: 'Awaiting User' });
       expect(userService.updateKycStatus).not.toHaveBeenCalled();
+    });
+
+    it('notifies the member of a new result once', async () => {
+      const { controller, inbox } = setup();
+      await call(controller, { session_id: 's1', status: 'Approved' });
+      expect(inbox.kycResult).toHaveBeenCalledWith(
+        'u1',
+        KycStatus.APPROVED,
+        's1',
+      );
+    });
+
+    it('does not notify again when the status did not change', async () => {
+      const { controller, inbox } = setup(SECRET, KycStatus.IN_REVIEW);
+      await call(controller, { session_id: 's1', status: 'In Review' });
+      expect(inbox.kycResult).not.toHaveBeenCalled();
+    });
+
+    it('does not notify progress updates', async () => {
+      const { controller, inbox } = setup(SECRET, KycStatus.NOT_STARTED);
+      await call(controller, { session_id: 's1', status: 'In Progress' });
+      expect(inbox.kycResult).not.toHaveBeenCalled();
     });
 
     it('returns 404 for an unknown session', async () => {

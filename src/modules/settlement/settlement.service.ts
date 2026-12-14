@@ -15,6 +15,7 @@ import {
 } from '../telegram-logger/telegram-logger.service';
 import { PayHereService, payHereErrorDetail } from '../payhere/payhere.service';
 import { RedisService } from '../redis/redis.service';
+import { InboxService } from '../notification/inbox.service';
 import { errorMessage } from '../../common/error-message';
 import { legacyTransferMemo, transferMemo } from './transfer-memo';
 import {
@@ -98,6 +99,7 @@ export class SettlementService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly payHereService: PayHereService,
     private readonly redisService: RedisService,
+    private readonly inbox: InboxService,
   ) {}
 
   @Cron(CronExpression.EVERY_10_SECONDS)
@@ -622,6 +624,8 @@ export class SettlementService {
           user_id: string | null;
         }[]
       >(['status', 'satoshis_purchased', 'user_id']);
+    // "Your sats are in" (push + inbox; once per payment however often this runs)
+    if (row?.status === 'SUCCESS') await this.inbox.buySettled(payhere_pay_id);
     if (row?.status === 'CHARGEBACK') {
       const alert = `CHARGEBACK on ${payhere_pay_id} arrived while it was being settled: ${row.satoshis_purchased} sats were sent to user ${row.user_id} - manual reversal needed.`;
       this.logger.error(alert);

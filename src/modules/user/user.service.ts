@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
+import { InboxService } from '../notification/inbox.service';
 import {
   TelegramLoggerService,
   userField,
@@ -129,6 +130,7 @@ export class UserService {
     private readonly configService: ConfigService,
     private readonly ceypassKyc: CeyPassKycService,
     private readonly ceypassAccount: CeyPassAccountService,
+    private readonly inbox: InboxService,
   ) {}
 
   /**
@@ -578,6 +580,16 @@ export class UserService {
       currentStatus !== KycStatus.IN_REVIEW
     ) {
       await this.notifyKycInReview(userId, didit);
+    }
+    // The member hears about a final result or a review once per change
+    if (
+      didit.session_id &&
+      dbStatus !== currentStatus &&
+      (dbStatus === KycStatus.APPROVED ||
+        dbStatus === KycStatus.DECLINED ||
+        dbStatus === KycStatus.IN_REVIEW)
+    ) {
+      await this.inbox.kycResult(userId, dbStatus, didit.session_id);
     }
     return dbStatus;
   }

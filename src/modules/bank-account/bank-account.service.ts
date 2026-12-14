@@ -35,6 +35,7 @@ import {
   type CeyPassBankAccount,
 } from '../ceypass/ceypass-api.service';
 import { CeyPassEventsService } from '../ceypass/ceypass-events.service';
+import { InboxService } from '../notification/inbox.service';
 import { safeReturnTo } from '../auth/login-redirect';
 import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
 import { OriginatorUnavailableError } from '../ceypay/originator';
@@ -204,6 +205,7 @@ export class BankAccountService implements OnModuleInit {
     private readonly ceypassKyc: CeyPassKycService,
     private readonly ceypass: CeyPassApiService,
     private readonly ceypassEvents: CeyPassEventsService,
+    private readonly inbox: InboxService,
   ) {}
 
   onModuleInit(): void {
@@ -1119,6 +1121,7 @@ export class BankAccountService implements OnModuleInit {
       `✅ <b>Bank account verified</b>\n` +
         `${escapeHtml(row.bank_name)} ${maskAccountNumber(row.account_number)} is ready. You can now receive payouts to it.`,
     );
+    await this.inbox.bankAccountVerified(row);
     this.logger.log(`Bank account ${id} verified by ${reviewer}`);
     return row;
   }
@@ -1153,6 +1156,7 @@ export class BankAccountService implements OnModuleInit {
         `${escapeHtml(row.bank_name)} ${maskAccountNumber(row.account_number)}: ${escapeHtml(reason)}\n` +
         `You can add another account.`,
     );
+    await this.inbox.bankAccountRejected(row);
     this.logger.log(`Bank account ${id} rejected by ${reviewer}: ${reason}`);
     return row;
   }

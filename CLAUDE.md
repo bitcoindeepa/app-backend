@@ -155,6 +155,12 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
    - **New tables:** readable through MCP from the next boot. Name credential columns so `isSensitiveColumn` hides them, or add the table to `EXTRA_SENSITIVE_TABLES`
    - Every tool call (refused ones too) goes to the audit trail (`audit_log`, source `MCP`, entity `mcp_request`: admin, client, tool, SQL, params, row count or error; never results)
 
+17. **Notification Module** (`src/modules/notification/`) - push notifications for the web/PWA app and the member's inbox, like CeyFi's (CeyPay-BE `ceyfi-push.service.ts` / `ceyfi-inbox.service.ts`)
+   - `NotificationModule` (global: `PushService`, `InboxService`, so any module notifies without an import cycle through `AuthModule`) and `NotificationApiModule` (the routes)
+   - **Web Push without a library** (`web-push.ts`): the message encryption of RFC 8291 (aes128gcm, one record) and the VAPID identity of RFC 8292 on `node:crypto`; `web-push.spec.ts` checks it against the RFC's example message. Keys: `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` (base64url, the same format as the `web-push` package; `bun run push:vapid-keys`), `VAPID_SUBJECT` (default `mailto:support@bitcoindeepa.com`). Both unset = push off: `GET /push/key` answers `{ key: null }` and the app hides the switch. Changing the pair makes every device subscribe again (the app does it on its next start)
+   - `push_subscription`: one row per browser / installed PWA, unique on `endpoint` (a device signed in to another member moves to them, categories reset), per-device `categories` (`MONEY`, `ACCOUNT`; `SYSTEM` always), at most 10 per member (the least recently registered go). Only endpoints on the browsers' push services are accepted (`isPushServiceUrl`: FCM, Mozilla, Apple, Windows; https, no port), since the server POSTs to them. A 404/410 from the push service deletes the row; other failures set `failed_at`. TTL 1 day, urgency high for `MONEY`. The endpoint and keys are bearer secrets for the device: the table is in `EXTRA_SENSITIVE_TABLES` and not granted to the analytics role
+   - `notification`: the inbox, one row per event, unique on (`user_id`, `kind`, `source_id`), so a retried webhook or a second settlement path never notifies twice. `InboxService.notify` writes the row, then pushes it (the payload carries its `id`, `kind`, `category`, `title`, `body`, `url`, `tag`); it never throws. Call the event methods after the change is committed: `buySettled` (`SettlementService.markSettled`, `BUY_SETTLED` / `DCA_SETTLED`), `sellCompleted` / `sellRefunded` (sell), `kycResult` (`UserService.applyDiditResult`, on a change to `APPROVED` / `DECLINED` / `IN_REVIEW`), `bankAccountVerified` / `bankAccountRejected` (bank account). The Telegram DMs (`notifyUser`) are sent as before; push also reaches members who joined without Telegram. Add a new event as a method there (all member-facing wording lives in that file); never put an amount the member didn't see, a reviewer's free text or a link from outside the app in a push
+
 ### Database Schema
 
 **Tables:**
@@ -171,6 +177,7 @@ This is a NestJS-based backend service for the BitcoinDeepa DCA (Dollar Cost Ave
 - `exchange_rate_log`: BTC/LKR rate history (BTC/USD, USDT/LKR, BTC/LKR, `is_active` = the current row, at most one)
 - `sell_order`: Sell orders (sats, gross LKR, fee LKR, bank charge LKR, BTC/LKR rate, promised LKR, CeyPay quote/payment ids, bank ref, status, retries)
 - `admin_jwks`, `admin_oauth_*`: OAuth server for the DB MCP (signing keys, clients, tokens, consents; Better Auth's schema in snake_case)
+- `push_subscription`: Web Push devices (endpoint, keys, platform, per-device categories, last sent / failed); `notification`: the member's inbox (kind, category, source, title, body, app path, read_at)
 - `audit_log`: the audit trail (action READ/CREATE/UPDATE/DELETE/SIGN_IN/SIGN_OUT/CONSENT, entity type + id, source ADMIN/MCP, admin, `actor_email`, `succeeded`, `snapshot` jsonb, IP, user agent)
 
 **Relationships:**
@@ -285,6 +292,9 @@ DIDIT_CALLBACK_BASE_URL=https://your-app-domain.com  # Your application base URL
 DIDIT_CONSOLE_PATH=https://business.didit.me/console/<org>/<app>/users  # Optional: session links in Lark messages
 LARK_KYC_WEBHOOK_URL=  # Optional: Lark KYC group custom bot; a card when a session goes In Review
 LARK_KYC_WEBHOOK_SECRET=  # Optional: the bot's signing secret, if signature verification is on
+VAPID_PUBLIC_KEY=  # Optional: Web Push for the web/PWA app (bun run push:vapid-keys); both keys unset = push off
+VAPID_PRIVATE_KEY=  # Optional: its private key (secret store)
+VAPID_SUBJECT=  # Optional: mailto: or https: contact for the push services (default mailto:support@bitcoindeepa.com)
 
 # One-time buys (optional; defaults shown)
 BUY_MIN_LKR=100
@@ -397,6 +407,16 @@ PORT=3000
 - `POST /mcp` - read-only DB MCP (Bearer OAuth access token from the admin sign-in; 401 with `WWW-Authenticate: Bearer resource_metadata=...`)
 - `GET /.well-known/oauth-protected-resource[/mcp]`, `GET /.well-known/oauth-authorization-server[/api/admin-auth]`, `GET /.well-known/openid-configuration[/api/admin-auth]` - OAuth discovery (public)
 - `/api/admin-auth/oauth2/*` (`authorize`, `token`, `consent`, `userinfo`, `revoke`, ...), `/api/admin-auth/jwks` - the OAuth server (Better Auth)
+
+### Push notifications and inbox (member session)
+- `GET /push/key` - `{ key }`: the VAPID public key to subscribe with, null when push is off
+- `POST /push { endpoint, p256dh, auth, platform: ios_pwa|android|desktop|browser, userAgent? }` - register this device (upsert; the app calls it on every start) → `{ endpoint, platform, categories: { MONEY, ACCOUNT } }`; 400 for an endpoint that isn't a browser push service, 503 when push is off
+- `PATCH /push { endpoint, money?, account? }` - this device's category switches; 404 when the device isn't the caller's
+- `DELETE /push { endpoint }` - stop push to this device (204, idempotent)
+- `POST /push/test { endpoint }` - a sample push to this device → `{ delivered }`; 429 within 20 s of the last
+- `GET /notifications?before=&limit=` - newest first (`limit` 1-50, default 20) → `{ items: [{ id, kind, category, title, body, url, read, createdAt }], unread, next }`
+- `POST /notifications/read { ids? }` - mark these (or all) read → `{ unread }`
+Writes need a real session (a legacy JWT gets 403 `relogin_required`), except `DELETE /push`.
 
 ### Bank accounts
 - `GET /bank-accounts/banks` - Supported banks (CeyPay list, cached 1h)
