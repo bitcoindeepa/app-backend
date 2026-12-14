@@ -19,6 +19,7 @@ import {
 import { CurrentUser } from '../auth/user.decorator';
 import type { RequestWithUser } from '../auth/conditional-auth.guard';
 import { requestBotUser } from '../member-wallet/member-wallet';
+import { WalletMatchGuard } from '../member-wallet/wallet-match.guard';
 import { P2pEnabledGuard } from '../../common/p2p-enabled';
 import { P2pResolveDto, P2pSendDto } from './dto/p2p.dto';
 import { P2pService, type P2pResult } from './p2p.service';
@@ -61,9 +62,12 @@ export class P2pController {
   }
 
   /** 200 when final (completed/failed), 202 while it's still going */
-  /** Web: each send needs a passkey approval for it (PasskeyApprovalGuard) */
+  /**
+   * Web: each send needs a passkey approval for it (PasskeyApprovalGuard),
+   * from the wallet the screen shows (`wallet_id`, WalletMatchGuard)
+   */
   @Post('send')
-  @UseGuards(PasskeyApprovalGuard)
+  @UseGuards(WalletMatchGuard, PasskeyApprovalGuard)
   @RequirePasskeyApproval('p2p_send')
   async send(
     @CurrentUser() user: RequestUser,

@@ -31,6 +31,12 @@ import {
 } from './dto/passkey.dto';
 import { approvalKey } from './approval-action';
 import { PasskeyService } from './passkey.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import {
+  walletLabel,
+  walletView,
+  type WalletView,
+} from '../member-wallet/member-wallet';
 
 type RequestUser = RequestWithUser['user'];
 
@@ -51,6 +57,7 @@ export class PasskeyController {
   constructor(
     private readonly passkeys: PasskeyService,
     private readonly telegramLogger: TelegramLoggerService,
+    private readonly wallets: MemberWalletService,
   ) {}
 
   @Get()
@@ -115,16 +122,22 @@ export class PasskeyController {
 
   /**
    * Options to approve one send or sale payment (web). The approval goes
-   * with that request in X-Passkey-Assertion and works for it only.
+   * with that request in X-Passkey-Assertion and works for it only. A send
+   * is approved for the session's wallet: `wallet_id` (the wallet the screen
+   * shows) must be it (409 wallet_mismatch). `wallet`: the wallet the money
+   * leaves from (a sale's own), for the approval sheet; null when unknown.
    */
   @Post('approve/options')
   @UseGuards(ConditionalAuthGuard, SessionRequiredGuard)
   @HttpCode(HttpStatus.OK)
-  approvalOptions(
+  async approvalOptions(
     @CurrentUser() user: RequestUser,
     @Body() body: ApprovalOptionsDto,
   ) {
-    const action = approvalKey(body.action, body);
+    const action = approvalKey(body.action, {
+      ...body,
+      wallet_id: user.wallet?.id,
+    });
     if (!action) {
       throw new BadRequestException(
         body.action === 'p2p_send'
@@ -132,7 +145,18 @@ export class PasskeyController {
           : 'order_id is required',
       );
     }
-    return this.passkeys.approvalOptions(user, action);
+    let wallet: WalletView | null = null;
+    if (body.action === 'p2p_send') {
+      await this.wallets.assertClaim(user, body.wallet_id);
+      wallet = user.wallet ? walletView(user.wallet) : null;
+    } else if (body.order_id) {
+      const sale = await this.wallets.walletOfSale(user.id, body.order_id);
+      wallet = sale
+        ? { id: sale.id, kind: sale.kind, label: walletLabel(sale) }
+        : null;
+    }
+    const options = await this.passkeys.approvalOptions(user, action);
+    return { ...options, wallet };
   }
 
   /** Remove one (needs an unlocked web session); removing the last turns the lock off */

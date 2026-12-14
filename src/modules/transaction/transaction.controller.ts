@@ -24,7 +24,6 @@ import {
 } from '../auth/conditional-auth.guard';
 import { AdminKeyGuard } from '../auth/admin-key.guard';
 import { CurrentUser } from '../auth/user.decorator';
-import { JwtPayload } from '../auth/auth.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { BitcoinDeepaService } from '../bitcoindeepa/bitcoindeepa.service';
 import { errorMessage } from '../../common/error-message';
@@ -203,7 +202,7 @@ export class TransactionController {
   @UseGuards(ConditionalAuthGuard)
   @AllowWithoutCeyPass()
   async getUserTransactions(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Query('page') page?: string,
     @Query('limit') limit?: string,
     @Query('include_pending') includePending?: string,
@@ -211,21 +210,27 @@ export class TransactionController {
     const pageNum = parseIntParam(page, 1, 1, 10_000);
     const limitNum = parseIntParam(limit, 10, 1, 100);
 
-    // Read-only: not logged to the ops group (page loads drown real actions)
+    // Read-only: not logged to the ops group (page loads drown real actions).
+    // The request's wallet only, like the balance (dca-summary)
     return this.transactionService.getTransactionsByUserIdPaginated(
       user.id,
       pageNum,
       limitNum,
       includePending === 'true',
+      user.wallet,
     );
   }
 
   @Get('latest')
   @UseGuards(ConditionalAuthGuard)
   @AllowWithoutCeyPass()
-  async getLatestTransaction(@CurrentUser() user: JwtPayload) {
+  async getLatestTransaction(@CurrentUser() user: RequestWithUser['user']) {
+    // The plan of the request's wallet (404 when it pays into another one)
     const transaction =
-      await this.transactionService.getLatestTransactionForUser(user.id);
+      await this.transactionService.getLatestTransactionForUser(
+        user.id,
+        user.wallet,
+      );
 
     if (!transaction) {
       throw new NotFoundException('No transactions found');

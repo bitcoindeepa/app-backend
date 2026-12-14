@@ -173,6 +173,12 @@ export interface SellOrderView {
   createdAt: string;
   completedAt: string | null;
   /**
+   * The wallet the sale is from (member_wallet.id); null for a sale from
+   * before wallets (the member's primary wallet). /sell/orders lists every
+   * wallet's sales: the app filters by this to show one wallet's.
+   */
+  walletId: string | null;
+  /**
    * While COLLECTING: the user must approve the payment (in the bot chat, or
    * in the app when payInApp) before expiresAt. state: requesting (asking the
    * bot), pending (waiting for the user), awaiting_confirmation (approved;
@@ -229,6 +235,7 @@ export const toSellOrderView = (row: SellOrderRow): SellOrderView => ({
   completedAt: row.completed_at
     ? new Date(row.completed_at).toISOString()
     : null,
+  walletId: row.wallet_id ?? null,
   collect:
     row.status === SellStatus.COLLECTING && row.collect_expires_at
       ? {

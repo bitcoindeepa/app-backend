@@ -103,6 +103,24 @@ export function walletRequired(): ConflictException {
   });
 }
 
+/**
+ * 409 wallet_mismatch: a money request named a wallet other than the one
+ * this session works with (switched in another tab of the same browser), or
+ * named none while the member has several (web). The app reloads its wallet
+ * and asks again; nothing was done.
+ */
+export function walletMismatch(): ConflictException {
+  return new ConflictException({
+    code: 'wallet_mismatch',
+    message:
+      'Your wallet changed in another tab. Check which wallet you are using and try again.',
+  });
+}
+
+/** The wallet a request names (`wallet_id`), as we store ids; null for none */
+export const claimedWalletId = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null;
+
 /** The wallet columns `botUserOf` reads (also from a join) */
 export type WalletRef = Pick<
   MemberWallet,

@@ -1789,19 +1789,60 @@ export class TransactionService {
    * so a buy shows the moment the member is back from PayHere instead of when
    * its webhook lands. Opt-in: builds that predate the item type would read
    * it as a purchase.
+   *
+   * `wallet`: the request's (member-wallet.ts): only what was paid into or
+   * sold from it (records without a wallet are the member's primary
+   * wallet's); null = none yet (an empty history); undefined = the whole
+   * member, as before.
    */
   async getTransactionsByUserIdPaginated(
     user_id: string,
     page: number,
     limit: number,
     includePending = false,
+    wallet?: SelectedWallet | null,
   ): Promise<PaginatedTransactions> {
+    if (wallet === null) {
+      return {
+        transactions: [],
+        total_count: 0,
+        total_pages: 0,
+        current_page: page,
+        has_more: false,
+      };
+    }
     const result = await this.redisService.getOrSet(
-      CacheKeys.transaction.list(user_id, page, limit, includePending),
+      CacheKeys.transaction.list(
+        user_id,
+        page,
+        limit,
+        includePending,
+        wallet?.id,
+      ),
       120,
-      () => this.loadTransactionsPage(user_id, page, limit, includePending),
+      async () =>
+        this.loadTransactionsPage(
+          user_id,
+          page,
+          limit,
+          includePending,
+          await this.walletScope(user_id, wallet),
+        ),
     );
     return result!;
+  }
+
+  /**
+   * Narrows a query to one wallet's records: its own, and (for the member's
+   * primary wallet) the ones without a wallet, written before wallets
+   */
+  private async walletScope(
+    user_id: string,
+    wallet: SelectedWallet | undefined,
+  ): Promise<WalletScope | undefined> {
+    if (!wallet) return undefined;
+    const primaryId = await this.memberWallets.primaryWalletIdFor(user_id);
+    return { id: wallet.id, withUnassigned: primaryId === wallet.id };
   }
 
   private async loadTransactionsPage(
@@ -1809,6 +1850,7 @@ export class TransactionService {
     page: number,
     limit: number,
     includePending: boolean,
+    scope?: WalletScope,
   ): Promise<PaginatedTransactions> {
     const knex = this.knexService.knex;
     // Purchases and sales as one list, so a page is cut across both
@@ -1816,6 +1858,7 @@ export class TransactionService {
       const sources = knex('transaction')
         .select(knex.raw("'BUY' as type"), 'payhere_pay_id as id', 'created_at')
         .where('user_id', user_id)
+        .where((w) => inWallet(w, 'wallet_id', scope))
         .unionAll(
           knex('sell_order')
             .select(
@@ -1824,6 +1867,7 @@ export class TransactionService {
               'created_at',
             )
             .where('user_id', user_id)
+            .where((w) => inWallet(w, 'wallet_id', scope))
             .whereNotIn('status', NOT_IN_HISTORY_SELL_STATUSES),
         );
       if (includePending) {
@@ -1837,6 +1881,7 @@ export class TransactionService {
               'o.created_at',
             )
             .where('o.user_id', user_id)
+            .where((w) => inWallet(w, 'o.wallet_id', scope))
             .where('o.kind', 'ONE_TIME')
             .where('o.expires_at', '>', knex.raw('now()'))
             .whereNotExists((q) => {
@@ -2141,22 +2186,35 @@ export class TransactionService {
     }));
   }
 
+  /**
+   * The latest charge of the member's active plan. `wallet`: the request's:
+   * null when the plan pays into another wallet (or there is none yet);
+   * undefined = the member's plan, as before.
+   */
   async getLatestTransactionForUser(
     user_id: string,
+    wallet?: SelectedWallet | null,
   ): Promise<Record<string, unknown> | null> {
+    if (wallet === null) return null;
     return this.redisService.getOrSet(
-      CacheKeys.transaction.latest(user_id),
+      CacheKeys.transaction.latest(user_id, wallet?.id),
       60,
-      () => this.loadLatestTransaction(user_id),
+      async () =>
+        this.loadLatestTransaction(
+          user_id,
+          await this.walletScope(user_id, wallet),
+        ),
     );
   }
 
   private async loadLatestTransaction(
     user_id: string,
+    scope?: WalletScope,
   ): Promise<Record<string, unknown> | null> {
     const activeSubscription: Subscription | undefined = await this.knexService
       .knex<Subscription>('subscription')
       .where('user_id', user_id)
+      .where((w) => inWallet(w, 'wallet_id', scope))
       .where('is_active', true)
       .orderBy('created_at', 'desc')
       .first();
@@ -2363,6 +2421,9 @@ export class TransactionService {
   /** Clear every per-user cache that a payment can change. Never throws. */
   async invalidateUserCaches(user_id: string): Promise<void> {
     await this.redisService.del(CacheKeys.transaction.latest(user_id));
+    await this.redisService.delByPattern(
+      CacheKeys.transaction.latestWallets(user_id),
+    );
     await this.redisService.del(CacheKeys.transaction.dcaSummary(user_id));
     await this.redisService.delByPattern(
       CacheKeys.transaction.dcaSummaryWallets(user_id),
@@ -2372,6 +2433,24 @@ export class TransactionService {
       CacheKeys.patterns.userTransactionLists(user_id),
     );
   }
+}
+
+/** One wallet's records (TransactionService.walletScope) */
+interface WalletScope {
+  id: string;
+  /** Records without a wallet count too: this is the primary wallet */
+  withUnassigned: boolean;
+}
+
+/** `column` is the scope's wallet (no scope: every record, as before) */
+function inWallet(
+  q: Knex.QueryBuilder,
+  column: string,
+  scope: WalletScope | undefined,
+): void {
+  if (!scope) return;
+  void q.where(column, scope.id);
+  if (scope.withUnassigned) void q.orWhereNull(column);
 }
 
 /** How long a member's dca-summary (wallet balance included) is cached */

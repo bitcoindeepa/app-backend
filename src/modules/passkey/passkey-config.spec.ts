@@ -99,6 +99,29 @@ describe('approvalKey', () => {
     expect(approvalKey('sell_pay', {})).toBeNull();
   });
 
+  it("binds a send to the wallet it leaves from (the session's)", () => {
+    const body = {
+      to_telegram_id: 100000002,
+      amount: 1000,
+      idempotency_key: 'k1',
+    };
+    const a = '0c3b9a3e-1d2f-4a5b-8c6d-7e8f9a0b1c2d';
+    const b = '1d4cab4f-2e30-4b6c-9d7e-8f9a0b1c2d3e';
+    expect(approvalKey('p2p_send', { ...body, wallet_id: a })).toBe(
+      `p2p_send@${a}:100000002:1000:k1`,
+    );
+    expect(
+      approvalKey('p2p_send', { ...body, wallet_id: a.toUpperCase() }),
+    ).toBe(approvalKey('p2p_send', { ...body, wallet_id: a }));
+    expect(approvalKey('p2p_send', { ...body, wallet_id: b })).not.toBe(
+      approvalKey('p2p_send', { ...body, wallet_id: a }),
+    );
+    // No key can pass for another wallet's: the wallet comes before it
+    expect(
+      approvalKey('p2p_send', { ...body, idempotency_key: `k1@${a}` }),
+    ).not.toBe(approvalKey('p2p_send', { ...body, wallet_id: a }));
+  });
+
   it('binds a sale payment to its order', () => {
     expect(approvalKey('sell_pay', { order_id: 'ABC-1' })).toBe(
       'sell_pay:abc-1',

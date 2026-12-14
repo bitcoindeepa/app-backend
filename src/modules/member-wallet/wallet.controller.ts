@@ -34,7 +34,8 @@ export class SelectWalletDto {
 type RequestUser = RequestWithUser['user'];
 
 interface WalletList {
-  wallets: (WalletView & { selected: boolean })[];
+  /** primary: the wallet records from before wallets (null wallet_id) belong to */
+  wallets: (WalletView & { selected: boolean; primary: boolean })[];
   /** null: none yet (the app shows "Set up your wallet") */
   selected_wallet_id: string | null;
 }
@@ -139,12 +140,16 @@ export class WalletController {
     selectedId: string | null,
   ): Promise<WalletList> {
     const rows = await this.wallets.walletsOf(userId);
+    const primaryId = rows.length
+      ? await this.wallets.primaryWalletIdFor(userId)
+      : null;
     return {
       wallets: rows.map((w) => ({
         id: w.id,
         kind: w.kind,
         label: walletLabel(w),
         selected: w.id === selectedId,
+        primary: w.id === primaryId,
       })),
       selected_wallet_id: selectedId,
     };

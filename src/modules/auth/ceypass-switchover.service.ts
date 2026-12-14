@@ -358,6 +358,13 @@ export class CeyPassSwitchoverService {
    * becomes one of M's wallets, in one transaction that locks both rows and
    * checks again that nothing changed and T still holds nothing (its sats
    * were read before). `linkId`: M must still hold that CeyPass link.
+   *
+   * T may hold a dead CeyPass link (needs_reconnect), even to another CeyPass
+   * account than M's. That doesn't stop it: the "same CeyPass account only"
+   * reconnect rule (CeyPassAccountService.reconnectRule) keeps a member's
+   * data with the CeyPass account it belongs to, and T has none (checked
+   * again here, under the lock). Refusing would only strand that Telegram
+   * account. Only a live link to another account (liveCeyPassLink) stops it.
    */
   private async retireInto(
     tId: string,

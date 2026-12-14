@@ -8,7 +8,9 @@ import {
 } from '../user/member-id';
 import {
   botUserOf,
+  claimedWalletId,
   walletLabel,
+  walletMismatch,
   type MemberWallet,
   type SelectedWallet,
 } from './member-wallet';
@@ -113,6 +115,61 @@ export class MemberWalletService {
     }
     const primary = await this.primaryWalletOf(member);
     return primary ? this.selected(primary) : undefined;
+  }
+
+  /**
+   * A money request names the wallet its screen shows (`wallet_id`). The
+   * selected wallet is the session's, and every tab of a browser shares the
+   * session, so a switch in one tab must not move money from a wallet another
+   * tab isn't showing. 409 wallet_mismatch when the request names another
+   * wallet, or (web, member with several wallets) names none. Passes when
+   * the request's wallet is unresolved (the mock user, a legacy JWT) or none
+   * yet (the route answers wallet_required). A Mini App session's wallet is
+   * fixed, so it may leave `wallet_id` out.
+   */
+  async assertClaim(
+    user: {
+      id: string;
+      sessionKind?: string;
+      wallet?: SelectedWallet | null;
+    },
+    claimed: unknown,
+  ): Promise<void> {
+    const wallet = user.wallet;
+    if (!wallet) return;
+    const named = claimedWalletId(claimed);
+    if (named) {
+      if (named !== wallet.id.toLowerCase()) throw walletMismatch();
+      return;
+    }
+    if (user.sessionKind !== 'web') return;
+    if ((await this.walletsOf(user.id)).length > 1) throw walletMismatch();
+  }
+
+  /**
+   * The wallet a sale collects from (its own, or the member's primary one for
+   * a sale from before wallets), for the passkey approval sheet. Undefined
+   * when the sale isn't this member's.
+   */
+  async walletOfSale(
+    userId: string,
+    orderId: string,
+  ): Promise<MemberWallet | undefined> {
+    if (!UUID.test(orderId)) return undefined;
+    const order = await this.knexService
+      .knex('sell_order')
+      .where({ id: orderId, user_id: userId })
+      .first<{ wallet_id: string | null } | undefined>('wallet_id');
+    if (!order) return undefined;
+    if (order.wallet_id) {
+      const wallet = await this.walletById(order.wallet_id);
+      return wallet?.user_id === userId ? wallet : undefined;
+    }
+    const member = await this.knexService
+      .knex<MemberIds>('user')
+      .where('id', userId)
+      .first('id', 'telegram_id');
+    return member ? this.primaryWalletOf(member) : undefined;
   }
 
   /**

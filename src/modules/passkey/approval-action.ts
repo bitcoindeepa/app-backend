@@ -2,7 +2,11 @@
  * What a passkey approval approves. The key is stored with the challenge
  * when the app asks for one (POST /passkey/approve/options) and rebuilt from
  * the real request by PasskeyApprovalGuard, so an approval for one send
- * (recipient, amount, idempotency key) or one sale can't be used for another.
+ * (recipient, amount, idempotency key, and the wallet it leaves from) or one
+ * sale can't be used for another. A send's wallet is the session's on both
+ * sides (never the body's): approved from wallet A, then switched to B in
+ * another tab, the send no longer matches its approval. A sale pays from its
+ * own wallet, which the order already names.
  */
 export type ApprovalKind = 'p2p_send' | 'sell_pay';
 
@@ -11,6 +15,8 @@ export interface ApprovalInput {
   amount?: unknown;
   idempotency_key?: unknown;
   order_id?: unknown;
+  /** The session's wallet (user.wallet.id); absent when unresolved */
+  wallet_id?: unknown;
 }
 
 const part = (value: unknown): string =>
@@ -39,7 +45,9 @@ export function approvalKey(
     const amount = whole(input.amount);
     const key = part(input.idempotency_key);
     if (to === null || amount === null || !key) return null;
-    return `p2p_send:${to}:${amount}:${key}`;
+    const wallet = part(input.wallet_id).toLowerCase();
+    // The wallet goes before the free-text key, so no key can fake it
+    return `p2p_send${wallet ? `@${wallet}` : ''}:${to}:${amount}:${key}`;
   }
   const order = part(input.order_id).toLowerCase();
   return order ? `sell_pay:${order}` : null;

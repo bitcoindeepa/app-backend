@@ -27,9 +27,9 @@ interface WalletRow {
 }
 
 const PROFILE = {
-  first_name: 'Nimal',
-  last_name: 'Perera',
-  email: 'nimal@example.com',
+  first_name: 'Test',
+  last_name: 'Member',
+  email: 'member@example.com',
   phone: '0771234567',
   address: 'No.1, Galle Road',
   city: 'Colombo',
@@ -78,7 +78,7 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       account_id: id,
       ceypass_link_id: `lnk_${id.replace(/-/g, '').slice(0, 16)}`,
       kyc_status: 'APPROVED',
-      kyc_full_name: 'Nimal Perera',
+      kyc_full_name: 'Test Member',
       ...PROFILE,
       ...extra,
     });
@@ -188,7 +188,13 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       expect(wallet).toMatchObject({ kind: 'web', app_account_id: id });
       expect(first.body).toEqual({
         wallets: [
-          { id: wallet.id, kind: 'web', label: 'Web wallet', selected: true },
+          {
+            id: wallet.id,
+            kind: 'web',
+            label: 'Web wallet',
+            selected: true,
+            primary: true,
+          },
         ],
         selected_wallet_id: wallet.id,
       });
@@ -276,6 +282,12 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       const list = await http().get('/wallets').set(bearer(token)).expect(200);
       expect(list.body.selected_wallet_id).toBe(recent.id);
       expect(list.body.wallets).toHaveLength(3);
+      // Old records (no wallet) belong to the web member's own web wallet
+      expect(
+        list.body.wallets
+          .filter((w: { primary: boolean }) => w.primary)
+          .map((w: { id: string }) => w.id),
+      ).toEqual([web.id]);
 
       // The balance read is the selected wallet's, as the bot names it
       await http().get('/p2p/me').set(bearer(token)).expect(200);
@@ -304,7 +316,7 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       const buy = await http()
         .post('/buy/payhere-link')
         .set(bearer(token))
-        .send({ amount_lkr: 5000 })
+        .send({ amount_lkr: 5000, wallet_id: web.id })
         .expect(201);
       const order = await ctx
         .knex('buy_order')
@@ -321,7 +333,7 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       const plan = await http()
         .post('/subscription/payhere-link')
         .set(bearer(token))
-        .send({ package_id: PACKAGE_WEEKLY })
+        .send({ package_id: PACKAGE_WEEKLY, wallet_id: recent.id })
         .expect(201);
       const planOrder = new URL(plan.body.link as string).searchParams.get(
         'order_id',
@@ -365,19 +377,19 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       const a = await telegramWallet(id, '100000041', new Date());
       const b = await telegramWallet(id, '100000042');
       const token = await sessionFor(id);
-      const buy = () =>
+      const buy = (walletId: string) =>
         http()
           .post('/buy/payhere-link')
           .set(bearer(token))
-          .send({ amount_lkr: 100_000 }); // BUY_MAX_LKR; daily 250,000
-      await buy().expect(201); // into a (the default)
+          .send({ amount_lkr: 100_000, wallet_id: walletId }); // BUY_MAX_LKR; daily 250,000
+      await buy(a.id).expect(201); // into a (the default)
       await http()
         .post('/wallets/select')
         .set(bearer(token))
         .send({ wallet_id: b.id })
         .expect(200);
-      await buy().expect(201); // into b
-      await buy().expect(400); // 300,000 today across both
+      await buy(b.id).expect(201); // into b
+      await buy(b.id).expect(400); // 300,000 today across both
       const orders = await ctx
         .knex<{ user_id: string; wallet_id: string | null }>('buy_order')
         .where({ user_id: id })
@@ -412,6 +424,205 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         kind: 'user',
         userId: USER,
       });
+    });
+  });
+
+  describe('a tab showing another wallet (one session, one selected wallet)', () => {
+    it('web money requests must name the session wallet when the member has several (409 wallet_mismatch)', async () => {
+      const id = await webMember();
+      const a = await telegramWallet(id, '100000081', new Date());
+      const b = await telegramWallet(id, '100000082');
+      const token = await sessionFor(id); // a: the most recently used
+      const requests: [string, Record<string, unknown>][] = [
+        ['/buy/payhere-link', { amount_lkr: 5000 }],
+        ['/subscription/payhere-link', { package_id: PACKAGE_WEEKLY }],
+        ['/sell/quote', { sats: 20000 }],
+        [
+          '/p2p/send',
+          {
+            to_telegram_id: Number(OTHER_USER),
+            amount: 1000,
+            idempotency_key: 'mw-send-1',
+          },
+        ],
+      ];
+      for (const [path, body] of requests) {
+        // None named (a stale build), or the wallet another tab switched from
+        for (const named of [{}, { wallet_id: b.id }]) {
+          const res = await http()
+            .post(path)
+            .set(bearer(token))
+            .send({ ...body, ...named });
+          expect([path, res.status, res.body.code]).toEqual([
+            path,
+            409,
+            'wallet_mismatch',
+          ]);
+        }
+      }
+      // Nothing was done
+      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
+      expect(await ctx.knex('buy_order').where({ user_id: id })).toEqual([]);
+      expect(await ctx.knex('sell_order').where({ user_id: id })).toEqual([]);
+
+      // The wallet the session works with goes through (any letter case)
+      const buy = await http()
+        .post('/buy/payhere-link')
+        .set(bearer(token))
+        .send({ amount_lkr: 5000, wallet_id: a.id.toUpperCase() })
+        .expect(201);
+      expect(
+        await ctx
+          .knex('buy_order')
+          .where({ order_id: buy.body.order_id })
+          .first(),
+      ).toMatchObject({ wallet_id: a.id });
+    });
+
+    it('the Mini App may leave it out (its wallet is fixed), but never names another', async () => {
+      const id = await webMember();
+      const tg = await telegramWallet(id, '100000083');
+      const other = await telegramWallet(id, '100000084', new Date());
+      const token = await sessionFor(id, 'miniapp', tg.id);
+      const buy = await http()
+        .post('/buy/payhere-link')
+        .set(bearer(token))
+        .send({ amount_lkr: 5000 })
+        .expect(201);
+      expect(
+        await ctx
+          .knex('buy_order')
+          .where({ order_id: buy.body.order_id })
+          .first(),
+      ).toMatchObject({ wallet_id: tg.id });
+      const res = await http()
+        .post('/buy/payhere-link')
+        .set(bearer(token))
+        .send({ amount_lkr: 5000, wallet_id: other.id })
+        .expect(409);
+      expect(res.body).toMatchObject({ code: 'wallet_mismatch' });
+    });
+  });
+
+  describe('history per wallet', () => {
+    it("lists, and dates the latest charge, from the session's wallet only; records without one are the primary wallet's", async () => {
+      // USER's primary wallet is their own Telegram account's
+      const own = await telegramWallet(USER, USER, new Date());
+      const second = await telegramWallet(USER, '100000091');
+      const token = await sessionFor(USER);
+      const ago = (minutes: number) =>
+        ctx.knex.raw(`now() - interval '${minutes} minutes'`);
+      await ctx.knex('subscription').insert({
+        payhere_sub_id: 'S-OWN',
+        user_id: USER,
+        package_id: PACKAGE_WEEKLY,
+        is_active: true,
+        wallet_id: own.id,
+      });
+      await ctx.knex('transaction').insert([
+        {
+          payhere_pay_id: 'P-OLD',
+          user_id: USER,
+          status: 'SUCCESS',
+          payhere_sub_id: 'S-OWN',
+          created_at: ago(30),
+        },
+        {
+          payhere_pay_id: 'P-OWN',
+          user_id: USER,
+          status: 'SUCCESS',
+          payhere_sub_id: 'S-OWN',
+          wallet_id: own.id,
+          created_at: ago(20),
+        },
+        {
+          payhere_pay_id: 'P-SECOND',
+          user_id: USER,
+          status: 'SUCCESS',
+          wallet_id: second.id,
+          created_at: ago(10),
+        },
+      ]);
+      const [bank] = await ctx
+        .knex('user_bank_account')
+        .insert({
+          user_id: USER,
+          bank_code: 7010,
+          bank_name: 'Bank of Ceylon',
+          account_number: '0012345678',
+          account_name: 'Test User',
+          status: 'VERIFIED',
+          statement_key: `statements/${USER}/s.pdf`,
+        })
+        .returning('id');
+      const sale = randomUUID();
+      await ctx.knex('sell_order').insert({
+        id: sale,
+        user_id: USER,
+        user_bank_account_id: bank.id,
+        wallet_id: second.id,
+        status: 'PAYOUT_PENDING',
+        sats: 20000,
+        fee_basis_points: 100,
+        btc_lkr_buying_rate: 21450000,
+        gross_lkr: 4290,
+        fee_lkr: 43,
+        bank_charge_lkr: 30,
+        amount_lkr: 4217,
+        expires_at: new Date(Date.now() + 60_000),
+      });
+      const ids = async (as = token) => {
+        const res = await http()
+          .get('/transaction/list')
+          .set(bearer(as))
+          .expect(200);
+        return (
+          res.body.transactions as {
+            type: string;
+            payhere_pay_id?: string;
+            sell_order?: { id: string };
+          }[]
+        ).map((t) => t.payhere_pay_id ?? t.sell_order?.id);
+      };
+
+      expect(await ids()).toEqual(['P-OWN', 'P-OLD']);
+      const latest = await http()
+        .get('/transaction/latest')
+        .set(bearer(token))
+        .expect(200);
+      expect(latest.body.payhere_pay_id).toBe('P-OWN');
+
+      await http()
+        .post('/wallets/select')
+        .set(bearer(token))
+        .send({ wallet_id: second.id })
+        .expect(200);
+      expect(await ids()).toEqual([sale, 'P-SECOND']);
+      // The plan pays into the other wallet
+      await http().get('/transaction/latest').set(bearer(token)).expect(404);
+
+      // /sell/orders lists every wallet's sales, each saying whose it is
+      const orders = await http()
+        .get('/sell/orders')
+        .set(bearer(token))
+        .expect(200);
+      expect(orders.body).toEqual([
+        expect.objectContaining({ id: sale, walletId: second.id }),
+      ]);
+      // The Mini App opened from their own Telegram account sees its wallet,
+      // whatever the web selected
+      expect(await ids(ctx.tokenFor(USER))).toEqual(['P-OWN', 'P-OLD']);
+    });
+
+    it('a web member without a wallet has an empty history', async () => {
+      const id = await webMember();
+      const token = await sessionFor(id);
+      const res = await http()
+        .get('/transaction/list')
+        .set(bearer(token))
+        .expect(200);
+      expect(res.body).toMatchObject({ transactions: [], total_count: 0 });
+      await http().get('/transaction/latest').set(bearer(token)).expect(404);
     });
   });
 
@@ -475,6 +686,82 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
           .get(CeyPassSwitchoverService)
           .attachLinkedTelegrams(id, [{ id: OTHER_USER, username: null }]),
       ).toBe(0);
+    });
+  });
+
+  describe('folding an empty member whose CeyPass link is dead', () => {
+    it("attaches it even when the dead link was another CeyPass account's: it holds nothing to keep", async () => {
+      // M: a member with Telegram, holding CeyPass link `lnk_m`
+      const m = await webMember({ ceypass_link_id: 'lnk_m_account' });
+      await ctx
+        .knex('user')
+        .where({ id: m })
+        .update({ telegram_id: '100000095' });
+      await telegramWallet(m, '100000095');
+      // T: OTHER_USER, empty, whose link to another CeyPass account is dead
+      await ctx.knex('user').where({ id: OTHER_USER }).update({
+        ceypass_link_id: 'lnk_other_account',
+        ceypass_state: 'needs_reconnect',
+      });
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: true,
+        balance: 0,
+        balance_lkr: '0.00',
+      });
+      const switchover = ctx.app.get(CeyPassSwitchoverService);
+
+      // Held data (approved KYC) is never folded, dead link or not
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'APPROVED' });
+      expect(
+        await switchover.attachTelegramWallet(OTHER_USER, 'lnk_m_account'),
+      ).toBeNull();
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'NOT_STARTED' });
+
+      expect(
+        await switchover.attachTelegramWallet(OTHER_USER, 'lnk_m_account'),
+      ).toEqual({ memberId: m });
+      expect(
+        await ctx.knex('user').where({ id: OTHER_USER }).first(),
+      ).toMatchObject({ retired_into: m, telegram_id: null });
+      expect((await openWallets(m)).map((w) => w.telegram_id).sort()).toEqual([
+        '100000002',
+        '100000095',
+      ]);
+      // M keeps its own link; the dead one stays with the retired member
+      expect(await ctx.knex('user').where({ id: m }).first()).toMatchObject({
+        ceypass_link_id: 'lnk_m_account',
+      });
+    });
+
+    it('a live link to another CeyPass account stops it', async () => {
+      const m = await webMember({ ceypass_link_id: 'lnk_m_live' });
+      await ctx
+        .knex('user')
+        .where({ id: m })
+        .update({ telegram_id: '100000096' });
+      await ctx.knex('user').where({ id: OTHER_USER }).update({
+        ceypass_link_id: 'lnk_other_live',
+        ceypass_state: null,
+      });
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: true,
+        balance: 0,
+        balance_lkr: '0.00',
+      });
+      expect(
+        await ctx.app
+          .get(CeyPassSwitchoverService)
+          .attachTelegramWallet(OTHER_USER, 'lnk_m_live'),
+      ).toBeNull();
+      expect(
+        await ctx.knex('user').where({ id: OTHER_USER }).first(),
+      ).toMatchObject({ retired_at: null, telegram_id: OTHER_USER });
     });
   });
 });
