@@ -209,12 +209,17 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         wallet: { id: wallet.id, kind: 'web', label: 'Web wallet' },
       });
       // Money actions work now, from that wallet
-      ctx.p2pBot.request.mockResolvedValue({ status: 200, body: {} });
-      await http().get('/p2p/me').set(bearer(token)).expect(200);
+      ctx.p2pBot.request.mockResolvedValue({
+        status: 200,
+        body: { telegram_id: 0, balance: 0 },
+      });
+      const p2pMe = await http().get('/p2p/me').set(bearer(token)).expect(200);
       expect(botCalls('/api/v1/p2p/me')[0][2]).toEqual({
         kind: 'user',
         userId: id,
       });
+      // The bot's 0 (no Telegram account) is null here
+      expect(p2pMe.body).toEqual({ telegram_id: null, balance: 0 });
     });
 
     it('a bot that will not make it: 503 wallet_unavailable, nothing stored', async () => {
@@ -600,6 +605,17 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         .get('/transaction/latest')
         .set(tab(token, second.id))
         .expect(404);
+      // Its last reward is its own charge, from a tab on either wallet
+      const lastReward = async (headers: Record<string, string>) =>
+        (await http().get('/subscription/current').set(headers).expect(200))
+          .body.last_reward_at as string;
+      const [ownCharge] = await ctx
+        .knex('transaction')
+        .where('payhere_pay_id', 'P-OWN')
+        .select('created_at');
+      const want = new Date(ownCharge.created_at).toISOString();
+      expect(await lastReward(bearer(token))).toBe(want);
+      expect(await lastReward(tab(token, second.id))).toBe(want);
 
       // /sell/orders lists every wallet's sales, each saying whose it is
       const orders = await http()

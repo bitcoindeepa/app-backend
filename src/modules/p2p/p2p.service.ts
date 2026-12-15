@@ -106,7 +106,17 @@ export class P2pService {
 
   /** `botUserId`: the request's wallet as the bot names it (requestBotUser) */
   async me(botUserId: string): Promise<P2pResult> {
-    return this.call('GET', `${P2P_PATH}/me`, user(botUserId), 'read');
+    const result = await this.call(
+      'GET',
+      `${P2P_PATH}/me`,
+      user(botUserId),
+      'read',
+    );
+    // The bot answers 0 for a wallet with no Telegram account (a web wallet)
+    if (result.body.telegram_id === 0) {
+      return { ...result, body: { ...result.body, telegram_id: null } };
+    }
+    return result;
   }
 
   /**

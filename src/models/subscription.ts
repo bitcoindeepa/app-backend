@@ -48,4 +48,9 @@ export interface SubscriptionDetails {
   next_billing_date: Date;
   package_name: string;
   frequency: 'weekly' | 'monthly';
+  /**
+   * When this plan last paid out (its latest successful charge), whichever
+   * wallet the request works with; null before the first one
+   */
+  last_reward_at: Date | null;
 }
