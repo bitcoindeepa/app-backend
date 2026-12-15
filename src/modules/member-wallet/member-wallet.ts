@@ -38,6 +38,12 @@ export interface MemberWallet {
   telegram_id: string | null;
   app_account_id: string | null;
   label: string | null;
+  /**
+   * Telegram wallets: whether CeyPass still links this Telegram account to
+   * the member (null: never confirmed). `unlinked` gates the Mini App opened
+   * from it (telegram-unlink.service.ts)
+   */
+  ceypass_telegram: 'linked' | 'unlinked' | null;
   created_at: Date;
   closed_at: Date | null;
 }
