@@ -146,9 +146,12 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
       expect.stringContaining('CeyPass was connected'),
     );
 
-    // Linked: the next launch doesn't call CeyPass
+    // Linked: later launches only check it still has this Telegram
+    // account, at most every 10 min (telegram-unlink.e2e-spec.ts)
+    answers.push(signedIn());
     expect((await launch()).ceypass).toEqual({ status: 'connected' });
-    expect(calls).toHaveLength(1);
+    expect((await launch()).ceypass).toEqual({ status: 'connected' });
+    expect(calls).toHaveLength(2);
   });
 
   it('sends everyone else to CeyPass: unknown, not allowed, or allowed less', async () => {

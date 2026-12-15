@@ -14,6 +14,7 @@ import { BitcoinDeepaModule } from '../bitcoindeepa/bitcoindeepa.module';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 import { TelegramOffersController } from './telegram-offers.controller';
 import { TelegramOffersService } from './telegram-offers.service';
+import { TelegramUnlinkService } from './telegram-unlink.service';
 
 /** The user-app login routes (/auth/*): CeyPass, passkey, Mini App, logout */
 @Module({
@@ -32,6 +33,7 @@ import { TelegramOffersService } from './telegram-offers.service';
     CeyPassMiniAppService,
     CeyPassSwitchoverService,
     TelegramOffersService,
+    TelegramUnlinkService,
     AuthRateLimiter,
     SessionCleanupService,
   ],

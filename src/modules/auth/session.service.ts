@@ -36,8 +36,10 @@ export interface SessionUser extends JwtPayload {
    */
   locked: boolean;
   /**
-   * The member has connected CeyPass (`user.ceypass_link_id`) and the link
-   * still works (not `needs_reconnect`): the Mini App CeyPass gate
+   * The member has connected CeyPass (`user.ceypass_link_id`), the link
+   * still works (not `needs_reconnect`), and the session's Telegram account
+   * wasn't removed from it (`member_wallet.ceypass_telegram` unlinked): the
+   * Mini App CeyPass gate
    */
   ceypassLinked: boolean;
   /** CeyPass suspended their account (`ceypass_state` on_hold): 403 `account_on_hold` */
@@ -87,6 +89,7 @@ interface SessionRow {
   tg_username: string | null;
   unlocked_at: Date | null;
   has_passkey: boolean;
+  wallet_unlinked: boolean;
   ceypass_link_id: string | null;
   ceypass_state: string | null;
   wallet_id: string | null;
@@ -175,6 +178,10 @@ export class SessionService {
         this.knex.raw(
           'exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey',
         ),
+        // Removed from their CeyPass: its Mini App must connect again
+        this.knex.raw(
+          "exists (select 1 from member_wallet w where w.id = s.wallet_id and w.ceypass_telegram = 'unlinked') as wallet_unlinked",
+        ),
       );
     if (!row) return null;
 
@@ -211,7 +218,9 @@ export class SessionService {
         now.getTime(),
       ),
       ceypassLinked:
-        !!row.ceypass_link_id && row.ceypass_state !== 'needs_reconnect',
+        !!row.ceypass_link_id &&
+        row.ceypass_state !== 'needs_reconnect' &&
+        !row.wallet_unlinked,
       ceypassOnHold: row.ceypass_state === 'on_hold',
       walletId: row.wallet_id ?? null,
     };

@@ -15,6 +15,9 @@ export class CacheKeys {
     /** The Telegram accounts their CeyPass shares that could be added (TelegramOffersService) */
     telegramOffers: (userId: string): string =>
       `${CacheKeys.PREFIX}:wallet:telegram-offers:user:${userId}`,
+    /** A Mini App launch asked CeyPass about this Telegram account lately (TelegramUnlinkService) */
+    telegramChecked: (telegramId: string): string =>
+      `${CacheKeys.PREFIX}:wallet:ceypass-telegram-checked:${telegramId}`,
   };
 
   // User-related cache keys

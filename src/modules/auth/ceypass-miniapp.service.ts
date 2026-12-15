@@ -10,6 +10,7 @@ import { TelegramLoggerService } from '../telegram-logger/telegram-logger.servic
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 import { CeyPassAccountService } from '../ceypass/ceypass-account.service';
 import { telegramIdOfMember } from '../user/member-id';
+import { TelegramUnlinkService } from './telegram-unlink.service';
 
 /** How long the launch waits for the bot balance behind `can_switch` */
 export const CAN_SWITCH_BALANCE_TIMEOUT_MS = 2000;
@@ -107,6 +108,7 @@ export class CeyPassMiniAppService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly switchover: CeyPassSwitchoverService,
     private readonly account: CeyPassAccountService,
+    private readonly unlink: TelegramUnlinkService,
   ) {}
 
   isEnabled(): boolean {
@@ -132,12 +134,15 @@ export class CeyPassMiniAppService {
   /**
    * After the member is known: link them to CeyPass when it knows them.
    * `known` is CeyPass's answer when the login already asked (not asked
-   * twice).
+   * twice). A linked member whose Telegram account (`telegramId`, the one
+   * this launch is from) was removed from their CeyPass connects again
+   * (TelegramUnlinkService).
    */
   async afterLogin(
     userId: string,
     initData: string,
     known?: CeyPassTelegramSignIn,
+    telegramId?: string,
   ): Promise<CeyPassMiniAppResult> {
     if (!this.api.isEnabled()) return { status: 'off' };
     const user = await this.userService.getUserOrThrow(userId);
@@ -158,8 +163,33 @@ export class CeyPassMiniAppService {
     if (user.ceypass_state === 'needs_reconnect') {
       return this.reconnect(userId, initData, known);
     }
-    // Linked already (here, or on CeyPass's pages): nothing to ask
-    if (user.ceypass_link_id) return { status: 'connected' };
+    if (user.ceypass_link_id) {
+      // Linked already (here, or on CeyPass's pages): still with this
+      // Telegram account?
+      const telegram = telegramId
+        ? await this.unlink
+            .atLaunch(
+              user.id,
+              user.ceypass_link_id,
+              telegramId,
+              initData,
+              known?.kind === 'signed_in' ? known.linkId : undefined,
+            )
+            .catch((error: unknown) => {
+              this.logger.warn(
+                `CeyPass Telegram check for ${userId} failed: ${describe(error)}`,
+              );
+              return 'linked' as const;
+            })
+        : 'linked';
+      if (telegram === 'unlinked') {
+        return { status: 'connect_required', reconnect: true };
+      }
+      if (telegram === 'other_account') {
+        return { status: 'conflict', code: 'ceypass_other_account' };
+      }
+      return { status: 'connected' };
+    }
     return this.link(userId, initData, known);
   }
 

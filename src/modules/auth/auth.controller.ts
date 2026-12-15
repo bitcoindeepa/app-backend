@@ -671,7 +671,7 @@ export class AuthController {
       ),
       // Nothing here may fail the login
       this.ceypassMiniApp
-        .afterLogin(loggedIn.id, body.initData, known)
+        .afterLogin(loggedIn.id, body.initData, known, telegramId)
         .catch((error: unknown): CeyPassMiniAppResult => {
           this.logger.warn(
             `CeyPass check after Mini App login failed for ${loggedIn.id}: ${errorMessage(error)}`,
