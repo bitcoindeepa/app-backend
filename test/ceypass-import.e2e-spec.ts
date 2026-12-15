@@ -467,6 +467,59 @@ describe('CeyPass import push: bank accounts, picker, backfill (e2e)', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('CeyPass not ready (permission off, no import endpoints) records nothing, alerts config, and pushes once it is', async () => {
+    const alert = ctx.app.get(TelegramLoggerService).logAlert as jest.Mock;
+    const member2 = await linkedMember();
+    const bank = await addVerifiedAccount(member2);
+    answers['POST /v1/import/kyc'] = [
+      {
+        status: 403,
+        body: { error: { code: 'import_not_allowed', message: 'off' } },
+      },
+      // A CeyPass without the endpoint: Next's 404 page, no code
+      { status: 404, body: {} },
+    ];
+    answers['POST /v1/import/bank-account'] = [
+      {
+        status: 403,
+        body: { error: { code: 'import_not_allowed', message: 'off' } },
+      },
+      { status: 404, body: {} },
+    ];
+    await push();
+    await push(member2);
+    await push();
+    await push(member2);
+    expect((await member(USER)).ceypass_kyc_import).toBeNull();
+    expect((await bankRow(bank)).ceypass_import).toBeNull();
+    expect(alert).toHaveBeenCalledWith(
+      'CeyPass',
+      expect.stringContaining('import_not_allowed'),
+      expect.objectContaining({ level: 'config' }),
+    );
+    expect(alert).toHaveBeenCalledWith(
+      'CeyPass',
+      expect.stringContaining('404'),
+      expect.objectContaining({ level: 'config' }),
+    );
+    // A 404 CeyPass explains (link_not_found) is not a missing endpoint
+    expect(alert).not.toHaveBeenCalledWith(
+      'CeyPass',
+      expect.stringContaining('link_not_found'),
+      expect.anything(),
+    );
+
+    // CeyPass ready: both go
+    answers['POST /v1/import/kyc'] = [{ body: { kyc: 'attached' } }];
+    answers['POST /v1/import/bank-account'] = [
+      { body: { status: 'attached', bank_account_id: 'bac_2' } },
+    ];
+    await push();
+    await push(member2);
+    expect((await member(USER)).ceypass_kyc_import).toBe('attached');
+    expect((await bankRow(bank)).ceypass_import).toBe('attached');
+  });
+
   it('a bank body CeyPass finds too large (413) is final', async () => {
     const id = await addVerifiedAccount();
     answers['POST /v1/import/bank-account'] = [

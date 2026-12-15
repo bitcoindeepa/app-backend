@@ -83,10 +83,27 @@ const RETRY_LATER_CODES = new Set([
   'link_not_found',
   'user_suspended',
 ]);
-const SETUP_CODES = new Set(['workflow_required', 'no_workflow']);
+/**
+ * Setup on CeyPass's side not done yet: its Didit workflow, our product's
+ * `can_import_verification` permission, or the import endpoints themselves
+ * (a CeyPass without them answers a bare 404: `missing_endpoint`). Retried,
+ * never recorded, so a push that goes out before CeyPass is ready loses
+ * nothing.
+ */
+const SETUP_CODES = new Set([
+  'workflow_required',
+  'no_workflow',
+  'import_not_allowed',
+  'missing_endpoint',
+]);
 
+/** CeyPass's code; a 404 with none (not one of its answers) = no such endpoint */
 const ceypassCode = (error: unknown) =>
-  error instanceof CeyPassApiError ? error.code : undefined;
+  error instanceof CeyPassApiError
+    ? error.status === 404 && error.code === 'error'
+      ? 'missing_endpoint'
+      : error.code
+    : undefined;
 
 /** Answers that only change with time: never recorded, pushed again later */
 const retryable = (error: unknown): boolean => {
