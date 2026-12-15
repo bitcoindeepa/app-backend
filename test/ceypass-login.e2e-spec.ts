@@ -673,6 +673,90 @@ describe('Sign in with CeyPass (e2e)', () => {
     });
   });
 
+  it('a Mini App connect opened in the phone’s browser ends on the go-back-to-Telegram page', async () => {
+    let token = ctx.tokenFor(USER);
+    const auth = () => ({ Authorization: `Bearer ${token}` });
+    const connectLink = async () =>
+      new URL(
+        (
+          await http()
+            .post('/auth/ceypass/connect')
+            .set(auth())
+            .send({
+              return_to: '/dashboard/profile',
+              init_data: signedInitData(),
+              in_browser: true,
+            })
+            .expect(200)
+        ).body.url,
+      );
+    const DONE = `${APP}/ceypass-connected`;
+
+    const link = await connectLink();
+    expect(link.searchParams.get('browser')).toBe('1');
+    const start = await http()
+      .get(link.pathname + link.search)
+      .expect(302);
+    const url = new URL(start.headers.location);
+    const attempt = cookieFrom(start, 'ceypass_attempt')!;
+    // The link works once, and an old one still ends on that page
+    const again = await http()
+      .get(link.pathname + link.search)
+      .expect(302);
+    expect(again.headers.location).toBe(
+      `${DONE}?ceypass_error=attempt_expired`,
+    );
+
+    // That browser has no session cookie: the Mini App session counts
+    mockCeyPass(idToken());
+    const back = await http()
+      .get('/auth/ceypass/callback')
+      .query({ code: 'the-code', state: url.searchParams.get('state') })
+      .set('Cookie', attempt)
+      .expect(302);
+    expect(back.headers.location).toBe(`${DONE}?ceypass=connected`);
+    expect(cookieFrom(back, 'sid')).toBeUndefined();
+    expect(
+      (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
+    ).toBe(LINK);
+
+    // Cancelled at CeyPass, or the Mini App logged out meanwhile: that page too
+    await resetData(ctx);
+    token = ctx.tokenFor(USER);
+    const cancelled = await connectLink();
+    const cancelStart = await http()
+      .get(cancelled.pathname + cancelled.search)
+      .expect(302);
+    const cancelBack = await http()
+      .get('/auth/ceypass/callback')
+      .query({
+        error: 'access_denied',
+        state: new URL(cancelStart.headers.location).searchParams.get('state'),
+      })
+      .set('Cookie', cookieFrom(cancelStart, 'ceypass_attempt')!)
+      .expect(302);
+    expect(cancelBack.headers.location).toBe(`${DONE}?ceypass_error=cancelled`);
+
+    const late = await connectLink();
+    const lateStart = await http()
+      .get(late.pathname + late.search)
+      .expect(302);
+    await http().post('/auth/logout').set(auth()).expect(204);
+    mockCeyPass(idToken());
+    const lateBack = await http()
+      .get('/auth/ceypass/callback')
+      .query({
+        code: 'the-code',
+        state: new URL(lateStart.headers.location).searchParams.get('state'),
+      })
+      .set('Cookie', cookieFrom(lateStart, 'ceypass_attempt')!)
+      .expect(302);
+    expect(lateBack.headers.location).toBe(`${DONE}?ceypass_error=signed_out`);
+    expect(
+      (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
+    ).toBeNull();
+  });
+
   it("refuses a Mini App connect without this member's fresh initData", async () => {
     const auth = { Authorization: `Bearer ${ctx.tokenFor(USER)}` };
     const connect = (init_data?: string) =>

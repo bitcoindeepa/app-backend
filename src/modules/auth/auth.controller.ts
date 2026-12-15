@@ -112,6 +112,14 @@ interface MiniAppConnectTicket {
 
 const MINIAPP_CONNECT_TICKET_TTL_SECONDS = 120;
 
+/**
+ * Where a Mini App connect opened in the phone's browser ends (`in_browser`):
+ * the app's "go back to Telegram" page, with ?ceypass=connected or
+ * ?ceypass_error=<code>. That browser has no session of this member, so the
+ * page they started from would only show the sign-in screen.
+ */
+export const MINIAPP_BROWSER_DONE_PATH = '/ceypass-connected';
+
 /** Redis key of a connect ticket: its hash, so a key list shows no live ticket */
 function ticketKey(ticket: string): string {
   return `dca:ceypass-ticket:${createHash('sha256').update(ticket).digest('hex')}`;
@@ -307,14 +315,21 @@ export class AuthController {
       const pending: MiniAppConnectTicket = {
         userId: user.id,
         sessionId: user.sessionId,
-        returnTo: safeReturnTo(body.return_to),
+        returnTo:
+          body.in_browser === true
+            ? MINIAPP_BROWSER_DONE_PATH
+            : safeReturnTo(body.return_to),
         codeVerifier: await this.telegramLinkTicket(body.init_data),
         switchAccount: body.switch_account === true,
       };
       await this.redis.set(ticketKey(ticket), pending, {
         ttl: MINIAPP_CONNECT_TICKET_TTL_SECONDS,
       });
-      return { url: `${base}/auth/ceypass/miniapp-start?ticket=${ticket}` };
+      // `browser=1`: an expired link still ends on the browser's done page
+      const browser = body.in_browser === true ? '&browser=1' : '';
+      return {
+        url: `${base}/auth/ceypass/miniapp-start?ticket=${ticket}${browser}`,
+      };
     }
     const { attempt, url } = this.ceypass.start({
       returnTo: body.return_to,
@@ -331,12 +346,15 @@ export class AuthController {
 
   /**
    * The Mini App's connect link (from POST /auth/ceypass/connect), opened in
-   * its webview: takes the one-time ticket, sets the attempt cookie on this
-   * page and sends it to CeyPass, like /auth/ceypass/start.
+   * its webview or (`in_browser`) the phone's browser, where passkeys work:
+   * takes the one-time ticket, sets the attempt cookie on this page and sends
+   * it to CeyPass, like /auth/ceypass/start. The callback checks the Mini App
+   * session, not a cookie, so either browser can finish it.
    */
   @Get('ceypass/miniapp-start')
   async ceypassMiniAppStart(
     @Query('ticket') ticket: unknown,
+    @Query('browser') browser: unknown,
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
@@ -347,7 +365,10 @@ export class AuthController {
           ? await this.redis.take<MiniAppConnectTicket>(ticketKey(ticket))
           : null;
       if (!pending) {
-        throw new CeyPassConnectError('attempt_expired', '/');
+        throw new CeyPassConnectError(
+          'attempt_expired',
+          browser === '1' ? MINIAPP_BROWSER_DONE_PATH : '/',
+        );
       }
       if (!(await this.sessions.isLive(pending.sessionId, pending.userId))) {
         throw new CeyPassConnectError('signed_out', pending.returnTo);
@@ -1096,8 +1117,13 @@ export class AuthController {
   }
 
   private loginFailed(res: Response, error: unknown): void {
-    // Signed out: back to the sign-in screen, the settings page would bounce there
-    if (error instanceof CeyPassConnectError && error.code !== 'signed_out') {
+    // Signed out: back to the sign-in screen, the settings page would bounce
+    // there (the browser's done page says it instead)
+    if (
+      error instanceof CeyPassConnectError &&
+      (error.code !== 'signed_out' ||
+        error.returnTo === MINIAPP_BROWSER_DONE_PATH)
+    ) {
       res.redirect(
         HttpStatus.FOUND,
         `${appUrl()}${withQueryParam(error.returnTo, 'ceypass_error', error.code)}`,
