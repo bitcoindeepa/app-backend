@@ -1,0 +1,134 @@
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+  type OnModuleInit,
+} from '@nestjs/common';
+import { CeyPassApiService } from '../ceypass/ceypass-api.service';
+import { CeyPassEventsService } from '../ceypass/ceypass-events.service';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
+import { RedisService } from '../redis/redis.service';
+import { CacheKeys } from '../redis/utils/cache-keys.util';
+import { UserService } from '../user/user.service';
+import { errorMessage } from '../../common/error-message';
+import {
+  CeyPassSwitchoverService,
+  type TelegramAccount,
+} from './ceypass-switchover.service';
+
+/** How long a member's offers are kept (`user.updated` drops them sooner) */
+const OFFERS_TTL_SECONDS = 10 * 60;
+
+export interface TelegramOffer {
+  telegram_id: string;
+  /** Without the @; null when the account has none */
+  username: string | null;
+}
+
+/**
+ * Telegram accounts the member's CeyPass account shares (scope `telegram`)
+ * that could become their wallets, worked out live (nothing is stored but a
+ * short cache): the web asks "Add @name as a wallet?" and only adds one they
+ * choose. Which ones, and the add itself: CeyPassSwitchoverService
+ * (offersFor, attachOffered). CeyPass's `user.updated` with
+ * `changed: "telegram"` drops the cache, so a new link shows at once.
+ */
+@Injectable()
+export class TelegramOffersService implements OnModuleInit {
+  private readonly logger = new Logger(TelegramOffersService.name);
+
+  constructor(
+    private readonly api: CeyPassApiService,
+    private readonly events: CeyPassEventsService,
+    private readonly users: UserService,
+    private readonly switchover: CeyPassSwitchoverService,
+    private readonly redis: RedisService,
+  ) {}
+
+  onModuleInit(): void {
+    this.events.on('user.updated', async (userId, _linkId, data) => {
+      const changed = (data.changed ?? '').split(',').map((s) => s.trim());
+      if (!changed.includes('telegram')) return;
+      await this.forget(userId);
+      this.logger.log(`CeyPass Telegram accounts changed for ${userId}`);
+    });
+  }
+
+  /** None when CeyPass is off, their link is dead, or CeyPass doesn't answer */
+  async offersFor(userId: string): Promise<TelegramOffer[]> {
+    const linkId = await this.linkOf(userId);
+    if (!linkId) return [];
+    try {
+      const offers = await this.redis.getOrSet(
+        CacheKeys.wallet.telegramOffers(userId),
+        OFFERS_TTL_SECONDS,
+        async () => {
+          const accounts = await this.linkedTelegram(linkId);
+          const offered = await this.switchover.offersFor(userId, accounts);
+          return offered.map(toOffer);
+        },
+      );
+      return offers ?? [];
+    } catch (error) {
+      this.logger.warn(
+        `Telegram offers for ${userId} not read: ${errorMessage(error)}`,
+      );
+      return [];
+    }
+  }
+
+  /**
+   * They chose to add it. CeyPass is asked again (it must still be linked),
+   * then the same checks run once more before anything changes.
+   */
+  async add(userId: string, telegramId: string): Promise<void> {
+    const linkId = await this.linkOf(userId);
+    if (!linkId) throw offerNotFound();
+    let accounts: TelegramAccount[];
+    try {
+      accounts = await this.linkedTelegram(linkId);
+    } catch (error) {
+      this.logger.warn(
+        `Telegram accounts of ${userId} not read: ${errorMessage(error)}`,
+      );
+      throw new ServiceUnavailableException({
+        code: 'ceypass_unavailable',
+        message: "CeyPass isn't answering. Try again in a minute.",
+      });
+    }
+    const account = accounts.find((a) => a.id === telegramId);
+    if (!account) throw offerNotFound();
+    const added = await this.switchover.attachOffered(userId, account);
+    await this.forget(userId);
+    if (!added) throw offerNotFound();
+    this.logger.log(`Telegram ${telegramId} added to ${userId} as a wallet`);
+  }
+
+  private forget(userId: string): Promise<void> {
+    return this.redis.del(CacheKeys.wallet.telegramOffers(userId));
+  }
+
+  private async linkOf(userId: string): Promise<string | null> {
+    if (!this.api.isEnabled()) return null;
+    const member = await this.users.getUserById(userId);
+    return member ? liveCeyPassLink(member) : null;
+  }
+
+  private async linkedTelegram(linkId: string): Promise<TelegramAccount[]> {
+    const { telegram } = await this.api.getUser(linkId);
+    return telegram ?? [];
+  }
+}
+
+const toOffer = (account: TelegramAccount): TelegramOffer => ({
+  telegram_id: account.id,
+  username: account.username,
+});
+
+/** Not linked any more, already theirs, or holding data elsewhere: nothing added */
+const offerNotFound = () =>
+  new NotFoundException({
+    code: 'offer_not_found',
+    message: "This Telegram account can't be added. Refresh and try again.",
+  });

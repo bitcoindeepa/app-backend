@@ -625,20 +625,21 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
     });
   });
 
-  describe('Case A: Telegram accounts CeyPass shares (scope telegram)', () => {
+  describe('Telegram accounts CeyPass shares (scope telegram): offered, added only when chosen', () => {
     it('the browser sign-in asks for the scope, once', () => {
       expect(ceypassWebScopes().filter((s) => s === 'telegram')).toEqual([
         'telegram',
       ]);
     });
 
-    it('attaches an empty Telegram member, never one holding data, and a bot-only wallet only if the bot has it', async () => {
+    it('offers an empty Telegram member and a wallet the bot has, never one holding data, and changes nothing', async () => {
       const dm = jest
         .spyOn(ctx.app.get(TelegramLoggerService), 'notifyTelegram')
         .mockResolvedValue(true);
       const id = await webMember();
-      // OTHER_USER: holds nothing (balance 0, no KYC) → retired into `id`
-      // USER: approved KYC → data, left alone
+      // OTHER_USER: holds nothing (balance 0, no KYC): offered
+      // USER: approved KYC → data: not offered
+      // 100000061: only the bot has it: offered; 100000062: nobody has it
       ctx.bitcoinDeepa.getUserBalance.mockImplementation((who: string) =>
         Promise.resolve(
           who === '100000061'
@@ -648,24 +649,35 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
               : { success: true, balance: 0, balance_lkr: '0.00' },
         ),
       );
-      const attached = await ctx.app
-        .get(CeyPassSwitchoverService)
-        .attachLinkedTelegrams(id, [
-          { id: OTHER_USER, username: 'other' },
-          { id: USER, username: 'user' },
-          { id: '100000061', username: 'botonly' },
-          { id: '100000062', username: null },
-        ]);
-      expect(attached).toBe(2);
-      // Each attached Telegram account is told, and only those
+      const switchover = ctx.app.get(CeyPassSwitchoverService);
+      const linked = [
+        { id: OTHER_USER, username: 'other' },
+        { id: USER, username: 'user' },
+        { id: '100000061', username: 'botonly' },
+        { id: '100000062', username: null },
+      ];
+      expect(await switchover.offersFor(id, linked)).toEqual([
+        { id: OTHER_USER, username: 'other' },
+        { id: '100000061', username: 'botonly' },
+      ]);
+      // Nothing changed, nobody was told
+      expect(await openWallets(id)).toEqual([]);
+      expect(
+        await ctx.knex('user').where({ id: OTHER_USER }).first(),
+      ).toMatchObject({ retired_at: null, telegram_id: OTHER_USER });
+      expect(dm).not.toHaveBeenCalled();
+
+      // They add both
+      expect(await switchover.attachOffered(id, linked[0])).toBe(true);
+      expect(await switchover.attachOffered(id, linked[2])).toBe(true);
+      // Never one holding data, even when asked
+      expect(await switchover.attachOffered(id, linked[1])).toBe(false);
       expect(dm.mock.calls.map(([to]) => to).sort()).toEqual(
         [OTHER_USER, '100000061'].sort(),
       );
       expect(dm.mock.calls[0][1]).toMatch(
         /added to your Bitcoin Deepa web account/,
       );
-      dm.mockClear();
-
       expect(
         await ctx.knex('user').where({ id: OTHER_USER }).first(),
       ).toMatchObject({ retired_into: id, telegram_id: null });
@@ -673,30 +685,23 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         retired_at: null,
         telegram_id: USER,
       });
-      const wallets = await openWallets(id);
-      expect(wallets.map((w) => w.telegram_id).sort()).toEqual([
-        OTHER_USER,
-        '100000061',
-      ]);
-      // The member had no Telegram: the first attached one is theirs now
+      expect((await openWallets(id)).map((w) => w.telegram_id).sort()).toEqual(
+        [OTHER_USER, '100000061'].sort(),
+      );
+      // The member had no Telegram: the first one added is theirs now
       expect((await ctx.knex('user').where({ id }).first()).telegram_id).toBe(
         OTHER_USER,
       );
 
-      // Again: nothing more to do
-      expect(
-        await ctx.app
-          .get(CeyPassSwitchoverService)
-          .attachLinkedTelegrams(id, [{ id: OTHER_USER, username: null }]),
-      ).toBe(0);
+      // Theirs now: not offered again, and adding again does nothing
+      dm.mockClear();
+      expect(await switchover.offersFor(id, linked)).toEqual([]);
+      expect(await switchover.attachOffered(id, linked[0])).toBe(false);
       expect(dm).not.toHaveBeenCalled();
       dm.mockRestore();
     });
 
     it('asks the bot about every account at once, and waits at most 3 s in all', async () => {
-      const dm = jest
-        .spyOn(ctx.app.get(TelegramLoggerService), 'notifyTelegram')
-        .mockResolvedValue(true);
       const id = await webMember();
       const later = <T>(ms: number, value: T) =>
         new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
@@ -707,26 +712,22 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         who === '100000074' ? later(5000, has) : later(700, has),
       );
       const started = Date.now();
-      const attached = await ctx.app
-        .get(CeyPassSwitchoverService)
-        .attachLinkedTelegrams(id, [
-          { id: '100000071', username: null },
-          { id: '100000072', username: null },
-          { id: '100000073', username: null },
-          { id: '100000074', username: null },
-        ]);
+      const offers = await ctx.app.get(CeyPassSwitchoverService).offersFor(id, [
+        { id: '100000071', username: null },
+        { id: '100000072', username: null },
+        { id: '100000073', username: null },
+        { id: '100000074', username: null },
+      ]);
       const took = Date.now() - started;
       // One after another it would be 2.1 s for the three, and 2 s more for
       // the slow one: together it is the 3 s limit
       expect(took).toBeGreaterThanOrEqual(2900);
       expect(took).toBeLessThan(4000);
-      expect(attached).toBe(3);
-      expect((await openWallets(id)).map((w) => w.telegram_id).sort()).toEqual([
+      expect(offers.map((o) => o.id)).toEqual([
         '100000071',
         '100000072',
         '100000073',
       ]);
-      dm.mockRestore();
     }, 15_000);
   });
 

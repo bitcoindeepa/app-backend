@@ -1,9 +1,13 @@
 import { Injectable } from '@nestjs/common';
 
-/** Brings the member up to date after a CeyPass event about them; throws to have it sent again */
+/**
+ * Brings the member up to date after a CeyPass event about them; throws to
+ * have it sent again. `data`: the event's ids or names (e.g. `changed`)
+ */
 export type CeyPassEventHandler = (
   userId: string,
   linkId: string,
+  data: Record<string, string>,
 ) => Promise<void>;
 
 /**

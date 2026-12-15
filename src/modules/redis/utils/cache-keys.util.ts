@@ -10,6 +10,13 @@ export class CacheKeys {
     byId: (id: string): string => `${CacheKeys.PREFIX}:packages:id:${id}`,
   };
 
+  // A member's wallets
+  static wallet = {
+    /** The Telegram accounts their CeyPass shares that could be added (TelegramOffersService) */
+    telegramOffers: (userId: string): string =>
+      `${CacheKeys.PREFIX}:wallet:telegram-offers:user:${userId}`,
+  };
+
   // User-related cache keys
   static user = {
     subscription: (userId: string): string =>

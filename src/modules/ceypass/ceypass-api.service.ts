@@ -104,6 +104,8 @@ export interface CeyPassWebhookEvent {
   id: string;
   type: string;
   linkId: string;
+  /** Ids or names only (`{ changed: "telegram" }` on `user.updated`), never values */
+  data: Record<string, string>;
 }
 
 const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
@@ -298,7 +300,13 @@ export class CeyPassApiService {
       ) {
         return null;
       }
-      return { id: event.id, type: event.type, linkId: event.link_id };
+      const data: Record<string, string> = {};
+      if (event.data && typeof event.data === 'object') {
+        for (const [key, value] of Object.entries(event.data as Json)) {
+          if (typeof value === 'string') data[key] = value;
+        }
+      }
+      return { id: event.id, type: event.type, linkId: event.link_id, data };
     } catch {
       return null;
     }

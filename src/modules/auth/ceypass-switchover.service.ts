@@ -13,13 +13,13 @@ import { TelegramLoggerService } from '../telegram-logger/telegram-logger.servic
 const WEB_ATTACHED_DM =
   "Your Telegram wallet was added to your Bitcoin Deepa web account. If this wasn't you, contact support.";
 
-/** How long Case A waits for the bot to say whether a Telegram wallet exists */
+/** How long the bot is given to say whether a Telegram wallet exists */
 const WALLET_CHECK_TIMEOUT_MS = 2000;
 /**
- * Case A at web sign-in: the bot is asked about every shared Telegram
- * account at once, and sign-in waits at most this long for all of them
+ * The Telegram wallet offers (offersFor): the bot is asked about every shared
+ * Telegram account at once, and the answer waits at most this long for all
  */
-const CASE_A_CHECKS_MS = 3000;
+const OFFER_CHECKS_MS = 3000;
 
 /**
  * What a switchover did:
@@ -31,6 +31,12 @@ const CASE_A_CHECKS_MS = 3000;
  *   `ceypass_in_use`
  * - not_applicable: not this situation (the link's owner has Telegram, ...)
  */
+/** A Telegram account a CeyPass account shares (scope `telegram`) */
+export interface TelegramAccount {
+  id: string;
+  username: string | null;
+}
+
 export type SwitchoverResult =
   | { kind: 'kept_telegram' | 'moved_to_web'; memberId: string }
   | { kind: 'conflict' | 'not_applicable' };
@@ -259,54 +265,77 @@ export class CeyPassSwitchoverService {
   }
 
   /**
-   * Case A: a web sign-in whose CeyPass account
-   * shares linked Telegram accounts (scope `telegram`). Each becomes one of
-   * the member's wallets when it can without losing anything:
-   * - already theirs: nothing to do;
-   * - another member's (T) that holds nothing and has no live CeyPass link
-   *   of its own: T is retired into this member (as at Mini App launch);
+   * Telegram accounts this member's CeyPass account shares (scope
+   * `telegram`) that could become one of their wallets without losing
+   * anything. Nothing is changed here: the member is asked first, and
+   * `attachOffered` adds the one they choose.
+   * - already theirs: not offered;
+   * - another member's (T) that holds nothing and has no live CeyPass link of
+   *   its own: offered (adding it retires T into this member, as at Mini App
+   *   launch);
    * - another member's that holds data, or is linked to another CeyPass
-   *   account: left alone (logged): never merged here;
-   * - nobody's here: attached only when the bot has a wallet for it (they
-   *   used the bot). Without one there is nothing to show, and nothing can
+   *   account: not offered (never merged here);
+   * - nobody's here: offered only when the bot has a wallet for it (they
+   *   used the bot). Without one there is nothing to add, and nothing can
    *   make it: the bot only creates a Telegram wallet from that account's
-   *   own Telegram login (/init). Their first Mini App launch attaches it.
-   * The bot is asked about every account at once (one overall limit, as
-   * sign-in waits on it); the attaches then run one by one (row locks).
-   * Returns how many were attached. Never throws for one account.
+   *   own Telegram login (/init). Their first Mini App launch adds it.
+   * The bot is asked about every account at once (one overall limit).
+   * Never throws for one account.
    */
-  async attachLinkedTelegrams(
+  async offersFor(
     memberId: string,
-    accounts: { id: string; username: string | null }[],
-  ): Promise<number> {
+    accounts: TelegramAccount[],
+  ): Promise<TelegramAccount[]> {
     const botWallets = await this.botWalletsOf(accounts.map((a) => a.id));
-    let attached = 0;
+    const offers: TelegramAccount[] = [];
     for (const account of accounts) {
       try {
-        if (
-          await this.attachLinkedTelegram(
-            memberId,
-            account,
-            botWallets.has(account.id),
-          )
-        ) {
-          attached++;
-          // Its owner hears about it, as at Mini App launch: this wallet can
-          // now be used from the web through CeyPass sign-in
-          void this.telegramLogger.notifyTelegram(account.id, WEB_ATTACHED_DM);
-        }
+        const plan = await this.attachPlan(
+          memberId,
+          account,
+          botWallets.has(account.id),
+        );
+        if (plan) offers.push(account);
       } catch (error) {
         this.logger.warn(
-          `Telegram ${account.id} not attached to ${memberId}: ${errorMessage(error)}`,
+          `Telegram ${account.id} not offered to ${memberId}: ${errorMessage(error)}`,
         );
       }
+    }
+    return offers;
+  }
+
+  /**
+   * The member chose to add one of their offers (offersFor): the same
+   * checks again (anything may have changed since), then it becomes one of
+   * their wallets and its owner hears about it. False when it can no longer
+   * be added.
+   */
+  async attachOffered(
+    memberId: string,
+    account: TelegramAccount,
+  ): Promise<boolean> {
+    const botWallets = await this.botWalletsOf([account.id]);
+    const plan = await this.attachPlan(
+      memberId,
+      account,
+      botWallets.has(account.id),
+    );
+    if (!plan) return false;
+    const attached =
+      plan.kind === 'retire'
+        ? await this.retireInto(plan.memberId, memberId, account.id)
+        : await this.attachBotWallet(memberId, account);
+    if (attached) {
+      // This wallet can now be used from the web through CeyPass sign-in
+      void this.telegramLogger.notifyTelegram(account.id, WEB_ATTACHED_DM);
     }
     return attached;
   }
 
   /**
    * Which of these Telegram accounts the bot has a wallet for, asked all at
-   * once. An answer later than CASE_A_CHECKS_MS (or none) counts as no
+   * once. An answer later than OFFER_CHECKS_MS (or none) counts as no
    * wallet: that account is attached at its first Mini App launch instead.
    */
   private async botWalletsOf(telegramIds: string[]): Promise<Set<string>> {
@@ -328,7 +357,7 @@ export class CeyPassSwitchoverService {
     await Promise.race([
       checks,
       new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, CASE_A_CHECKS_MS);
+        timer = setTimeout(resolve, OFFER_CHECKS_MS);
       }),
     ]);
     clearTimeout(timer);
@@ -336,36 +365,38 @@ export class CeyPassSwitchoverService {
     return new Set(found);
   }
 
-  private async attachLinkedTelegram(
+  /**
+   * How a linked Telegram account would become this member's wallet, or null
+   * when it can't without losing anything (offersFor). Reads only.
+   */
+  private async attachPlan(
     memberId: string,
-    account: { id: string; username: string | null },
+    account: TelegramAccount,
     botHasWallet: boolean,
-  ): Promise<boolean> {
+  ): Promise<{ kind: 'retire'; memberId: string } | { kind: 'bot' } | null> {
     const m = await this.member(this.knex, memberId);
-    if (!m) return false;
+    if (!m) return null;
     const held = await this.memberWallets.telegramWallet(account.id);
-    if (held?.user_id === m.id) return false;
+    if (held?.user_id === m.id) return null;
     const t = held
       ? await this.member(this.knex, held.user_id)
       : await this.telegramMember(account.id);
     if (t) {
-      if (t.id === m.id) return false;
-      if (liveCeyPassLink(t)) {
-        this.logger.warn(
-          `Telegram ${account.id} is member ${t.id}, linked to another CeyPass account; not attached to ${m.id}`,
-        );
-        return false;
-      }
-      if (!(await this.isEmpty(t.id))) {
-        this.logger.warn(
-          `Telegram ${account.id} is member ${t.id}, who holds data; not attached to ${m.id}`,
-        );
-        return false;
-      }
-      return this.retireInto(t.id, m.id, account.id);
+      if (t.id === m.id || liveCeyPassLink(t)) return null;
+      if (!(await this.isEmpty(t.id))) return null;
+      return { kind: 'retire', memberId: t.id };
     }
     // Nobody here: only a wallet the bot has (a 404 / no answer = none)
-    if (!botHasWallet) return false;
+    return botHasWallet ? { kind: 'bot' } : null;
+  }
+
+  /** A Telegram wallet nobody here holds (the bot has it) becomes theirs */
+  private async attachBotWallet(
+    memberId: string,
+    account: TelegramAccount,
+  ): Promise<boolean> {
+    const m = await this.member(this.knex, memberId);
+    if (!m) return false;
     const wallet = await this.memberWallets.attachTelegram(
       m.id,
       account.id,
