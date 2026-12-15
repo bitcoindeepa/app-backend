@@ -121,6 +121,14 @@ export class CeyPassMiniAppService {
     try {
       result = await this.api.signInWithTelegram(initData);
     } catch (error) {
+      // Their CeyPass account has a second factor, which the Mini App
+      // sign-in can't ask for: they connect on CeyPass's own pages instead
+      if (
+        error instanceof CeyPassApiError &&
+        error.code === 'second_factor_required'
+      ) {
+        return { kind: 'connect_required' };
+      }
       this.logger.warn(`CeyPass Mini App check failed: ${describe(error)}`);
       return { kind: 'unavailable' };
     }
