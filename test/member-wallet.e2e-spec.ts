@@ -9,7 +9,6 @@ import {
   PACKAGE_WEEKLY,
 } from './support/test-app';
 import * as migration from '../src/migrations/20261216000001_create_member_wallet';
-import * as walletIndex from '../src/migrations/20261216000002_index_wallet_id';
 import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import { SettlementService } from '../src/modules/settlement/settlement.service';
 import { MemberWalletService } from '../src/modules/member-wallet/member-wallet.service';
@@ -69,8 +68,6 @@ describe('Member wallets (e2e)', () => {
   beforeEach(() => resetData(ctx));
 
   it('the migration gives every member the wallet the backend uses, and every record its wallet', async () => {
-    // The index migration sits on the columns the create migration adds
-    await walletIndex.down(ctx.knex);
     await migration.down(ctx.knex);
     try {
       await ctx.knex('user').insert([
@@ -98,7 +95,6 @@ describe('Member wallets (e2e)', () => {
       ]);
     } finally {
       await migration.up(ctx.knex);
-      await walletIndex.up(ctx.knex);
     }
 
     expect(await wallets(USER)).toMatchObject([
