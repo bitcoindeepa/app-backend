@@ -78,8 +78,8 @@ export class SubscriptionService {
   private async loadSubscriptionDetails(
     user_id: string,
   ): Promise<SubscriptionDetails | undefined> {
-    const result = await this.knexService
-      .knex('subscription as s')
+    const knex = this.knexService.knex;
+    const result = await knex('subscription as s')
       .select(
         's.payhere_sub_id',
         's.user_id',
@@ -92,6 +92,12 @@ export class SubscriptionService {
         'p.name as package_name',
         'p.frequency',
         'p.amount as dca_price',
+        // The plan's own latest charge: a tab on another wallet sees it too
+        knex('transaction as t')
+          .max('t.created_at')
+          .whereRaw('t.payhere_sub_id = s.payhere_sub_id')
+          .andWhere('t.status', 'SUCCESS')
+          .as('last_reward_at'),
       )
       .join('package as p', 's.package_id', 'p.id')
       .where('s.user_id', user_id)
@@ -138,6 +144,7 @@ export class SubscriptionService {
       next_billing_date: nextBillingDate,
       package_name: result.package_name,
       frequency: result.frequency,
+      last_reward_at: result.last_reward_at ?? null,
     };
 
     return subscriptionDetails;
