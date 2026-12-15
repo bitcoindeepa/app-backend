@@ -4,6 +4,8 @@ import {
   CeyPassApiService,
 } from '../ceypass/ceypass-api.service';
 import { CeyPassEventsService } from '../ceypass/ceypass-events.service';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
+import { UserService } from '../user/user.service';
 import { KnexService } from '../knex/knex.service';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { RedisService } from '../redis/redis.service';
@@ -12,8 +14,6 @@ import { errorMessage } from '../../common/error-message';
 
 /** A launch asks CeyPass about one Telegram account at most this often */
 const LAUNCH_CHECK_EVERY_SECONDS = 10 * 60;
-/** As long as a Mini App connect's initData is any use (assertSameMiniAppUser) */
-const RECONNECT_INIT_DATA_SECONDS = 15 * 60;
 
 /**
  * What a Mini App launch learned about its Telegram account:
@@ -40,8 +40,8 @@ export type LaunchTelegramState = 'linked' | 'unlinked' | 'other_account';
  * - every Mini App launch of a linked member, at most every 10 min per
  *   Telegram account (always while unlinked): CeyPass's answer to its
  *   initData (`POST /v1/auth/telegram`)
- * - a Mini App "Connect CeyPass again" coming back (the connect's initData
- *   asked again)
+ * A Mini App "Connect CeyPass again" ends back in the app, which runs its
+ * login again: the launch check (always while unlinked) clears it.
  */
 @Injectable()
 export class TelegramUnlinkService implements OnModuleInit {
@@ -53,12 +53,17 @@ export class TelegramUnlinkService implements OnModuleInit {
     private readonly knexService: KnexService,
     private readonly wallets: MemberWalletService,
     private readonly redis: RedisService,
+    private readonly users: UserService,
   ) {}
 
   onModuleInit(): void {
     // Throws when CeyPass doesn't answer: the event is sent again
     this.events.on('user.updated', async (userId, linkId, data) => {
       if (data.changed !== 'telegram') return;
+      // A dead link (needs_reconnect) can't be read: their reconnect brings
+      // the list back (else CeyPass resends this for a day)
+      const member = await this.users.getUserById(userId);
+      if (!member || liveCeyPassLink(member) !== linkId) return;
       await this.syncFromCeyPass(userId, linkId);
     });
   }
@@ -125,46 +130,6 @@ export class TelegramUnlinkService implements OnModuleInit {
     return now.linkId ? 'other_account' : 'unlinked';
   }
 
-  /**
-   * A Mini App session connecting CeyPass: keep its initData (verified for
-   * this member by POST /auth/ceypass/connect) when its wallet is unlinked,
-   * so the connect coming back can ask CeyPass again (afterReconnect)
-   */
-  async beforeReconnect(
-    sessionId: string,
-    walletId: string | null,
-    initData: string | undefined,
-  ): Promise<void> {
-    if (!walletId || !initData) return;
-    const wallet = await this.wallets.walletById(walletId);
-    if (wallet?.ceypass_telegram !== 'unlinked') return;
-    await this.redis.set(
-      CacheKeys.wallet.reconnectInitData(sessionId),
-      initData,
-      {
-        ttl: RECONNECT_INIT_DATA_SECONDS,
-      },
-    );
-  }
-
-  /**
-   * Back from CeyPass with `linkId` connected to `userId`: the Mini App
-   * doesn't launch again, so its Telegram account is checked here (CeyPass
-   * links it at the code exchange unless they unticked it)
-   */
-  async afterReconnect(
-    sessionId: string,
-    userId: string,
-    linkId: string,
-  ): Promise<void> {
-    const initData = await this.redis.take<string>(
-      CacheKeys.wallet.reconnectInitData(sessionId),
-    );
-    const telegramId = initData ? telegramIdOf(initData) : null;
-    if (!initData || !telegramId) return;
-    await this.atLaunch(userId, linkId, telegramId, initData);
-  }
-
   /** The CeyPass account this Telegram account is on (none: not on any) */
   private async askCeyPass(
     initData: string,
@@ -194,19 +159,5 @@ export class TelegramUnlinkService implements OnModuleInit {
       .knex('member_wallet')
       .where('id', walletId)
       .update({ ceypass_telegram: state });
-  }
-}
-
-/** The Telegram ID in initData's `user` (already verified by the caller) */
-function telegramIdOf(initData: string): string | null {
-  try {
-    const user = JSON.parse(
-      new URLSearchParams(initData).get('user') ?? 'null',
-    ) as { id?: unknown } | null;
-    return typeof user?.id === 'number' || typeof user?.id === 'string'
-      ? String(user.id)
-      : null;
-  } catch {
-    return null;
   }
 }

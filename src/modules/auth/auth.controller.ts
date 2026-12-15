@@ -73,7 +73,6 @@ import {
 import { AdminKeyGuard } from './admin-key.guard';
 import { TelegramLinkHintService } from '../user/telegram-link-hint.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
-import { TelegramUnlinkService } from './telegram-unlink.service';
 import { AllowWithoutCeyPass, isCeyPassRequired } from './ceypass-required';
 import { type WalletJoinError } from './wallet-join-error';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
@@ -168,7 +167,6 @@ export class AuthController {
     private readonly ceypassApi: CeyPassApiService,
     private readonly switchover: CeyPassSwitchoverService,
     private readonly telegramLinkHint: TelegramLinkHintService,
-    private readonly telegramUnlink: TelegramUnlinkService,
     private readonly memberWallets: MemberWalletService,
   ) {}
 
@@ -311,13 +309,6 @@ export class AuthController {
         codeVerifier: await this.telegramLinkTicket(body.init_data),
         switchAccount: body.switch_account === true,
       };
-      // Connecting again after removing this Telegram account from CeyPass:
-      // the callback asks CeyPass about it again
-      await this.telegramUnlink.beforeReconnect(
-        user.sessionId,
-        user.walletId ?? null,
-        body.init_data,
-      );
       await this.redis.set(ticketKey(ticket), pending, {
         ttl: MINIAPP_CONNECT_TICKET_TTL_SECONDS,
       });
@@ -527,16 +518,6 @@ export class AuthController {
           );
         }
         this.logger.log(`CeyPass connected to user ${memberId}`);
-        if (login.linkSessionId) {
-          // The Mini App doesn't launch again: is its Telegram account back?
-          await this.telegramUnlink
-            .afterReconnect(login.linkSessionId, memberId, linkId)
-            .catch((err: unknown) =>
-              this.logger.warn(
-                `CeyPass Telegram check after connect failed: ${errorMessage(err)}`,
-              ),
-            );
-        }
         await this.adoptCeyPassName(memberId, login.claims.name);
         void this.telegramLogger.notifyUser(
           memberId,

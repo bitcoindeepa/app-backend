@@ -11,7 +11,6 @@ import { signedInitData } from './support/init-data';
 import { RedisService } from '../src/modules/redis/redis.service';
 import { CacheKeys } from '../src/modules/redis/utils/cache-keys.util';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
-import { TelegramUnlinkService } from '../src/modules/auth/telegram-unlink.service';
 
 const CEYPASS = 'https://pass.example.test';
 const WEBHOOK_SECRET = 'whsec_test_0123456789';
@@ -298,35 +297,24 @@ describe('Telegram account removed from CeyPass (e2e)', () => {
       expect(await stateOf(USER)).toBe('linked');
     });
 
+    it('a dead link (needs_reconnect): nothing read, nothing changed', async () => {
+      await ctx
+        .knex('user')
+        .where({ id: USER })
+        .update({ ceypass_state: 'needs_reconnect' });
+      await ctx
+        .knex('member_wallet')
+        .where({ telegram_id: USER })
+        .update({ ceypass_telegram: 'linked' });
+      await webhook({ changed: 'telegram' }).expect(200);
+      expect(calls).toEqual([]);
+      expect(await stateOf(USER)).toBe('linked');
+    });
+
     it('CeyPass not answering: the event fails, to be sent again', async () => {
       answer('GET /v1/user', new TypeError('fetch failed'));
       const res = await webhook({ changed: 'telegram' });
       expect(res.status).toBeGreaterThanOrEqual(500);
     });
-  });
-
-  it('"Connect CeyPass again" from the Mini App: checked when it comes back', async () => {
-    const unlink = ctx.app.get(TelegramUnlinkService);
-    const wallet = await ctx
-      .knex('member_wallet')
-      .where({ telegram_id: USER })
-      .first<{ id: string }>('id');
-    const sessionId = randomUUID();
-    // Not unlinked: nothing kept
-    await unlink.beforeReconnect(sessionId, wallet.id, signedInitData());
-    await unlink.afterReconnect(sessionId, USER, LINK);
-    expect(calls).toEqual([]);
-
-    await ctx
-      .knex('member_wallet')
-      .where({ id: wallet.id })
-      .update({ ceypass_telegram: 'unlinked' });
-    await unlink.beforeReconnect(sessionId, wallet.id, signedInitData());
-    onCeyPass(LINK);
-    await unlink.afterReconnect(sessionId, USER, LINK);
-    expect(await stateOf(USER)).toBe('linked');
-    // Used once
-    await unlink.afterReconnect(sessionId, USER, LINK);
-    expect(calls).toEqual(['POST /v1/auth/telegram']);
   });
 });

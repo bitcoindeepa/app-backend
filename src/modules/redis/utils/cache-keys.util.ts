@@ -18,9 +18,6 @@ export class CacheKeys {
     /** A Mini App launch asked CeyPass about this Telegram account lately (TelegramUnlinkService) */
     telegramChecked: (telegramId: string): string =>
       `${CacheKeys.PREFIX}:wallet:ceypass-telegram-checked:${telegramId}`,
-    /** This Mini App session is connecting CeyPass again: its launch's initData (TelegramUnlinkService) */
-    reconnectInitData: (sessionId: string): string =>
-      `${CacheKeys.PREFIX}:wallet:ceypass-reconnect:session:${sessionId}`,
   };
 
   // User-related cache keys
