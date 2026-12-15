@@ -7,6 +7,8 @@ export interface Subscription {
   payhere_sub_id: string; // Primary key
   payhere_order_id?: string | null; // PayHere order_id the subscription was created with
   user_id: string;
+  /** The wallet its sats go to (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   package_id: string;
   is_active: boolean;
   payment_processor: PaymentProcessor;

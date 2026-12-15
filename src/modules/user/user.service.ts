@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import {
   TelegramLoggerService,
   userField,
@@ -129,6 +130,7 @@ export class UserService {
     private readonly configService: ConfigService,
     private readonly ceypassKyc: CeyPassKycService,
     private readonly ceypassAccount: CeyPassAccountService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   /**
@@ -182,6 +184,7 @@ export class UserService {
         .ignore();
       member = await this.findTelegramMember(profile.id);
       if (!member) throw new Error('Telegram member was not created');
+      await this.memberWallets.syncMember(member);
       return member;
     }
     // Once the member completes their profile (legal name used for PayHere
@@ -212,7 +215,10 @@ export class UserService {
         .whereNull('telegram_id')
         .update({ telegram_id: profile.id, telegram_question: null });
     }
-    return (await this.getUserById(member.id)) ?? member;
+    const current = (await this.getUserById(member.id)) ?? member;
+    // Their wallet row (members from before member_wallet get it here too)
+    await this.memberWallets.syncMember(current);
+    return current;
   }
 
   /** The member signed in to CeyPass with this link (CeyPass's per-app id) */
@@ -289,6 +295,7 @@ export class UserService {
       .returning('*');
     const user = created ?? (await this.getUserByCeyPassLink(profile.linkId));
     if (!user) throw new Error('CeyPass member was not created');
+    await this.memberWallets.syncMember(user);
     return user;
   }
 

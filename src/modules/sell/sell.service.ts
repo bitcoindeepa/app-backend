@@ -24,6 +24,8 @@ import {
 } from '../../common/money';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import { botUserOf } from '../member-wallet/member-wallet';
 import { RedisService } from '../redis/redis.service';
 import {
   BitcoinDeepaService,
@@ -119,6 +121,8 @@ export function payoutAttemptDue(qb: Knex.QueryBuilder): void {
 export interface SellOrderRow {
   id: string;
   user_id: string;
+  /** The wallet its sats come from (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   user_bank_account_id: string;
   status: SellStatus;
   sats: string;
@@ -340,7 +344,21 @@ export class SellService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly p2p: P2pService,
     private readonly originator: CeyPayOriginatorService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
+
+  /**
+   * How the bot names the wallet an order collects from (and refunds to):
+   * its wallet's, or the member's own for orders without one
+   */
+  private async botUserOfOrder(order: SellOrderRow): Promise<string> {
+    if (!order.wallet_id) return order.user_id;
+    const wallet = await this.memberWallets.walletById(order.wallet_id);
+    // Only ever one of the order's member
+    return wallet && wallet.user_id === order.user_id
+      ? botUserOf(wallet)
+      : order.user_id;
+  }
 
   private get knex(): Knex {
     return this.knexService.knex;
@@ -442,7 +460,14 @@ export class SellService {
     const account = await this.bankAccounts.getVerifiedAccount(userId);
     if (!account) throw new BadRequestException('No verified bank account');
 
-    const balance = await this.bitcoinDeepa.getUserBalance(userId);
+    // The sale collects from the member's primary wallet (the only one today)
+    const walletId = await this.memberWallets.primaryWalletIdFor(userId);
+    const wallet = walletId
+      ? await this.memberWallets.walletById(walletId)
+      : undefined;
+    const balance = await this.bitcoinDeepa.getUserBalance(
+      wallet ? botUserOf(wallet) : userId,
+    );
     const spendable = spendableSats(balance);
     if (!balance.success || spendable === undefined) {
       throw new ServiceUnavailableException(
@@ -479,6 +504,7 @@ export class SellService {
       const [inserted] = await trx<SellOrderRow>('sell_order')
         .insert({
           user_id: userId,
+          wallet_id: walletId,
           user_bank_account_id: account.id,
           status: SellStatus.QUOTED,
           sats: String(sats),
@@ -604,7 +630,7 @@ export class SellService {
     // No lock held while the bot works
     const order = claim.order;
     const result = await this.bitcoinDeepa.createCollect(
-      userId,
+      await this.botUserOfOrder(order),
       toApiNumber(order.sats), // whole sats: exact
       collectMemo(order),
       order.id,
@@ -642,7 +668,7 @@ export class SellService {
     const result: CollectResult = order.bot_collect_id
       ? await this.bitcoinDeepa.getCollect(order.bot_collect_id)
       : await this.bitcoinDeepa.createCollect(
-          order.user_id,
+          await this.botUserOfOrder(order),
           toApiNumber(order.sats), // whole sats: exact
           collectMemo(order),
           order.id,
@@ -1170,7 +1196,7 @@ export class SellService {
 
     const result = await this.bitcoinDeepa.transferFunds(
       toApiNumber(order.sats), // whole sats: exact
-      order.user_id,
+      await this.botUserOfOrder(order),
       `sell-refund:${order.id}`,
     );
     if (
