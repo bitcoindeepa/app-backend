@@ -203,6 +203,24 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
     expect(await linkOf(USER)).toBeNull();
   });
 
+  it('a CeyPass account with a second factor connects on CeyPass’s pages, not "unavailable"', async () => {
+    const refused = {
+      status: 403,
+      body: {
+        error: {
+          code: 'second_factor_required',
+          message: 'This account signs in with a second factor.',
+        },
+      },
+    };
+    answers.push(refused, refused);
+    const first = await launch();
+    expect(first.ceypass).toEqual({ status: 'connect_required' });
+    expect(first.token).toBeTruthy();
+    expect((await launch()).ceypass).toEqual({ status: 'connect_required' });
+    expect(await linkOf(USER)).toBeNull();
+  });
+
   it('never saves a link from an answer it does not recognise', async () => {
     answers.push(
       { body: { status: 'something_new' } },
