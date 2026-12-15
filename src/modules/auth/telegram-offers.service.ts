@@ -61,16 +61,18 @@ export class TelegramOffersService implements OnModuleInit {
     const linkId = await this.linkOf(userId);
     if (!linkId) return [];
     try {
-      const offers = await this.redis.getOrSet(
-        CacheKeys.wallet.telegramOffers(userId),
-        OFFERS_TTL_SECONDS,
-        async () => {
-          const accounts = await this.linkedTelegram(linkId);
-          const offered = await this.switchover.offersFor(userId, accounts);
-          return offered.map(toOffer);
-        },
-      );
-      if (!offers?.length) return [];
+      const key = CacheKeys.wallet.telegramOffers(userId);
+      let offers = await this.redis.get<TelegramOffer[]>(key);
+      if (!offers) {
+        const accounts = await this.linkedTelegram(linkId);
+        const found = await this.switchover.offersFor(userId, accounts);
+        offers = found.offers.map(toOffer);
+        // The bot didn't answer about one: ask again next time, not in 10 min
+        if (found.complete) {
+          await this.redis.set(key, offers, { ttl: OFFERS_TTL_SECONDS });
+        }
+      }
+      if (!offers.length) return [];
       // Kept up to 10 min: one may have become their wallet meanwhile (a
       // Mini App launch from that account)
       const theirs = new Set(

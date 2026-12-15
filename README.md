@@ -316,6 +316,12 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
   request's wallet; `primary` is the wallet records from before wallets belong to
 - `POST /wallets/web`: creates the web wallet and answers the list with it selected (web only; asking again
   returns the same one). The app then names it in `X-Wallet-Id`
+- `GET /wallets/telegram-offers`: `{ offers: [{ telegram_id, username }] }`, the Telegram accounts linked in the
+  member's CeyPass that could become one of their wallets without losing anything (web only; worked out live
+  from CeyPass, cached 10 min; empty when CeyPass doesn't answer). Nothing is added until they choose one
+- `POST /wallets/telegram-offers/:telegramId/add`: adds that one as a wallet and tells the Telegram account by DM
+  (`{ added: true }`; needs an unlocked session, 403 `passkey_required`; 404 `offer_not_found` when it can't be
+  added any more; 503 `ceypass_unavailable`)
 - `GET /user/me` has `wallet_status` (`none` | `ready`) and the request's `wallet` (`{ id, kind, label }`)
 - A send's passkey approval (`POST /passkey/approve/options`) is for the request's wallet; the send must come
   from the same wallet. Its answer has `wallet` (`{ id, kind, label }` or null) for the approval sheet

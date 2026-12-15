@@ -112,6 +112,8 @@ export interface UserBalancePot {
 export interface UserBalanceResponse {
   success: boolean;
   message?: string;
+  /** No answer from the bot (timeout, network): not a "no wallet" */
+  unreachable?: boolean;
   telegram_id?: number;
   /** The whole wallet in sats, pots included */
   balance?: number;
@@ -680,7 +682,11 @@ export class BitcoinDeepaService {
       this.logger.error(
         `BitcoinDeepa balance fetch failed for user ${userId}: ${message}`,
       );
-      return { success: false, message };
+      return {
+        success: false,
+        message,
+        ...(error?.response ? {} : { unreachable: true }),
+      };
     }
   }
 

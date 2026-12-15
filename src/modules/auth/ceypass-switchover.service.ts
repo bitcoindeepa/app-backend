@@ -280,13 +280,16 @@ export class CeyPassSwitchoverService {
    *   make it: the bot only creates a Telegram wallet from that account's
    *   own Telegram login (/init). Their first Mini App launch adds it.
    * The bot is asked about every account at once (one overall limit).
-   * Never throws for one account.
+   * `complete` is false when the bot didn't answer about one of them: it may
+   * be missing only for now. Never throws for one account.
    */
   async offersFor(
     memberId: string,
     accounts: TelegramAccount[],
-  ): Promise<TelegramAccount[]> {
-    const botWallets = await this.botWalletsOf(accounts.map((a) => a.id));
+  ): Promise<{ offers: TelegramAccount[]; complete: boolean }> {
+    const { found: botWallets, complete } = await this.botWalletsOf(
+      accounts.map((a) => a.id),
+    );
     const offers: TelegramAccount[] = [];
     for (const account of accounts) {
       try {
@@ -302,7 +305,7 @@ export class CeyPassSwitchoverService {
         );
       }
     }
-    return offers;
+    return { offers, complete };
   }
 
   /**
@@ -315,11 +318,11 @@ export class CeyPassSwitchoverService {
     memberId: string,
     account: TelegramAccount,
   ): Promise<boolean> {
-    const botWallets = await this.botWalletsOf([account.id]);
+    const { found } = await this.botWalletsOf([account.id]);
     const plan = await this.attachPlan(
       memberId,
       account,
-      botWallets.has(account.id),
+      found.has(account.id),
     );
     if (!plan) return false;
     const attached =
@@ -337,9 +340,13 @@ export class CeyPassSwitchoverService {
    * Which of these Telegram accounts the bot has a wallet for, asked all at
    * once. An answer later than OFFER_CHECKS_MS (or none) counts as no
    * wallet: that account is attached at its first Mini App launch instead.
+   * `complete`: the bot answered about every one in time.
    */
-  private async botWalletsOf(telegramIds: string[]): Promise<Set<string>> {
+  private async botWalletsOf(
+    telegramIds: string[],
+  ): Promise<{ found: Set<string>; complete: boolean }> {
     const found = new Set<string>();
+    let answered = 0;
     const checks = Promise.all(
       telegramIds.map(async (id) => {
         try {
@@ -348,6 +355,7 @@ export class CeyPassSwitchoverService {
             WALLET_CHECK_TIMEOUT_MS,
           );
           if (balance.success === true) found.add(id);
+          if (!balance.unreachable) answered++;
         } catch {
           // No answer: no wallet
         }
@@ -362,7 +370,10 @@ export class CeyPassSwitchoverService {
     ]);
     clearTimeout(timer);
     // A copy: answers arriving after the limit change nothing
-    return new Set(found);
+    return {
+      found: new Set(found),
+      complete: answered === telegramIds.length,
+    };
   }
 
   /**

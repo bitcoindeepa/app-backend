@@ -656,10 +656,13 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         { id: '100000061', username: 'botonly' },
         { id: '100000062', username: null },
       ];
-      expect(await switchover.offersFor(id, linked)).toEqual([
-        { id: OTHER_USER, username: 'other' },
-        { id: '100000061', username: 'botonly' },
-      ]);
+      expect(await switchover.offersFor(id, linked)).toEqual({
+        offers: [
+          { id: OTHER_USER, username: 'other' },
+          { id: '100000061', username: 'botonly' },
+        ],
+        complete: true,
+      });
       // Nothing changed, nobody was told
       expect(await openWallets(id)).toEqual([]);
       expect(
@@ -695,7 +698,7 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
 
       // Theirs now: not offered again, and adding again does nothing
       dm.mockClear();
-      expect(await switchover.offersFor(id, linked)).toEqual([]);
+      expect((await switchover.offersFor(id, linked)).offers).toEqual([]);
       expect(await switchover.attachOffered(id, linked[0])).toBe(false);
       expect(dm).not.toHaveBeenCalled();
       dm.mockRestore();
@@ -712,12 +715,14 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         who === '100000074' ? later(5000, has) : later(700, has),
       );
       const started = Date.now();
-      const offers = await ctx.app.get(CeyPassSwitchoverService).offersFor(id, [
-        { id: '100000071', username: null },
-        { id: '100000072', username: null },
-        { id: '100000073', username: null },
-        { id: '100000074', username: null },
-      ]);
+      const { offers, complete } = await ctx.app
+        .get(CeyPassSwitchoverService)
+        .offersFor(id, [
+          { id: '100000071', username: null },
+          { id: '100000072', username: null },
+          { id: '100000073', username: null },
+          { id: '100000074', username: null },
+        ]);
       const took = Date.now() - started;
       // One after another it would be 2.1 s for the three, and 2 s more for
       // the slow one: together it is the 3 s limit
@@ -728,6 +733,8 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         '100000072',
         '100000073',
       ]);
+      // The slow one may have a wallet: not a final answer
+      expect(complete).toBe(false);
     }, 15_000);
   });
 

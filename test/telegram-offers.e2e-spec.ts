@@ -252,6 +252,32 @@ describe('Telegram wallet offers (e2e)', () => {
     expect(calls).toEqual(['GET /v1/user']);
   });
 
+  it("isn't kept while the bot doesn't answer: asked again next time", async () => {
+    const botOnly = { id: '100000081', username: 'bot_only' };
+    const balance = jest.mocked(ctx.bitcoinDeepa.getUserBalance);
+    balance.mockResolvedValue({
+      success: false,
+      message: 'timeout of 2000ms exceeded',
+      unreachable: true,
+    });
+    linked(botOnly);
+    expect(await offers()).toEqual([]);
+
+    // The bot is back: read again, not 10 min later
+    balance.mockResolvedValue({
+      success: true,
+      balance: 0,
+      balance_lkr: '0.00',
+    });
+    linked(botOnly);
+    expect(await offers()).toEqual([
+      { telegram_id: '100000081', username: 'bot_only' },
+    ]);
+    // And now kept
+    expect(await offers()).toHaveLength(1);
+    expect(calls).toEqual(['GET /v1/user', 'GET /v1/user']);
+  });
+
   it('adding needs an unlocked session when they have a passkey', async () => {
     await ctx.knex('user_passkey').insert({
       user_id: member,
