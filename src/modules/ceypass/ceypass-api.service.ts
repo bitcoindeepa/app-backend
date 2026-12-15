@@ -431,7 +431,9 @@ export class CeyPassApiService {
    * `can_import_verification`). Idempotent. Never log the token.
    */
   async importKyc(linkId: string, shareToken: string): Promise<KycImport> {
-    const body = await this.post(
+    const body = await this.linkRequest(
+      linkId,
+      'POST',
       '/v1/import/kyc',
       { link_id: linkId, share_token: shareToken },
       IMPORT_TIMEOUT_MS,
@@ -457,7 +459,9 @@ export class CeyPassApiService {
     verifiedAt: Date;
     statement: { contentType: string; data: Buffer };
   }): Promise<{ status: BankImportStatus; bankAccountId: string | null }> {
-    const body = await this.post(
+    const body = await this.linkRequest(
+      account.linkId,
+      'POST',
       '/v1/import/bank-account',
       {
         link_id: account.linkId,
@@ -521,9 +525,10 @@ export class CeyPassApiService {
     method: 'GET' | 'POST',
     path: string,
     payload?: Json,
+    timeoutMs = TIMEOUT_MS,
   ): Promise<Json> {
     try {
-      return await this.request(method, path, payload);
+      return await this.request(method, path, payload, timeoutMs);
     } catch (error) {
       if (isLinkError(error) && this.linkErrorListener) {
         // Never in the way of the answer: the listener logs its own failures

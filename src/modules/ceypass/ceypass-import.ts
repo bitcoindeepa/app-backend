@@ -53,6 +53,8 @@ export interface ImportPushResult {
 export interface MemberRow {
   id: string;
   ceypass_link_id: string | null;
+  /** `needs_reconnect` / `on_hold`: CeyPass won't take anything for the link */
+  ceypass_state: string | null;
   retired_at: Date | null;
   kyc_status: string | null;
   kyc_provider: string | null;
@@ -71,10 +73,16 @@ interface BankRow {
 
 /**
  * CeyPass refusals that can change on their own: the member's CeyPass email
- * isn't confirmed yet, or CeyPass's setup (its Didit workflow) is missing.
- * Not recorded: pushed again hourly. The setup ones are also alerted.
+ * isn't confirmed yet, their link is dead or on hold (the call also checks
+ * the link's status, so `ceypass_state` holds the push until they connect
+ * again or the hold ends), or CeyPass's setup (its Didit workflow) is
+ * missing. Not recorded: pushed again hourly. The setup ones are also alerted.
  */
-const RETRY_LATER_CODES = new Set(['email_not_confirmed']);
+const RETRY_LATER_CODES = new Set([
+  'email_not_confirmed',
+  'link_not_found',
+  'user_suspended',
+]);
 const SETUP_CODES = new Set(['workflow_required', 'no_workflow']);
 
 const ceypassCode = (error: unknown) =>
@@ -219,12 +227,13 @@ export const banksToPush = (knex: Knex, memberId: string) =>
     >('id', 'bank_code', 'account_number', 'account_name', 'statement_key', 'reviewed_at');
 
 /**
- * Linked, not retired members with something still to push (their Didit KYC,
+ * Linked (link working: no `ceypass_state`), not retired members with something still to push (their Didit KYC,
  * or a bank account we verified once banksMayGo), oldest first.
  */
 export async function membersWithImportsToPush(knex: Knex): Promise<string[]> {
   return knex('user')
     .whereNotNull('user.ceypass_link_id')
+    .whereNull('user.ceypass_state')
     .whereNull('user.retired_at')
     .where((w) => {
       void w
@@ -275,7 +284,10 @@ export async function pushImports(
     .knex<MemberRow>('user')
     .where('id', memberId)
     .first();
-  if (!member?.ceypass_link_id || member.retired_at) return result;
+  // A dead or held link: nothing is sent (or recorded) until it works again
+  if (!member?.ceypass_link_id || member.retired_at || member.ceypass_state) {
+    return result;
+  }
   const linkId = member.ceypass_link_id;
 
   const kycDue = !!(await diditKycToPush(
@@ -291,13 +303,16 @@ export async function pushImports(
     result.kyc = kyc;
   }
 
+  // Nothing to send: CeyPass's KYC isn't read
+  const banks = await banksToPush(deps.knex, memberId);
+  if (banks.length === 0) return result;
   const current = await deps
     .knex<MemberRow>('user')
     .where('id', memberId)
     .first();
   if (!current || !(await mayPushBanks(deps, current))) return result;
 
-  for (const bank of await banksToPush(deps.knex, memberId)) {
+  for (const bank of banks) {
     const recorded = await pushBank(deps, memberId, linkId, bank, result);
     if (recorded === null) result.retryLater = true;
     else result.banks.push({ id: bank.id, result: recorded });

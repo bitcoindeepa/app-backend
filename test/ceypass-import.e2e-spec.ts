@@ -418,6 +418,55 @@ describe('CeyPass import push: bank accounts, picker, backfill (e2e)', () => {
     );
   });
 
+  it('a dead or held link records nothing, sends nothing, and pushes once it works again', async () => {
+    const id = await addVerifiedAccount();
+    for (const state of ['needs_reconnect', 'on_hold']) {
+      await ctx.knex('user').where('id', USER).update({ ceypass_state: state });
+      await push();
+    }
+    expect(calls).toHaveLength(0);
+    expect((await member(USER)).ceypass_kyc_import).toBeNull();
+
+    // Reconnected (same CeyPass account, same link): it all goes now
+    await ctx.knex('user').where('id', USER).update({ ceypass_state: null });
+    answers['POST /v1/import/bank-account'] = [
+      { body: { status: 'attached', bank_account_id: 'bac_1' } },
+    ];
+    await push();
+    expect((await member(USER)).ceypass_kyc_import).toBe('attached');
+    expect((await bankRow(id)).ceypass_import).toBe('attached');
+  });
+
+  it('a link CeyPass calls gone or suspended mid-push is never recorded, and its status is checked', async () => {
+    const statusChecks = () => sent('/v1/user/status').length;
+    answers['POST /v1/import/kyc'] = [
+      {
+        status: 404,
+        body: { error: { code: 'link_not_found', message: 'gone' } },
+      },
+      {
+        status: 403,
+        body: { error: { code: 'user_suspended', message: 'held' } },
+      },
+    ];
+    answers['GET /v1/user/status'] = [
+      { body: { link_id: LINK, active: true, reason: null } },
+      { body: { link_id: LINK, active: true, reason: null } },
+    ];
+    await push();
+    await push();
+    expect((await member(USER)).ceypass_kyc_import).toBeNull();
+    expect(statusChecks()).toBe(2);
+  });
+
+  it('no bank account to push: CeyPass’s KYC is not read', async () => {
+    await ctx.knex('user').where('id', USER).update({
+      ceypass_kyc_import: 'conflict',
+    });
+    await push();
+    expect(calls).toHaveLength(0);
+  });
+
   it('a bank body CeyPass finds too large (413) is final', async () => {
     const id = await addVerifiedAccount();
     answers['POST /v1/import/bank-account'] = [
@@ -538,7 +587,7 @@ describe('CeyPass import push: bank accounts, picker, backfill (e2e)', () => {
       expect(calls).toHaveLength(2);
     });
 
-    it('leaves out retired and unlinked members', async () => {
+    it('leaves out retired, unlinked and dead-link members', async () => {
       await ctx
         .knex('user')
         .where('id', OTHER_USER)
@@ -546,7 +595,12 @@ describe('CeyPass import push: bank accounts, picker, backfill (e2e)', () => {
       await ctx
         .knex('user')
         .where('id', USER)
-        .update({ ceypass_link_id: null });
+        .update({ ceypass_state: 'needs_reconnect' });
+      expect((await script(false)).summary.members).toBe(0);
+      await ctx
+        .knex('user')
+        .where('id', USER)
+        .update({ ceypass_link_id: null, ceypass_state: null });
       const { summary } = await script(false);
       expect(summary.members).toBe(0);
     });
