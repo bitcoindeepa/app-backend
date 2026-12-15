@@ -19,7 +19,7 @@ import {
 import { CurrentUser } from '../auth/user.decorator';
 import type { RequestWithUser } from '../auth/conditional-auth.guard';
 import { requestBotUser } from '../member-wallet/member-wallet';
-import { WalletMatchGuard } from '../member-wallet/wallet-match.guard';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 import { P2pEnabledGuard } from '../../common/p2p-enabled';
 import { P2pResolveDto, P2pSendDto } from './dto/p2p.dto';
 import { P2pService, type P2pResult } from './p2p.service';
@@ -30,7 +30,7 @@ type RequestUser = RequestWithUser['user'];
 
 /**
  * Send sats from the user's own bot wallet: the request's (the Mini App's
- * Telegram account, or the web's selected wallet; 409 wallet_required
+ * Telegram account, or the web tab's X-Wallet-Id; 409 wallet_required
  * without one) to another bot user (relayed to
  * the bot's /api/v1/p2p). Our session names the user; no Telegram credential
  * is needed after login. 403 relogin_required means the bot has no wallet for
@@ -43,6 +43,7 @@ export class P2pController {
   constructor(private readonly p2p: P2pService) {}
 
   @Get('me')
+  @UseGuards(WalletGuard)
   @AllowWithoutCeyPass()
   async me(
     @CurrentUser() user: RequestUser,
@@ -64,10 +65,10 @@ export class P2pController {
   /** 200 when final (completed/failed), 202 while it's still going */
   /**
    * Web: each send needs a passkey approval for it (PasskeyApprovalGuard),
-   * from the wallet the screen shows (`wallet_id`, WalletMatchGuard)
+   * approved for the wallet it leaves from (the tab's X-Wallet-Id)
    */
   @Post('send')
-  @UseGuards(WalletMatchGuard, PasskeyApprovalGuard)
+  @UseGuards(WalletGuard, PasskeyApprovalGuard)
   @RequirePasskeyApproval('p2p_send')
   async send(
     @CurrentUser() user: RequestUser,
@@ -78,6 +79,7 @@ export class P2pController {
   }
 
   @Get('transfers/:id')
+  @UseGuards(WalletGuard)
   async transfer(
     @CurrentUser() user: RequestUser,
     @Param('id', TransferIdPipe) id: string,

@@ -20,7 +20,7 @@ import {
   type RequestWithUser,
 } from '../auth/conditional-auth.guard';
 import { requireWallet } from '../member-wallet/member-wallet';
-import { WalletMatchGuard } from '../member-wallet/wallet-match.guard';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 import { SessionRequiredGuard } from '../auth/session-required.guard';
 import {
   PasskeyApprovalGuard,
@@ -64,7 +64,7 @@ export class SellController {
   @UseGuards(
     SellEnabledGuard,
     ConditionalAuthGuard,
-    WalletMatchGuard,
+    WalletGuard,
     KycVerifiedGuard,
     BankVerifiedGuard,
   )

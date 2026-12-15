@@ -28,6 +28,8 @@ import { TelegramLoggerService } from '../telegram-logger/telegram-logger.servic
 import { BitcoinDeepaService } from '../bitcoindeepa/bitcoindeepa.service';
 import { errorMessage } from '../../common/error-message';
 import { AllowWithoutCeyPass } from '../auth/ceypass-required';
+import { WalletGuard } from '../member-wallet/wallet.guard';
+import { requestWallet } from '../member-wallet/member-wallet';
 
 /** Parse a positive integer query param, clamped to [min, max]. */
 function parseIntParam(
@@ -199,7 +201,7 @@ export class TransactionController {
   }
 
   @Get('list')
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @AllowWithoutCeyPass()
   async getUserTransactions(
     @CurrentUser() user: RequestWithUser['user'],
@@ -217,19 +219,19 @@ export class TransactionController {
       pageNum,
       limitNum,
       includePending === 'true',
-      user.wallet,
+      requestWallet(user),
     );
   }
 
   @Get('latest')
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @AllowWithoutCeyPass()
   async getLatestTransaction(@CurrentUser() user: RequestWithUser['user']) {
     // The plan of the request's wallet (404 when it pays into another one)
     const transaction =
       await this.transactionService.getLatestTransactionForUser(
         user.id,
-        user.wallet,
+        requestWallet(user),
       );
 
     if (!transaction) {
@@ -239,7 +241,7 @@ export class TransactionController {
   }
 
   @Get('bot-history')
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @AllowWithoutCeyPass()
   async getBotTransactionHistory(
     @CurrentUser() user: RequestWithUser['user'],
@@ -251,7 +253,8 @@ export class TransactionController {
 
     // The request's wallet; none yet (a web member who hasn't set one up)
     // has no history
-    if (user.wallet === null) {
+    const wallet = requestWallet(user);
+    if (wallet === null) {
       return {
         success: true,
         count: 0,
@@ -261,7 +264,7 @@ export class TransactionController {
       };
     }
     const history = await this.bitcoinDeepaService.getUserTransactions(
-      user.wallet?.botUserId ?? user.id,
+      wallet?.botUserId ?? user.id,
       limitNum,
       offsetNum,
     );
@@ -283,10 +286,13 @@ export class TransactionController {
   }
 
   @Get('dca-summary')
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @AllowWithoutCeyPass()
   async getDCASummary(@CurrentUser() user: RequestWithUser['user']) {
     // The request's wallet only (null: none yet, no balance to read)
-    return this.transactionService.getDCASummaryForUser(user.id, user.wallet);
+    return this.transactionService.getDCASummaryForUser(
+      user.id,
+      requestWallet(user),
+    );
   }
 }

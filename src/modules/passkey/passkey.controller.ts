@@ -33,10 +33,12 @@ import { approvalKey } from './approval-action';
 import { PasskeyService } from './passkey.service';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import {
+  requestWallet,
   walletLabel,
   walletView,
   type WalletView,
 } from '../member-wallet/member-wallet';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 
 type RequestUser = RequestWithUser['user'];
 
@@ -123,20 +125,22 @@ export class PasskeyController {
   /**
    * Options to approve one send or sale payment (web). The approval goes
    * with that request in X-Passkey-Assertion and works for it only. A send
-   * is approved for the session's wallet: `wallet_id` (the wallet the screen
-   * shows) must be it (409 wallet_mismatch). `wallet`: the wallet the money
-   * leaves from (a sale's own), for the approval sheet; null when unknown.
+   * is approved for the wallet it leaves from: this request's (the tab's
+   * X-Wallet-Id), which the send must name too. `wallet`: the wallet the
+   * money leaves from (a sale's own), for the approval sheet; null when
+   * unknown.
    */
   @Post('approve/options')
-  @UseGuards(ConditionalAuthGuard, SessionRequiredGuard)
+  @UseGuards(ConditionalAuthGuard, SessionRequiredGuard, WalletGuard)
   @HttpCode(HttpStatus.OK)
   async approvalOptions(
     @CurrentUser() user: RequestUser,
     @Body() body: ApprovalOptionsDto,
   ) {
+    const own = requestWallet(user);
     const action = approvalKey(body.action, {
       ...body,
-      wallet_id: user.wallet?.id,
+      wallet_id: own?.id,
     });
     if (!action) {
       throw new BadRequestException(
@@ -147,8 +151,7 @@ export class PasskeyController {
     }
     let wallet: WalletView | null = null;
     if (body.action === 'p2p_send') {
-      await this.wallets.assertClaim(user, body.wallet_id);
-      wallet = user.wallet ? walletView(user.wallet) : null;
+      wallet = own ? walletView(own) : null;
     } else if (body.order_id) {
       const sale = await this.wallets.walletOfSale(user.id, body.order_id);
       wallet = sale

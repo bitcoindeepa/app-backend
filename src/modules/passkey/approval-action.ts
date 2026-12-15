@@ -3,10 +3,10 @@
  * when the app asks for one (POST /passkey/approve/options) and rebuilt from
  * the real request by PasskeyApprovalGuard, so an approval for one send
  * (recipient, amount, idempotency key, and the wallet it leaves from) or one
- * sale can't be used for another. A send's wallet is the session's on both
- * sides (never the body's): approved from wallet A, then switched to B in
- * another tab, the send no longer matches its approval. A sale pays from its
- * own wallet, which the order already names.
+ * sale can't be used for another. A send's wallet is the request's on both
+ * sides (the tab's X-Wallet-Id, WalletGuard; never the body's): approved
+ * from wallet A, a send from wallet B doesn't match its approval. A sale
+ * pays from its own wallet, which the order already names.
  */
 export type ApprovalKind = 'p2p_send' | 'sell_pay';
 
@@ -15,7 +15,7 @@ export interface ApprovalInput {
   amount?: unknown;
   idempotency_key?: unknown;
   order_id?: unknown;
-  /** The session's wallet (user.wallet.id); absent when unresolved */
+  /** The request's wallet (WalletGuard); absent when unresolved */
   wallet_id?: unknown;
 }
 

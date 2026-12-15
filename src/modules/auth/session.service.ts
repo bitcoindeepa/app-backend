@@ -43,9 +43,9 @@ export interface SessionUser extends JwtPayload {
   /** CeyPass suspended their account (`ceypass_state` on_hold): 403 `account_on_hold` */
   ceypassOnHold: boolean;
   /**
-   * The session's wallet (`user_session.wallet_id`): fixed for the Mini App,
-   * the switcher's choice on the web (null: the default). The guard turns it
-   * into `user.wallet` (MemberWalletService.selectedFor).
+   * The Mini App's fixed wallet (`user_session.wallet_id`, the Telegram
+   * account it was opened from). Unused on the web: each tab names its own
+   * (X-Wallet-Id). WalletGuard turns it into `user.wallet`.
    */
   walletId: string | null;
 }
@@ -215,13 +215,6 @@ export class SessionService {
       ceypassOnHold: row.ceypass_state === 'on_hold',
       walletId: row.wallet_id ?? null,
     };
-  }
-
-  /** The web switcher's choice for this session (checked by the caller) */
-  async selectWallet(sessionId: string, walletId: string): Promise<void> {
-    await this.knex('user_session')
-      .where({ id: sessionId })
-      .update({ wallet_id: walletId });
   }
 
   /**

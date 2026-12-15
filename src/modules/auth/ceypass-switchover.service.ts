@@ -15,6 +15,11 @@ const WEB_ATTACHED_DM =
 
 /** How long Case A waits for the bot to say whether a Telegram wallet exists */
 const WALLET_CHECK_TIMEOUT_MS = 2000;
+/**
+ * Case A at web sign-in: the bot is asked about every shared Telegram
+ * account at once, and sign-in waits at most this long for all of them
+ */
+const CASE_A_CHECKS_MS = 3000;
 
 /**
  * What a switchover did:
@@ -266,16 +271,25 @@ export class CeyPassSwitchoverService {
    *   used the bot). Without one there is nothing to show, and nothing can
    *   make it: the bot only creates a Telegram wallet from that account's
    *   own Telegram login (/init). Their first Mini App launch attaches it.
+   * The bot is asked about every account at once (one overall limit, as
+   * sign-in waits on it); the attaches then run one by one (row locks).
    * Returns how many were attached. Never throws for one account.
    */
   async attachLinkedTelegrams(
     memberId: string,
     accounts: { id: string; username: string | null }[],
   ): Promise<number> {
+    const botWallets = await this.botWalletsOf(accounts.map((a) => a.id));
     let attached = 0;
     for (const account of accounts) {
       try {
-        if (await this.attachLinkedTelegram(memberId, account)) {
+        if (
+          await this.attachLinkedTelegram(
+            memberId,
+            account,
+            botWallets.has(account.id),
+          )
+        ) {
           attached++;
           // Its owner hears about it, as at Mini App launch: this wallet can
           // now be used from the web through CeyPass sign-in
@@ -290,9 +304,42 @@ export class CeyPassSwitchoverService {
     return attached;
   }
 
+  /**
+   * Which of these Telegram accounts the bot has a wallet for, asked all at
+   * once. An answer later than CASE_A_CHECKS_MS (or none) counts as no
+   * wallet: that account is attached at its first Mini App launch instead.
+   */
+  private async botWalletsOf(telegramIds: string[]): Promise<Set<string>> {
+    const found = new Set<string>();
+    const checks = Promise.all(
+      telegramIds.map(async (id) => {
+        try {
+          const balance = await this.bitcoinDeepa.getUserBalance(
+            id,
+            WALLET_CHECK_TIMEOUT_MS,
+          );
+          if (balance.success === true) found.add(id);
+        } catch {
+          // No answer: no wallet
+        }
+      }),
+    );
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      checks,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CASE_A_CHECKS_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    // A copy: answers arriving after the limit change nothing
+    return new Set(found);
+  }
+
   private async attachLinkedTelegram(
     memberId: string,
     account: { id: string; username: string | null },
+    botHasWallet: boolean,
   ): Promise<boolean> {
     const m = await this.member(this.knex, memberId);
     if (!m) return false;
@@ -318,11 +365,7 @@ export class CeyPassSwitchoverService {
       return this.retireInto(t.id, m.id, account.id);
     }
     // Nobody here: only a wallet the bot has (a 404 / no answer = none)
-    const balance = await this.bitcoinDeepa.getUserBalance(
-      account.id,
-      WALLET_CHECK_TIMEOUT_MS,
-    );
-    if (balance.success !== true) return false;
+    if (!botHasWallet) return false;
     const wallet = await this.memberWallets.attachTelegram(
       m.id,
       account.id,

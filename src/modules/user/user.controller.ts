@@ -36,7 +36,8 @@ import { TelegramLoggerService } from '../telegram-logger/telegram-logger.servic
 import { KycStatus } from './enums/kyc-status.enum';
 import { TelegramLinkHintService } from './telegram-link-hint.service';
 import type { RequestWithUser } from '../auth/conditional-auth.guard';
-import { walletView } from '../member-wallet/member-wallet';
+import { requestWallet, walletView } from '../member-wallet/member-wallet';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 
 @Controller('user')
 export class UserController {
@@ -89,8 +90,9 @@ export class UserController {
 
   @Get('me')
   @AllowWithoutCeyPass()
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   async getMe(@CurrentUser() user: RequestWithUser['user']) {
+    const wallet = requestWallet(user);
     const currentUser = await this.userService.getUserOrThrow(user.id);
     // Internal (a retired member can't sign in anyway)
     const profile: Partial<User> = { ...currentUser };
@@ -131,10 +133,11 @@ export class UserController {
       telegram_link: telegramLink,
       // 'none': a web member without a wallet yet: the app shows "Set up
       // your wallet" (Link Telegram, or Use a web wallet) and money actions
-      // answer 409 wallet_required. `wallet`: the one this session works
-      // with (the Mini App's Telegram account, or the web's selection)
-      wallet_status: user.wallet === null ? 'none' : 'ready',
-      wallet: user.wallet ? walletView(user.wallet) : null,
+      // answer 409 wallet_required. `wallet`: the one this request works
+      // with (the Mini App's Telegram account, or the web tab's X-Wallet-Id,
+      // else the member's first wallet)
+      wallet_status: wallet === null ? 'none' : 'ready',
+      wallet: wallet ? walletView(wallet) : null,
       // Kept for older apps: there is no profile form any more (CeyPass
       // holds the details; the checkout asks for anything missing)
       is_profile_complete: true,
@@ -147,7 +150,8 @@ export class UserController {
    * the profile like GET /user/me.
    */
   @Post('telegram-question')
-  @UseGuards(ConditionalAuthGuard)
+  // Answers /user/me, which shows the request's wallet
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @HttpCode(HttpStatus.OK)
   async answerTelegramQuestion(
     @CurrentUser() user: JwtPayload,
@@ -184,7 +188,8 @@ export class UserController {
 
   /** Save the user's avatar seed (the app draws the picture). Returns the profile like GET /user/me. */
   @Patch('avatar')
-  @UseGuards(ConditionalAuthGuard)
+  // Answers /user/me, which shows the request's wallet
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   async setAvatar(@CurrentUser() user: JwtPayload, @Body() body: SetAvatarDto) {
     await this.userService.getUserOrThrow(user.id);
     await this.userService.setAvatarSeed(user.id, body.seed);
@@ -203,7 +208,8 @@ export class UserController {
 
   /** Claim the user's Bitcoin Deepa @username (once, permanent). Returns the profile like GET /user/me. */
   @Post('username')
-  @UseGuards(ConditionalAuthGuard)
+  // Answers /user/me, which shows the request's wallet
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   async claimUsername(
     @CurrentUser() user: JwtPayload,
     @Body() body: ClaimUsernameDto,

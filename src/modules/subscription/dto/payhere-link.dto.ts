@@ -15,13 +15,4 @@ export class PayHereLinkDto {
   @IsOptional()
   @IsBoolean()
   switch?: boolean;
-
-  /**
-   * The wallet the screen shows (GET /wallets). Required on the web when the
-   * member has several wallets; 409 wallet_mismatch when it isn't the
-   * session's (WalletMatchGuard)
-   */
-  @IsOptional()
-  @IsUUID('all')
-  wallet_id?: string;
 }

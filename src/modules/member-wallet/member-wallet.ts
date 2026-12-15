@@ -1,4 +1,8 @@
-import { ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   accountIdForTelegramId,
   isAppAccountId,
@@ -16,12 +20,14 @@ import {
  * into or collect from (`wallet_id`); a null `wallet_id` (rows written by an
  * earlier release) means the member's primary wallet.
  *
- * Which wallet a request works with is the session's (`user_session.wallet_id`):
- * a Mini App session's is the Telegram account it was opened from (fixed); a
- * web session's is the one chosen in the switcher, else the most recently
- * used Telegram wallet, else the web wallet, else none (`wallet_required`).
- * Bot calls name that wallet (`botUserOf`); new plans, buys and sales record
- * it. KYC, bank accounts and limits stay the member's.
+ * Which wallet a request works with (WalletGuard, on the routes that use
+ * one): a Mini App session's is fixed, the Telegram account it was opened
+ * from (`user_session.wallet_id`). On the web each browser tab picks its own:
+ * the app sends it in the `X-Wallet-Id` header (one of the member's open
+ * wallets, else 404 wallet_not_found); without the header it is the member's
+ * first open wallet, else none (`wallet_required`). Bot calls name that
+ * wallet (`botUserOf`); new plans, buys and sales record it. KYC, bank
+ * accounts and limits stay the member's.
  */
 export type MemberWalletKind = 'telegram' | 'web';
 
@@ -34,7 +40,6 @@ export interface MemberWallet {
   label: string | null;
   created_at: Date;
   closed_at: Date | null;
-  last_used_at?: Date | null;
 }
 
 /** The wallet a request works with (RequestWithUser.user.wallet) */
@@ -76,25 +81,52 @@ export const telegramWalletLabel = (
   return name ? `@${name}` : null;
 };
 
-/**
- * The request's wallet (`user.wallet`): undefined when not resolved (the
- * ENABLE_AUTH=false mock user, or a legacy JWT for an unknown member: the
- * caller uses `user.id` as before); 409 `wallet_required` when the member
- * has none yet (a web member who hasn't set one up: Link Telegram, or Use a
- * web wallet). Money actions call it before anything else.
- */
-export function requireWallet(user: {
+/** The header a web tab names its wallet in (WalletGuard) */
+export const WALLET_HEADER = 'x-wallet-id';
+
+/** What WalletGuard leaves on the request's user */
+export interface WalletOnRequest {
+  /**
+   * null = none yet (money actions: 409 wallet_required); undefined = an
+   * unknown member (the ENABLE_AUTH=false mock user, a legacy JWT for a
+   * member we don't have: the caller uses user.id, as before)
+   */
   wallet?: SelectedWallet | null;
-}): SelectedWallet | undefined {
-  if (user.wallet === null) throw walletRequired();
+  /** Set by WalletGuard: a route that reads the wallet without it is a bug */
+  walletResolved?: boolean;
+}
+
+/**
+ * The request's wallet, as WalletGuard resolved it. Throws (500) on a route
+ * without WalletGuard, so a forgotten guard can never fall back to the
+ * member's primary wallet unnoticed.
+ */
+export function requestWallet(
+  user: WalletOnRequest,
+): SelectedWallet | null | undefined {
+  if (!user.walletResolved) {
+    throw new Error('The wallet was read on a route without WalletGuard');
+  }
   return user.wallet;
 }
 
+/**
+ * The request's wallet for a money action: 409 `wallet_required` when the
+ * member has none yet (a web member who hasn't set one up: Link Telegram, or
+ * Use a web wallet). Undefined for an unknown member (user.id, as before).
+ */
+export function requireWallet(
+  user: WalletOnRequest,
+): SelectedWallet | undefined {
+  const wallet = requestWallet(user);
+  if (wallet === null) throw walletRequired();
+  return wallet;
+}
+
 /** How the bot names the request's wallet (`user.id` when unresolved) */
-export const requestBotUser = (user: {
-  id: string;
-  wallet?: SelectedWallet | null;
-}): string => requireWallet(user)?.botUserId ?? user.id;
+export const requestBotUser = (
+  user: WalletOnRequest & { id: string },
+): string => requireWallet(user)?.botUserId ?? user.id;
 
 export function walletRequired(): ConflictException {
   return new ConflictException({
@@ -103,23 +135,26 @@ export function walletRequired(): ConflictException {
   });
 }
 
-/**
- * 409 wallet_mismatch: a money request named a wallet other than the one
- * this session works with (switched in another tab of the same browser), or
- * named none while the member has several (web). The app reloads its wallet
- * and asks again; nothing was done.
- */
-export function walletMismatch(): ConflictException {
-  return new ConflictException({
-    code: 'wallet_mismatch',
-    message:
-      'Your wallet changed in another tab. Check which wallet you are using and try again.',
+/** 404: the header names no open wallet of this member's */
+export function walletNotFound(): NotFoundException {
+  return new NotFoundException({
+    code: 'wallet_not_found',
+    message: 'No such wallet.',
   });
 }
 
-/** The wallet a request names (`wallet_id`), as we store ids; null for none */
-export const claimedWalletId = (value: unknown): string | null =>
-  typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null;
+/**
+ * 400 web_only: wallets are picked on the web. A Mini App session always
+ * works with the Telegram account it was opened from; a header naming
+ * another wallet is refused rather than ignored, so the app never shows one
+ * wallet while the money moves in another.
+ */
+export function webOnly(): BadRequestException {
+  return new BadRequestException({
+    code: 'web_only',
+    message: 'Wallets are switched on the web.',
+  });
+}
 
 /** The wallet columns `botUserOf` reads (also from a join) */
 export type WalletRef = Pick<

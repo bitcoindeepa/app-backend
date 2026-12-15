@@ -774,11 +774,10 @@ describe('Passkeys (e2e)', () => {
         .expect(404);
     });
 
-    it("binds a send's approval to the session's wallet, and shows it", async () => {
+    it("binds a send's approval to the tab's wallet, and shows it", async () => {
       const web = await webSession();
       const { key } = await register(web);
-      // Their own Telegram wallet (made when the session first resolved it)
-      // and a second Telegram account's
+      // Their own Telegram wallet and a second Telegram account's
       await ctx
         .knex('member_wallet')
         .insert({ user_id: USER, kind: 'telegram', telegram_id: USER })
@@ -793,17 +792,14 @@ describe('Passkeys (e2e)', () => {
         .knex('member_wallet')
         .insert({ user_id: USER, kind: 'telegram', telegram_id: '100000071' })
         .returning<{ id: string }[]>('id');
-      await http()
-        .post('/wallets/select')
-        .set(web)
-        .send({ wallet_id: own.id })
-        .expect(200);
+      const tabA = { ...web, 'X-Wallet-Id': own.id };
+      const tabB = { ...web, 'X-Wallet-Id': second.id };
 
-      // Approved for the wallet this tab shows; the sheet names it
+      // Approved in tab A, for A's wallet; the sheet names it
       const options = await http()
         .post('/passkey/approve/options')
-        .set(web)
-        .send({ ...sendAction(), wallet_id: own.id })
+        .set(tabA)
+        .send(sendAction())
         .expect(200);
       expect(options.body.wallet).toEqual({
         id: own.id,
@@ -816,47 +812,23 @@ describe('Passkeys (e2e)', () => {
         ).toString('base64url'),
       };
 
-      // Another tab of the same browser switches wallet
-      await http()
-        .post('/wallets/select')
-        .set(web)
-        .send({ wallet_id: second.id })
-        .expect(200);
-      // This tab still shows the first: told so, approval kept
-      const stale = await http()
-        .post('/p2p/send')
-        .set(web)
-        .set(approval)
-        .send({ ...sendBody, wallet_id: own.id })
-        .expect(409);
-      expect(stale.body.code).toBe('wallet_mismatch');
-      // Naming the new wallet doesn't make the old approval fit it
+      // The same approval can't send from wallet B
       const moved = await http()
         .post('/p2p/send')
-        .set(web)
+        .set(tabB)
         .set(approval)
-        .send({ ...sendBody, wallet_id: second.id })
+        .send(sendBody)
         .expect(403);
       expect(moved.body.code).toBe('passkey_approval_required');
-      // Nor can a stale tab ask for an approval for its old wallet
-      const staleOptions = await http()
-        .post('/passkey/approve/options')
-        .set(web)
-        .send({ ...sendAction(), wallet_id: own.id })
-        .expect(409);
-      expect(staleOptions.body.code).toBe('wallet_mismatch');
       expect(ctx.p2pBot.request).not.toHaveBeenCalled();
 
-      // Approved for the new wallet: sent from it
-      const fresh = await approve(web, key, {
-        ...sendAction(),
-        wallet_id: second.id,
-      });
+      // Tab B's own approval sends from B
+      const fresh = await approve(tabB, key, sendAction());
       await http()
         .post('/p2p/send')
-        .set(web)
+        .set(tabB)
         .set(fresh)
-        .send({ ...sendBody, wallet_id: second.id })
+        .send(sendBody)
         .expect(200);
       expect(ctx.p2pBot.request.mock.calls[0][2]).toEqual({
         kind: 'user',

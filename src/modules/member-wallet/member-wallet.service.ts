@@ -8,9 +8,9 @@ import {
 } from '../user/member-id';
 import {
   botUserOf,
-  claimedWalletId,
   walletLabel,
-  walletMismatch,
+  walletNotFound,
+  webOnly,
   type MemberWallet,
   type SelectedWallet,
 } from './member-wallet';
@@ -18,10 +18,8 @@ import {
 /** What a request says about its session, to pick its wallet */
 export interface WalletSession {
   id: string;
-  /** user_session.id (real sessions only) */
-  sessionId?: string;
   sessionKind?: string;
-  /** user_session.wallet_id (real sessions only) */
+  /** user_session.wallet_id: the Mini App's fixed wallet */
   walletId?: string | null;
 }
 
@@ -90,88 +88,43 @@ export class MemberWalletService {
   }
 
   /**
-   * The wallet a request works with:
-   * - the session's (`wallet_id`), when it is still one of the member's open
-   *   wallets;
-   * - else, on the web, the default (defaultWalletOf), or null: none yet
-   *   (money actions answer 409 wallet_required);
-   * - else (a Mini App session from before wallet_id, a legacy JWT) the
-   *   member's primary wallet, as before.
+   * The wallet a request works with (WalletGuard), `named` being the
+   * request's X-Wallet-Id header:
+   * - web: the named wallet, when it is one of the member's open wallets
+   *   (else 404 wallet_not_found); without a header, the member's first
+   *   open wallet (defaultWalletOf), or null: none yet (money actions answer
+   *   409 wallet_required). Each tab names its own, so a pick in one tab
+   *   never moves another.
+   * - Mini App (and a legacy JWT): fixed, the session's wallet, else the
+   *   member's primary one. A header naming another wallet: 400 web_only.
    * Undefined for an unknown member (the caller uses user.id, as before).
    */
-  async selectedFor(
+  async forRequest(
     session: WalletSession,
+    named?: string | null,
   ): Promise<SelectedWallet | null | undefined> {
     const member = await this.knexService
       .knex<MemberIds>('user')
       .where('id', session.id)
       .first('id', 'telegram_id');
     if (!member) return undefined;
-    if (session.walletId) {
-      const chosen = await this.openWalletOf(member.id, session.walletId);
-      if (chosen) return this.selected(chosen);
-    }
+    const wanted = named?.trim().toLowerCase() || null;
     if (session.sessionKind === 'web') {
+      if (wanted) {
+        const wallet = await this.openWalletOf(member.id, wanted);
+        // Another member's wallet is as unknown as a made-up id
+        if (!wallet) throw walletNotFound();
+        return this.selected(wallet);
+      }
       const wallet = await this.defaultWalletOf(member);
-      if (!wallet) return null;
-      // Kept on the session: the default follows the Mini App (last_used_at),
-      // so worked out again it would move this web session whenever another
-      // Telegram account opened the Mini App. Only the switcher changes it.
-      if (session.sessionId) await this.keepOnSession(session, wallet.id);
-      return this.selected(wallet);
+      return wallet ? this.selected(wallet) : null;
     }
-    const primary = await this.primaryWalletOf(member);
-    return primary ? this.selected(primary) : undefined;
-  }
-
-  /**
-   * Writes the web session's default wallet, unless the session picked
-   * another one meanwhile (a switch in another tab wins)
-   */
-  private async keepOnSession(
-    session: WalletSession,
-    walletId: string,
-  ): Promise<void> {
-    await this.knexService
-      .knex('user_session')
-      .where({ id: session.sessionId })
-      .where((q) => {
-        if (session.walletId) {
-          void q.where('wallet_id', session.walletId).orWhereNull('wallet_id');
-        } else {
-          void q.whereNull('wallet_id');
-        }
-      })
-      .update({ wallet_id: walletId });
-  }
-
-  /**
-   * A money request names the wallet its screen shows (`wallet_id`). The
-   * selected wallet is the session's, and every tab of a browser shares the
-   * session, so a switch in one tab must not move money from a wallet another
-   * tab isn't showing. 409 wallet_mismatch when the request names another
-   * wallet, or (web, member with several wallets) names none. Passes when
-   * the request's wallet is unresolved (the mock user, a legacy JWT) or none
-   * yet (the route answers wallet_required). A Mini App session's wallet is
-   * fixed, so it may leave `wallet_id` out.
-   */
-  async assertClaim(
-    user: {
-      id: string;
-      sessionKind?: string;
-      wallet?: SelectedWallet | null;
-    },
-    claimed: unknown,
-  ): Promise<void> {
-    const wallet = user.wallet;
-    if (!wallet) return;
-    const named = claimedWalletId(claimed);
-    if (named) {
-      if (named !== wallet.id.toLowerCase()) throw walletMismatch();
-      return;
-    }
-    if (user.sessionKind !== 'web') return;
-    if ((await this.walletsOf(user.id)).length > 1) throw walletMismatch();
+    const fixed =
+      (session.walletId
+        ? await this.openWalletOf(member.id, session.walletId)
+        : undefined) ?? (await this.primaryWalletOf(member));
+    if (wanted && wanted !== fixed?.id.toLowerCase()) throw webOnly();
+    return fixed ? this.selected(fixed) : undefined;
   }
 
   /**
@@ -201,25 +154,16 @@ export class MemberWalletService {
   }
 
   /**
-   * The web's wallet when the member hasn't chosen one: their most recently
-   * used Telegram wallet (opened in the Mini App), else their web wallet,
-   * else none. Never creates a web wallet (only POST /wallets/web does).
+   * A web request's wallet when it names none: the member's first open
+   * wallet (oldest), else none. Never creates a web wallet (only POST
+   * /wallets/web does).
    */
   async defaultWalletOf(
     member: MemberIds,
     trx?: Knex.Transaction,
   ): Promise<MemberWallet | undefined> {
-    const wallets = await this.walletsOf(member.id, trx);
-    const telegram = wallets
-      .filter((w) => w.kind === 'telegram')
-      .sort(
-        (a, b) =>
-          time(b.last_used_at) - time(a.last_used_at) ||
-          time(b.created_at) - time(a.created_at),
-      );
-    if (telegram[0]) return telegram[0];
-    const web = wallets.find((w) => w.kind === 'web');
-    if (web) return web;
+    const [first] = await this.walletsOf(member.id, trx);
+    if (first) return first;
     // A Telegram member from before member_wallet: theirs is made here
     return telegramIdOfMember(member)
       ? this.primaryWalletOf(member, trx)
@@ -339,14 +283,6 @@ export class MemberWalletService {
       .first();
   }
 
-  /** Opened in the Mini App just now: the web's default follows it */
-  async touch(walletId: string): Promise<void> {
-    await this.knexService
-      .knex('member_wallet')
-      .where('id', walletId)
-      .update({ last_used_at: new Date() });
-  }
-
   private async insertTelegram(
     userId: string,
     telegramId: string,
@@ -376,6 +312,3 @@ export class MemberWalletService {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const time = (value: Date | string | null | undefined): number =>
-  value ? new Date(value).getTime() : 0;

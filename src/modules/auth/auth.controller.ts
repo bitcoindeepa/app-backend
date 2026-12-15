@@ -792,7 +792,6 @@ export class AuthController {
       referralCode,
     );
     const wallet = await this.miniAppWallet(member, profile, link.accountId);
-    if (wallet) await this.memberWallets.touch(wallet.id);
     return {
       walletLinked: link.walletLinked,
       canMessage: link.canMessage,

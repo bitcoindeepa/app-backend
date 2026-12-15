@@ -307,17 +307,19 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 **Wallets** (`/wallets`; a member can own several: one per Telegram account, plus an optional web wallet)
 
-- `GET /wallets`: `{ wallets: [{ id, kind, label, selected, primary }], selected_wallet_id }`. `primary` is the
-  wallet records from before wallets belong to
-- `POST /wallets/select`: `{ wallet_id }`, the web session's wallet (web only: 400 `web_only` in the Mini App,
-  404 for a wallet that isn't the member's). An unpicked web session keeps the first wallet it got until then
-- `POST /wallets/web`: creates the web wallet and selects it (web only; asking again returns the same one)
-- `GET /user/me` has `wallet_status` (`none` | `ready`) and the session's `wallet` (`{ id, kind, label }`)
-- Money requests name the wallet their screen shows: `wallet_id` in the body of `POST /buy/payhere-link`,
-  `POST /subscription/payhere-link`, `POST /sell/quote`, `POST /p2p/send` and `POST /passkey/approve/options`
-  (a send). Optional in the Mini App, and on the web while the member has one wallet
-- 409 `wallet_required`: no wallet yet (the app shows "Set up your wallet"). 409 `wallet_mismatch`: the request
-  names another wallet than the session's (a switch in another tab), or none on the web with several wallets
+- Which wallet a request works with: on the web, each browser tab names its own in the `X-Wallet-Id` header
+  (one of the member's open wallets, else 404 `wallet_not_found`); without the header, the member's first wallet.
+  The Mini App always works with the Telegram account it was opened from; a header naming another wallet there
+  is 400 `web_only`. Only routes that work with a wallet read it: balance and P2P, buys, plans, sale quotes,
+  transaction history, `/wallets`, `/user/me` and passkey approvals
+- `GET /wallets`: `{ wallets: [{ id, kind, label, selected, primary }], selected_wallet_id }`. `selected` is this
+  request's wallet; `primary` is the wallet records from before wallets belong to
+- `POST /wallets/web`: creates the web wallet and answers the list with it selected (web only; asking again
+  returns the same one). The app then names it in `X-Wallet-Id`
+- `GET /user/me` has `wallet_status` (`none` | `ready`) and the request's `wallet` (`{ id, kind, label }`)
+- A send's passkey approval (`POST /passkey/approve/options`) is for the request's wallet; the send must come
+  from the same wallet. Its answer has `wallet` (`{ id, kind, label }` or null) for the approval sheet
+- 409 `wallet_required`: no wallet yet (the app shows "Set up your wallet")
 
 **Plans and buys** (`/package`, `/subscription`, `/buy`)
 

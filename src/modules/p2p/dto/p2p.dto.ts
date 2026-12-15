@@ -3,7 +3,6 @@ import {
   IsInt,
   IsOptional,
   IsString,
-  IsUUID,
   Length,
   Matches,
   Max,
@@ -44,15 +43,6 @@ export class P2pSendDto {
   @IsString()
   @Length(8, 128)
   idempotency_key!: string;
-
-  /**
-   * The wallet the screen shows (GET /wallets). Required on the web when the
-   * member has several wallets; 409 wallet_mismatch when it isn't the
-   * session's (WalletMatchGuard)
-   */
-  @IsOptional()
-  @IsUUID('all')
-  wallet_id?: string;
 }
 
 export class P2pInitDto {
