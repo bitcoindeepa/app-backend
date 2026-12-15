@@ -240,6 +240,37 @@ describe('Telegram wallet offers (e2e)', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it('drops a cached offer once it is their wallet (added from the Mini App meanwhile)', async () => {
+    linked({ id: OTHER_USER, username: 'other_account' });
+    expect(await offers()).toHaveLength(1);
+    await ctx.knex('member_wallet').insert({
+      user_id: member,
+      kind: 'telegram',
+      telegram_id: OTHER_USER,
+    });
+    expect(await offers()).toEqual([]);
+    expect(calls).toEqual(['GET /v1/user']);
+  });
+
+  it('adding needs an unlocked session when they have a passkey', async () => {
+    await ctx.knex('user_passkey').insert({
+      user_id: member,
+      credential_id: 'cred-offers',
+      public_key: Buffer.from('x'),
+      name: 'Phone',
+    });
+    const locked = await add(OTHER_USER).expect(403);
+    expect(locked.body.code).toBe('passkey_required');
+    expect(calls).toEqual([]);
+
+    await ctx
+      .knex('user_session')
+      .where({ user_id: member })
+      .update({ unlocked_at: new Date() });
+    linked({ id: OTHER_USER, username: 'other_account' });
+    await add(OTHER_USER).expect(200, { added: true });
+  });
+
   it('the Mini App gets 400 web_only', async () => {
     const miniApp = await sessionFor(member, 'miniapp');
     const res = await http()

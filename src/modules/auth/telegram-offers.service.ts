@@ -11,6 +11,7 @@ import { liveCeyPassLink } from '../ceypass/ceypass-state';
 import { RedisService } from '../redis/redis.service';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
 import { UserService } from '../user/user.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { errorMessage } from '../../common/error-message';
 import {
   CeyPassSwitchoverService,
@@ -44,12 +45,12 @@ export class TelegramOffersService implements OnModuleInit {
     private readonly users: UserService,
     private readonly switchover: CeyPassSwitchoverService,
     private readonly redis: RedisService,
+    private readonly wallets: MemberWalletService,
   ) {}
 
   onModuleInit(): void {
     this.events.on('user.updated', async (userId, _linkId, data) => {
-      const changed = (data.changed ?? '').split(',').map((s) => s.trim());
-      if (!changed.includes('telegram')) return;
+      if (data.changed !== 'telegram') return;
       await this.forget(userId);
       this.logger.log(`CeyPass Telegram accounts changed for ${userId}`);
     });
@@ -69,7 +70,13 @@ export class TelegramOffersService implements OnModuleInit {
           return offered.map(toOffer);
         },
       );
-      return offers ?? [];
+      if (!offers?.length) return [];
+      // Kept up to 10 min: one may have become their wallet meanwhile (a
+      // Mini App launch from that account)
+      const theirs = new Set(
+        (await this.wallets.walletsOf(userId)).map((w) => w.telegram_id),
+      );
+      return offers.filter((offer) => !theirs.has(offer.telegram_id));
     } catch (error) {
       this.logger.warn(
         `Telegram offers for ${userId} not read: ${errorMessage(error)}`,

@@ -21,6 +21,12 @@ const WALLET_CHECK_TIMEOUT_MS = 2000;
  */
 const OFFER_CHECKS_MS = 3000;
 
+/** A Telegram account a CeyPass account shares (scope `telegram`) */
+export interface TelegramAccount {
+  id: string;
+  username: string | null;
+}
+
 /**
  * What a switchover did:
  * - kept_telegram: the link moved to the Telegram member, the web member was
@@ -31,12 +37,6 @@ const OFFER_CHECKS_MS = 3000;
  *   `ceypass_in_use`
  * - not_applicable: not this situation (the link's owner has Telegram, ...)
  */
-/** A Telegram account a CeyPass account shares (scope `telegram`) */
-export interface TelegramAccount {
-  id: string;
-  username: string | null;
-}
-
 export type SwitchoverResult =
   | { kind: 'kept_telegram' | 'moved_to_web'; memberId: string }
   | { kind: 'conflict' | 'not_applicable' };

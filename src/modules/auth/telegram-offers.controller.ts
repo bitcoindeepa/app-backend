@@ -13,6 +13,7 @@ import {
   type RequestWithUser,
 } from './conditional-auth.guard';
 import { SessionRequiredGuard } from './session-required.guard';
+import { PasskeyUnlockedGuard } from './passkey-unlocked.guard';
 import { CurrentUser } from './user.decorator';
 import { webOnly } from '../member-wallet/member-wallet';
 import {
@@ -42,8 +43,14 @@ export class TelegramOffersController {
     return { offers: await this.offers.offersFor(user.id) };
   }
 
+  /**
+   * Unlocked sessions only (403 `passkey_required`, the app's lock screen):
+   * it changes what the account holds and may fold another member into it,
+   * like connecting CeyPass
+   */
   @Post(':telegramId/add')
   @HttpCode(HttpStatus.OK)
+  @UseGuards(PasskeyUnlockedGuard)
   async add(
     @CurrentUser() user: RequestUser,
     @Param('telegramId') telegramId: string,
