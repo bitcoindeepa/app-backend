@@ -90,7 +90,8 @@ export async function up(knex: Knex): Promise<void> {
      WHERE NOT u.id ~ ${APP_ACCOUNT_ID}
        AND COALESCE(u.telegram_id, CASE WHEN u.id ~ ${TELEGRAM_ID} THEN u.id::bigint END) IS NOT NULL
        -- An old-shape id whose Telegram ID another live member now holds (the
-       -- switchover moved it): that wallet is closed
+       -- switchover moved it): no wallet is created (its records keep
+       -- wallet_id null and fall back to user.id)
        AND (u.retired_at IS NOT NULL OR u.telegram_id IS NOT NULL OR NOT EXISTS (
              SELECT 1 FROM "user" o
               WHERE o.id <> u.id AND o.telegram_id = u.id::bigint))`);
