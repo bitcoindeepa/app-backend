@@ -8,6 +8,7 @@ import {
 import { ceypassScopes } from './ceypass-oidc.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
+import { CeyPassImportService } from '../ceypass/ceypass-import.service';
 import { CeyPassAccountService } from '../ceypass/ceypass-account.service';
 import { telegramIdOfMember } from '../user/member-id';
 import { TelegramUnlinkService } from './telegram-unlink.service';
@@ -107,6 +108,7 @@ export class CeyPassMiniAppService {
     private readonly userService: UserService,
     private readonly telegramLogger: TelegramLoggerService,
     private readonly switchover: CeyPassSwitchoverService,
+    private readonly ceypassImport: CeyPassImportService,
     private readonly account: CeyPassAccountService,
     private readonly unlink: TelegramUnlinkService,
   ) {}
@@ -172,6 +174,8 @@ export class CeyPassMiniAppService {
       return this.reconnect(userId, initData, known);
     }
     if (user.ceypass_link_id) {
+      // A push that never got a final answer is tried again (hourly)
+      void this.ceypassImport.retryPending(userId);
       // Linked already (here, or on CeyPass's pages): still with this
       // Telegram account?
       const telegram = telegramId
@@ -240,6 +244,8 @@ export class CeyPassMiniAppService {
       this.logger.log(`CeyPass linked to user ${userId} at Mini App launch`);
       // Like a connect: every new way to sign in is told to the member
       void this.telegramLogger.notifyUser(userId, CONNECTED_DM);
+      // Push what we verified for this member to CeyPass (never blocks)
+      void this.ceypassImport.push(userId);
       return { status: 'connected' };
     }
     if (linked === 'in_use') {
@@ -249,6 +255,7 @@ export class CeyPassMiniAppService {
         switched.kind === 'moved_to_web'
       ) {
         void this.telegramLogger.notifyUser(switched.memberId, CONNECTED_DM);
+        void this.ceypassImport.push(switched.memberId);
         return switched.kind === 'moved_to_web'
           ? { status: 'connected', switchedTo: switched.memberId }
           : { status: 'connected' };

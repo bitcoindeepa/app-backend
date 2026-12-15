@@ -12,6 +12,17 @@ export interface DiditSession {
   verifiedName: string | null;
 }
 
+/** Minting a share token failed. `status` 0 = no answer */
+export class DiditShareError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'DiditShareError';
+  }
+}
+
 @Injectable()
 export class DiditService {
   private readonly logger = new Logger(DiditService.name);
@@ -166,6 +177,64 @@ export class DiditService {
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
+  }
+
+  /**
+   * Reusable KYC: a share token for a finished session, for another Didit
+   * application (`POST /v3/session/{id}/share/`; CeyPass redeems it with its
+   * own key). The token is a credential: never store or log it. Throws a
+   * DiditShareError: `status` 0 = no answer, 503 = not configured.
+   * Not tried against the real API yet: dry run on dev first.
+   */
+  async createShareToken(
+    sessionId: string,
+    forApplicationId: string,
+    ttlSeconds = 600,
+  ): Promise<string> {
+    if (!this.apiKey) {
+      throw new DiditShareError(503, 'Didit API not configured');
+    }
+    let response: Response;
+    try {
+      response = await fetch(
+        `${this.baseUrl}/v3/session/${encodeURIComponent(sessionId)}/share/`,
+        {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            'x-api-key': this.apiKey,
+          },
+          body: JSON.stringify({
+            for_application_id: forApplicationId,
+            ttl_in_seconds: ttlSeconds,
+          }),
+          signal: AbortSignal.timeout(DIDIT_TIMEOUT_MS),
+        },
+      );
+    } catch (error) {
+      throw new DiditShareError(
+        0,
+        isTimeoutError(error)
+          ? 'Didit did not answer in time'
+          : 'Could not reach Didit',
+      );
+    }
+    const body = (await response.json().catch(() => ({}))) as Record<
+      string,
+      unknown
+    >;
+    if (!response.ok) {
+      const detail = typeof body.detail === 'string' ? `: ${body.detail}` : '';
+      throw new DiditShareError(
+        response.status,
+        `Didit refused to share session ${sessionId} (${response.status})${detail}`,
+      );
+    }
+    if (typeof body.share_token !== 'string' || !body.share_token) {
+      throw new DiditShareError(502, 'Didit answered without a share token');
+    }
+    return body.share_token;
   }
 
   /** Didit didn't answer within DIDIT_TIMEOUT_MS. */

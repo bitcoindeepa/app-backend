@@ -7,6 +7,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   Min,
   MinLength,
@@ -309,6 +310,12 @@ class EnvironmentVariables {
     message: 'CEYPASS_API_KEY must look like ak_live_<id>.sk_live_<secret>',
   })
   CEYPASS_API_KEY?: string;
+
+  // CeyPass's Didit application ID: members' Didit KYC is handed to CeyPass
+  // as a Didit share token for it (ceypass-import.ts). Unset, KYC isn't pushed
+  @ValidateIf(whenSet('CEYPASS_DIDIT_APP_ID'))
+  @IsUUID()
+  CEYPASS_DIDIT_APP_ID?: string;
 
   // CeyPass webhook signing secret (the app's webhook in CeyPass, URL
   // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current.

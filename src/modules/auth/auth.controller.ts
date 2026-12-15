@@ -70,6 +70,7 @@ import {
   CeyPassApiError,
   CeyPassApiService,
 } from '../ceypass/ceypass-api.service';
+import { CeyPassImportService } from '../ceypass/ceypass-import.service';
 import { AdminKeyGuard } from './admin-key.guard';
 import { TelegramLinkHintService } from '../user/telegram-link-hint.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
@@ -166,6 +167,7 @@ export class AuthController {
     private readonly redis: RedisService,
     private readonly ceypassApi: CeyPassApiService,
     private readonly switchover: CeyPassSwitchoverService,
+    private readonly ceypassImport: CeyPassImportService,
     private readonly telegramLinkHint: TelegramLinkHintService,
     private readonly memberWallets: MemberWalletService,
   ) {}
@@ -519,6 +521,8 @@ export class AuthController {
         }
         this.logger.log(`CeyPass connected to user ${memberId}`);
         await this.adoptCeyPassName(memberId, login.claims.name);
+        // Push what we verified for this member to CeyPass (never blocks)
+        void this.ceypassImport.push(memberId);
         void this.telegramLogger.notifyUser(
           memberId,
           "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.",
@@ -544,15 +548,17 @@ export class AuthController {
         return;
       }
 
-      const known = await this.userService.getUserByCeyPassLink(linkId);
+      let member = await this.userService.getUserByCeyPassLink(linkId);
       // Signed in with it again: the link works (CeyPass brought it back)
-      if (known) await this.userService.clearReconnect(known.id, linkId);
-      const member =
-        known ??
-        (await this.userService.createCeyPassMember({
+      if (member) await this.userService.clearReconnect(member.id, linkId);
+      if (!member) {
+        member = await this.userService.createCeyPassMember({
           linkId,
           name: login.claims.name,
-        }));
+        });
+        // Push what we verified for this member to CeyPass (never blocks)
+        void this.ceypassImport.push(member.id);
+      }
       await this.adoptCeyPassName(member.id, login.claims.name);
       // No wallet is made or added here: a member without one sets it up in
       // the app (Link Telegram, or Use a web wallet: POST /wallets/web), and
@@ -831,6 +837,9 @@ export class AuthController {
   @AllowWithoutCeyPass()
   @UseGuards(ConditionalAuthGuard)
   me(@CurrentUser() user: RequestWithUser['user']) {
+    // A CeyPass import push that never got a final answer is tried again
+    // (hourly, never waited for)
+    if (isMemberId(user.id)) void this.ceypassImport.retryPending(user.id);
     return {
       user: {
         // The member id. `telegram_id` is its old name, kept because the app
