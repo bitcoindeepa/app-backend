@@ -305,6 +305,20 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 - `GET /user/exists/:telegramId` (public)
 - `POST /user/kyc/initiate`, `GET /user/kyc/status`; `POST /didit/webhook` (public, signed)
 
+**Wallets** (`/wallets`; a member can own several: one per Telegram account, plus an optional web wallet)
+
+- `GET /wallets`: `{ wallets: [{ id, kind, label, selected, primary }], selected_wallet_id }`. `primary` is the
+  wallet records from before wallets belong to
+- `POST /wallets/select`: `{ wallet_id }`, the web session's wallet (web only: 400 `web_only` in the Mini App,
+  404 for a wallet that isn't the member's). An unpicked web session keeps the first wallet it got until then
+- `POST /wallets/web`: creates the web wallet and selects it (web only; asking again returns the same one)
+- `GET /user/me` has `wallet_status` (`none` | `ready`) and the session's `wallet` (`{ id, kind, label }`)
+- Money requests name the wallet their screen shows: `wallet_id` in the body of `POST /buy/payhere-link`,
+  `POST /subscription/payhere-link`, `POST /sell/quote`, `POST /p2p/send` and `POST /passkey/approve/options`
+  (a send). Optional in the Mini App, and on the web while the member has one wallet
+- 409 `wallet_required`: no wallet yet (the app shows "Set up your wallet"). 409 `wallet_mismatch`: the request
+  names another wallet than the session's (a switch in another tab), or none on the web with several wallets
+
 **Plans and buys** (`/package`, `/subscription`, `/buy`)
 
 - `GET /package`: all plans (public)

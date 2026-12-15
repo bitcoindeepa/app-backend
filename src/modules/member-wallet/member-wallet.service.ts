@@ -18,6 +18,8 @@ import {
 /** What a request says about its session, to pick its wallet */
 export interface WalletSession {
   id: string;
+  /** user_session.id (real sessions only) */
+  sessionId?: string;
   sessionKind?: string;
   /** user_session.wallet_id (real sessions only) */
   walletId?: string | null;
@@ -111,10 +113,36 @@ export class MemberWalletService {
     }
     if (session.sessionKind === 'web') {
       const wallet = await this.defaultWalletOf(member);
-      return wallet ? this.selected(wallet) : null;
+      if (!wallet) return null;
+      // Kept on the session: the default follows the Mini App (last_used_at),
+      // so worked out again it would move this web session whenever another
+      // Telegram account opened the Mini App. Only the switcher changes it.
+      if (session.sessionId) await this.keepOnSession(session, wallet.id);
+      return this.selected(wallet);
     }
     const primary = await this.primaryWalletOf(member);
     return primary ? this.selected(primary) : undefined;
+  }
+
+  /**
+   * Writes the web session's default wallet, unless the session picked
+   * another one meanwhile (a switch in another tab wins)
+   */
+  private async keepOnSession(
+    session: WalletSession,
+    walletId: string,
+  ): Promise<void> {
+    await this.knexService
+      .knex('user_session')
+      .where({ id: session.sessionId })
+      .where((q) => {
+        if (session.walletId) {
+          void q.where('wallet_id', session.walletId).orWhereNull('wallet_id');
+        } else {
+          void q.whereNull('wallet_id');
+        }
+      })
+      .update({ wallet_id: walletId });
   }
 
   /**

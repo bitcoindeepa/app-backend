@@ -8,6 +8,10 @@ import type { User } from '../user/user.service';
 import { errorMessage } from '../../common/error-message';
 import { liveCeyPassLink } from '../ceypass/ceypass-state';
 import { telegramWalletLabel } from '../member-wallet/member-wallet';
+import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+
+const WEB_ATTACHED_DM =
+  "Your Telegram wallet was added to your Bitcoin Deepa web account. If this wasn't you, contact support.";
 
 /** How long Case A waits for the bot to say whether a Telegram wallet exists */
 const WALLET_CHECK_TIMEOUT_MS = 2000;
@@ -82,6 +86,7 @@ export class CeyPassSwitchoverService {
     private readonly knexService: KnexService,
     private readonly bitcoinDeepa: BitcoinDeepaService,
     private readonly memberWallets: MemberWalletService,
+    private readonly telegramLogger: TelegramLoggerService,
   ) {}
 
   private get knex() {
@@ -270,7 +275,12 @@ export class CeyPassSwitchoverService {
     let attached = 0;
     for (const account of accounts) {
       try {
-        if (await this.attachLinkedTelegram(memberId, account)) attached++;
+        if (await this.attachLinkedTelegram(memberId, account)) {
+          attached++;
+          // Its owner hears about it, as at Mini App launch: this wallet can
+          // now be used from the web through CeyPass sign-in
+          void this.telegramLogger.notifyTelegram(account.id, WEB_ATTACHED_DM);
+        }
       } catch (error) {
         this.logger.warn(
           `Telegram ${account.id} not attached to ${memberId}: ${errorMessage(error)}`,

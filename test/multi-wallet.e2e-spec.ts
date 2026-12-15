@@ -13,6 +13,8 @@ import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import { webAccountIdFor } from '../src/modules/member-wallet/wallet.controller';
 import { CeyPassSwitchoverService } from '../src/modules/auth/ceypass-switchover.service';
 import { ceypassWebScopes } from '../src/modules/auth/ceypass-oidc.service';
+import { MemberWalletService } from '../src/modules/member-wallet/member-wallet.service';
+import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 
 type BotCall = [string, string, { kind: string; userId?: string }, unknown];
 
@@ -269,6 +271,55 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
   });
 
   describe('switching on the web', () => {
+    it("keeps an unpicked web session's wallet when the Mini App opens another one", async () => {
+      const id = await webMember();
+      const first = await telegramWallet(id, '100000031', new Date());
+      const second = await telegramWallet(
+        id,
+        '100000032',
+        new Date(2026, 0, 1),
+      );
+      const token = await sessionFor(id);
+
+      // First request: the default (most recently used) is kept on the session
+      const before = await http()
+        .get('/wallets')
+        .set(bearer(token))
+        .expect(200);
+      expect(before.body.selected_wallet_id).toBe(first.id);
+      expect(
+        (await ctx.knex('user_session').where({ user_id: id }).first())
+          .wallet_id,
+      ).toBe(first.id);
+
+      // The member opens the Mini App from the other Telegram account
+      await ctx.app.get(MemberWalletService).touch(second.id);
+
+      const after = await http().get('/wallets').set(bearer(token)).expect(200);
+      expect(after.body.selected_wallet_id).toBe(first.id);
+      await http().get('/p2p/me').set(bearer(token)).expect(200);
+      expect(botCalls('/api/v1/p2p/me').at(-1)?.[2]).toEqual({
+        kind: 'user',
+        userId: accountIdForTelegramId('100000031'),
+      });
+      // A buy naming the wallet the tab shows goes through
+      await http()
+        .post('/buy/payhere-link')
+        .set(bearer(token))
+        .send({ amount_lkr: 5000, wallet_id: first.id })
+        .expect(201);
+    });
+
+    it('a web session with no wallet keeps none until one is set up', async () => {
+      const id = await webMember();
+      const token = await sessionFor(id);
+      await http().get('/wallets').set(bearer(token)).expect(200);
+      expect(
+        (await ctx.knex('user_session').where({ user_id: id }).first())
+          .wallet_id,
+      ).toBeNull();
+    });
+
     it('defaults to the most recently used Telegram wallet, then follows the choice', async () => {
       const id = await webMember();
       const older = await telegramWallet(id, '100000021', new Date(2026, 0, 1));
@@ -634,6 +685,9 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
     });
 
     it('attaches an empty Telegram member, never one holding data, and a bot-only wallet only if the bot has it', async () => {
+      const dm = jest
+        .spyOn(ctx.app.get(TelegramLoggerService), 'notifyTelegram')
+        .mockResolvedValue(true);
       const id = await webMember();
       // OTHER_USER: holds nothing (balance 0, no KYC) → retired into `id`
       // USER: approved KYC → data, left alone
@@ -655,6 +709,14 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
           { id: '100000062', username: null },
         ]);
       expect(attached).toBe(2);
+      // Each attached Telegram account is told, and only those
+      expect(dm.mock.calls.map(([to]) => to).sort()).toEqual(
+        [OTHER_USER, '100000061'].sort(),
+      );
+      expect(dm.mock.calls[0][1]).toMatch(
+        /added to your Bitcoin Deepa web account/,
+      );
+      dm.mockClear();
 
       expect(
         await ctx.knex('user').where({ id: OTHER_USER }).first(),
@@ -679,6 +741,8 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
           .get(CeyPassSwitchoverService)
           .attachLinkedTelegrams(id, [{ id: OTHER_USER, username: null }]),
       ).toBe(0);
+      expect(dm).not.toHaveBeenCalled();
+      dm.mockRestore();
     });
   });
 
