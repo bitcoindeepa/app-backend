@@ -9,6 +9,7 @@ import {
   SEND_SIGNING_VERSION,
   sha256hex,
   signBotRequest,
+  ANALYTICS_SIGNING_VERSION,
 } from './bot-signer';
 
 /**
@@ -111,6 +112,8 @@ export interface UserBalancePot {
 export interface UserBalanceResponse {
   success: boolean;
   message?: string;
+  /** No answer from the bot (timeout, network): not a "no wallet" */
+  unreachable?: boolean;
   telegram_id?: number;
   /** The whole wallet in sats, pots included */
   balance?: number;
@@ -228,6 +231,9 @@ export class BitcoinDeepaService {
   private readonly collectEndpoint = '/api/v1/collect';
   private readonly balanceEndpoint = '/api/v1/userbalance';
   private readonly userTransactionsEndpoint = '/api/v1/usertransactions';
+  private readonly analyticsStatsEndpoint = '/api/v1/analytics/stats';
+  /** The bot's analytics key id (`api.analytics.api_keys.<id>`), same key pair */
+  private readonly analyticsKeyId: string;
 
   constructor() {
     this.apiUrl = process.env.BITCOINDEEPA_API_URL || '';
@@ -238,6 +244,8 @@ export class BitcoinDeepaService {
       this.logger,
     );
     this.timeout = parseInt(process.env.BITCOINDEEPA_TIMEOUT || '10000', 10);
+    this.analyticsKeyId =
+      process.env.BITCOINDEEPA_ANALYTICS_KEY_ID || 'bitcoindeepa-app';
     this.sendTimeout = parseInt(
       process.env.BITCOINDEEPA_SEND_TIMEOUT || '95000',
       10,
@@ -609,7 +617,47 @@ export class BitcoinDeepaService {
     }
   }
 
-  async getUserBalance(userId: string): Promise<UserBalanceResponse> {
+  /**
+   * How many of the bot's users have a wallet (`users.with_wallet` of GET
+   * /api/v1/analytics/stats; `users.total` also counts people who were only
+   * tipped and never started the bot). Signed with the same key pair as everything
+   * else, under the analytics version line and `X-Key-ID`. The range only
+   * shapes the stats' other parts, so ask for today alone. Throws when the
+   * bot doesn't answer with a count.
+   */
+  async getMembersWithWallet(): Promise<number> {
+    if (!this.apiUrl || !this.privateKey) {
+      throw new Error('BitcoinDeepa API is not configured');
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const pathWithQuery = `${this.analyticsStatsEndpoint}?start_date=${today}`;
+    const signed = signBotRequest({
+      version: ANALYTICS_SIGNING_VERSION,
+      method: 'GET',
+      pathWithQuery,
+      hashedLines: [sha256hex('')],
+      key: this.privateKey,
+    });
+    const response = await axios.request<{ users?: { with_wallet?: unknown } }>(
+      {
+        method: 'GET',
+        url: `${this.apiUrl}${pathWithQuery}`,
+        headers: { 'X-Key-ID': this.analyticsKeyId, ...signed },
+        timeout: this.timeout,
+      },
+    );
+    const count = response.data?.users?.with_wallet;
+    if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
+      throw new Error('The bot answered without a user count');
+    }
+    return count;
+  }
+
+  /** `timeoutMs`: a shorter wait where an answer is only nice to have */
+  async getUserBalance(
+    userId: string,
+    timeoutMs?: number,
+  ): Promise<UserBalanceResponse> {
     if (!isMemberId(userId)) {
       return { success: false, message: 'Not a member ID' };
     }
@@ -623,6 +671,7 @@ export class BitcoinDeepaService {
         'POST',
         this.balanceEndpoint,
         requestBody,
+        timeoutMs ?? this.timeout,
       );
       return response.data;
     } catch (error: any) {
@@ -633,7 +682,11 @@ export class BitcoinDeepaService {
       this.logger.error(
         `BitcoinDeepa balance fetch failed for user ${userId}: ${message}`,
       );
-      return { success: false, message };
+      return {
+        success: false,
+        message,
+        ...(error?.response ? {} : { unreachable: true }),
+      };
     }
   }
 

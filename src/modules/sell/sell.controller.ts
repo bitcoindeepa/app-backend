@@ -15,7 +15,12 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
+import {
+  ConditionalAuthGuard,
+  type RequestWithUser,
+} from '../auth/conditional-auth.guard';
+import { requireWallet } from '../member-wallet/member-wallet';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 import { SessionRequiredGuard } from '../auth/session-required.guard';
 import {
   PasskeyApprovalGuard,
@@ -59,11 +64,16 @@ export class SellController {
   @UseGuards(
     SellEnabledGuard,
     ConditionalAuthGuard,
+    WalletGuard,
     KycVerifiedGuard,
     BankVerifiedGuard,
   )
-  quote(@CurrentUser() user: JwtPayload, @Body() body: SellQuoteDto) {
-    return this.sellService.quote(user.id, body.sats);
+  quote(
+    @CurrentUser() user: RequestWithUser['user'],
+    @Body() body: SellQuoteDto,
+  ) {
+    // From the request's wallet (409 wallet_required without one)
+    return this.sellService.quote(user.id, body.sats, requireWallet(user)?.id);
   }
 
   @Post('orders/:id/confirm')

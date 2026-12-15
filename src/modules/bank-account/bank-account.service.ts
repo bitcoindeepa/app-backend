@@ -50,6 +50,7 @@ import {
   type StatementContentType,
 } from './bank-account.constants';
 import { matchAccountName } from './name-match.util';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
 import { adminDashboardUrl } from '../admin/auth/admin-auth.constants';
 import type {
   AddBankAccountDto,
@@ -519,17 +520,18 @@ export class BankAccountService implements OnModuleInit {
   /** The member's CeyPass link, or 409 ceypass_required. */
   private async linkOf(userId: string): Promise<string> {
     const user = await this.userService.getUserOrThrow(userId);
-    if (!this.ceypass.isEnabled() || !user.ceypass_link_id) {
+    const linkId = liveCeyPassLink(user);
+    if (!this.ceypass.isEnabled() || !linkId) {
       throw ceypassRequired('Connect CeyPass first.');
     }
-    return user.ceypass_link_id;
+    return linkId;
   }
 
   /** The member's CeyPass link while CeyPass holds their accounts, else null. */
   private async ceypassLinkOf(userId: string): Promise<string | null> {
     if (!this.ceypass.isEnabled()) return null;
     const user = await this.userService.getUserOrThrow(userId);
-    return user.ceypass_link_id ?? null;
+    return liveCeyPassLink(user);
   }
 
   /**

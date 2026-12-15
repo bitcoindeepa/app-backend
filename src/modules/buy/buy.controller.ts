@@ -7,7 +7,12 @@ import {
   Post,
   UseGuards,
 } from '@nestjs/common';
-import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
+import {
+  ConditionalAuthGuard,
+  type RequestWithUser,
+} from '../auth/conditional-auth.guard';
+import { requireWallet } from '../member-wallet/member-wallet';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 import { KycVerifiedGuard } from '../auth/kyc-verified.guard';
 import { CurrentUser } from '../auth/user.decorator';
 import type { JwtPayload } from '../auth/auth.service';
@@ -34,12 +39,18 @@ export class BuyController {
   }
 
   @Post('payhere-link')
-  @UseGuards(ConditionalAuthGuard, KycVerifiedGuard)
-  createPayHereLink(@CurrentUser() user: JwtPayload, @Body() body: BuyLinkDto) {
+  @UseGuards(ConditionalAuthGuard, WalletGuard, KycVerifiedGuard)
+  createPayHereLink(
+    @CurrentUser() user: RequestWithUser['user'],
+    @Body() body: BuyLinkDto,
+  ) {
+    // Paid into the request's wallet (409 wallet_required without one)
+    const walletId = requireWallet(user)?.id;
     return this.telegramLoggerService.trackAction(
       `🛒 One-time buy link: ${lkr(body.amount_lkr)}`,
       user,
-      () => this.buyService.createPayHereLink(user.id, body.amount_lkr),
+      () =>
+        this.buyService.createPayHereLink(user.id, body.amount_lkr, walletId),
     );
   }
 

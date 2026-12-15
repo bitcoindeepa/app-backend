@@ -54,6 +54,9 @@ export class PasskeyApprovalGuard implements CanActivate {
     const action = approvalKey(kind, {
       ...body,
       order_id: request.params?.id,
+      // The wallet this send leaves from: the request's (WalletGuard, which
+      // runs first on a send), never the body's
+      wallet_id: user.wallet?.id,
     });
     const header = request.header(APPROVAL_HEADER);
     if (!action || !header) {

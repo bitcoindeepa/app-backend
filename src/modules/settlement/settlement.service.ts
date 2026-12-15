@@ -2,6 +2,10 @@ import { toApiNumber } from '../../common/money';
 import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import {
+  botUserOfRecord,
+  type MemberWalletKind,
+} from '../member-wallet/member-wallet';
 import { KnexService } from '../knex/knex.service';
 import {
   BitcoinDeepaService,
@@ -70,6 +74,10 @@ interface UnsettledTransaction {
   satoshis_purchased: number | string; // bigint: pg returns a string
   retry_count: number;
   user_id: string;
+  /** The payment's wallet (member_wallet), null = the member's own */
+  wallet_kind: MemberWalletKind | null;
+  wallet_telegram_id: string | null;
+  wallet_app_account_id: string | null;
   created_at: Date;
   /** Why the last send didn't go through (UNKNOWN = may have gone, check the memo first) */
   settlement_failure: string | null;
@@ -125,15 +133,33 @@ export class SettlementService {
             't.settlement_failure',
             't.transfer_memo',
             'u.id as user_id',
+            'w.kind as wallet_kind',
+            'w.telegram_id as wallet_telegram_id',
+            'w.app_account_id as wallet_app_account_id',
             's.payhere_order_id as subscription_order_id',
           )
           .join('user as u', 't.user_id', 'u.id')
+          // The wallet the sats go to (none: the member's own, as before).
+          // Only ever one of the payment's member: a wallet_id pointing at
+          // someone else's wallet is ignored, never paid to.
+          .leftJoin('member_wallet as w', (j) => {
+            void j.on('w.id', 't.wallet_id').andOn('w.user_id', 't.user_id');
+          })
           // A charge's subscription order_id: the fallback PayHere lookup
           .leftJoin('subscription as s', 't.payhere_sub_id', 's.payhere_sub_id')
           .where('t.status', 'SUCCESS')
           .where('t.settled', false)
           // Held one-time buys wait for a human (POST /transaction/release-hold)
           .whereNull('t.hold_reason')
+          // A member whose CeyPass account is on hold: their paid buys wait,
+          // untouched (no attempt used, no backoff), and settle on the first
+          // run after CeyPass lifts it. Left out here, so nothing is logged
+          // every 10 s; they show as unsettled meanwhile
+          .where((qb) => {
+            void qb
+              .whereNull('u.ceypass_state')
+              .orWhereNot('u.ceypass_state', 'on_hold');
+          })
           // Sends awaiting approval are followed by pollAwaitingApprovals
           .whereNull('t.bot_send_id')
           .whereNotNull('t.satoshis_purchased')
@@ -168,6 +194,12 @@ export class SettlementService {
       satoshis_purchased,
       retry_count = 0,
     } = transaction;
+    // How the bot names the wallet the sats go to
+    const botUser = botUserOfRecord(user_id, {
+      kind: transaction.wallet_kind ?? undefined,
+      telegram_id: transaction.wallet_telegram_id,
+      app_account_id: transaction.wallet_app_account_id,
+    });
     const currentRetryCount = retry_count + 1;
 
     // Atomically claim the row (FOR UPDATE SKIP LOCKED + retry_count check)
@@ -184,6 +216,14 @@ export class SettlementService {
         .where('retry_count', retry_count)
         .whereNull('bot_send_id')
         .whereNull('hold_reason')
+        // Put on hold since the snapshot was read: leave it for later
+        .whereNotExists((qb) => {
+          void qb
+            .select(trx.raw('1'))
+            .from('user as u')
+            .whereRaw('u.id = transaction.user_id')
+            .where('u.ceypass_state', 'on_hold');
+        })
         .forUpdate()
         .skipLocked()
         .first();
@@ -251,7 +291,7 @@ export class SettlementService {
         // member: find out before treating this as never paid
         if (SettlementService.mayHaveGoneThrough(transaction)) {
           const found = await this.bitcoinDeepaService.findSettlementTransfer(
-            user_id,
+            botUser,
             payhere_pay_id,
             satoshis_purchased,
           );
@@ -375,7 +415,7 @@ export class SettlementService {
         // find out now (markSettled says so if sats went out).
         if (current && !current.settled && mayHaveGoneThrough) {
           const found = await this.bitcoinDeepaService.findSettlementTransfer(
-            user_id,
+            botUser,
             payhere_pay_id,
             satoshis_purchased,
           );
@@ -422,7 +462,7 @@ export class SettlementService {
       // if it did go through.
       if (mayHaveGoneThrough) {
         const found = await this.bitcoinDeepaService.findSettlementTransfer(
-          user_id,
+          botUser,
           payhere_pay_id,
           satoshis_purchased,
         );
@@ -453,7 +493,7 @@ export class SettlementService {
 
       const result = await this.bitcoinDeepaService.transferFunds(
         satoshis_purchased,
-        user_id,
+        botUser,
         memo,
       );
 

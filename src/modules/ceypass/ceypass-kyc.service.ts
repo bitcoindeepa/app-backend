@@ -4,6 +4,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { errorMessage } from '../../common/error-message';
+import { safeReturnTo } from '../auth/login-redirect';
 import { KnexService } from '../knex/knex.service';
 import { RedisService } from '../redis/redis.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
@@ -12,12 +13,16 @@ import {
   CeyPassApiService,
   type CeyPassKycStatus,
 } from './ceypass-api.service';
+import { liveCeyPassLink } from './ceypass-state';
 
 /**
  * How long a member's CeyPass KYC read is reused (a request reads it a few
  * times: guard, service, profile). CeyPass's kyc.updated webhook clears it.
  */
 const CACHE_SECONDS = 10;
+
+/** Where the member comes back to after verifying, unless the app says */
+const DEFAULT_RETURN_TO = '/verification';
 
 const STATUS_MAP: Record<CeyPassKycStatus, KycStatus> = {
   NOT_STARTED: KycStatus.NOT_STARTED,
@@ -31,6 +36,7 @@ const STATUS_MAP: Record<CeyPassKycStatus, KycStatus> = {
 export interface StoredKyc {
   id: string;
   ceypass_link_id?: string | null;
+  ceypass_state?: string | null;
   kyc_status?: string | null;
   kyc_verified_at?: Date | string | null;
   kyc_rejection_reason?: string | null;
@@ -65,6 +71,7 @@ interface CachedKyc {
 @Injectable()
 export class CeyPassKycService {
   private readonly logger = new Logger(CeyPassKycService.name);
+  private warnedNoAppUrl = false;
 
   constructor(
     private readonly api: CeyPassApiService,
@@ -79,8 +86,9 @@ export class CeyPassKycService {
   /** The member's KYC. CeyPass not answering is 503 `ceypass_unavailable`. */
   async kycFor(member: StoredKyc): Promise<MemberKyc> {
     if (!this.api.isEnabled()) return storedKyc(member);
-    if (!member.ceypass_link_id) return notStarted();
-    const linkId = member.ceypass_link_id;
+    // A dead link (they must connect again) is not asked
+    const linkId = liveCeyPassLink(member);
+    if (!linkId) return notStarted();
     let cached: CachedKyc | null;
     try {
       cached = await this.redis.getOrSet<CachedKyc>(
@@ -116,11 +124,40 @@ export class CeyPassKycService {
     await this.redis.del(cacheKey(linkId));
   }
 
-  /** Start (or resume) verification on CeyPass; the URL is the member's only */
-  async start(linkId: string): Promise<{ session_id: string; url: string }> {
-    const session = await this.api.createKycSession(linkId);
+  /**
+   * Start (or resume) verification on CeyPass; the URL is the member's only.
+   * Once they finish, Didit sends them back to `APP_URL` + `returnTo`
+   * (a same-app path, else `/verification`) with `?kyc=done`.
+   */
+  async start(
+    linkId: string,
+    returnTo?: string,
+  ): Promise<{ session_id: string; url: string }> {
+    const session = await this.api.createKycSession(
+      linkId,
+      this.callbackUrl(returnTo),
+    );
     await this.forget(linkId);
     return { session_id: session.sessionId, url: session.url };
+  }
+
+  /** Where Didit sends the member when they finish; none without APP_URL */
+  private callbackUrl(returnTo?: string): string | undefined {
+    const appUrl = process.env.APP_URL?.replace(/\/$/, '');
+    if (!appUrl) {
+      if (!this.warnedNoAppUrl) {
+        this.warnedNoAppUrl = true;
+        this.logger.warn(
+          'APP_URL is not set: members are not sent back after verifying',
+        );
+      }
+      return undefined;
+    }
+    const path =
+      returnTo === undefined ? DEFAULT_RETURN_TO : safeReturnTo(returnTo);
+    const url = new URL(`${appUrl}${path === '/' ? DEFAULT_RETURN_TO : path}`);
+    url.searchParams.set('kyc', 'done');
+    return url.toString();
   }
 
   /** The member linked to this CeyPass link, if any */

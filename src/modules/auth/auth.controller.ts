@@ -72,9 +72,12 @@ import {
 } from '../ceypass/ceypass-api.service';
 import { CeyPassImportService } from '../ceypass/ceypass-import.service';
 import { AdminKeyGuard } from './admin-key.guard';
+import { TelegramLinkHintService } from '../user/telegram-link-hint.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 import { AllowWithoutCeyPass, isCeyPassRequired } from './ceypass-required';
-import { type WalletJoinError, walletJoinErrorOf } from './wallet-join-error';
+import { type WalletJoinError } from './wallet-join-error';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import { telegramWalletLabel } from '../member-wallet/member-wallet';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
   CeyPassConnectError,
@@ -83,12 +86,7 @@ import {
   newCodeVerifier,
   withQueryParam,
 } from './ceypass-oidc.service';
-import {
-  accountIdOf,
-  isAppAccountId,
-  isMemberId,
-  telegramIdOfMember,
-} from '../user/member-id';
+import { accountIdOf, isMemberId, telegramIdOfMember } from '../user/member-id';
 
 interface TelegramUser {
   id: number;
@@ -108,6 +106,8 @@ interface MiniAppConnectTicket {
    * ticket itself), so the attempt uses that challenge and asks for consent.
    */
   codeVerifier?: string;
+  /** "Use a different CeyPass account": CeyPass asks who signs in */
+  switchAccount?: boolean;
 }
 
 const MINIAPP_CONNECT_TICKET_TTL_SECONDS = 120;
@@ -121,16 +121,19 @@ interface WalletLink {
   walletLinked: boolean;
   /** Only known for a new wallet: false = the bot can't message the user */
   canMessage: boolean | null;
+  /** How the bot names the wallet /init found (null: no answer) */
+  accountId: string | null;
 }
 
 /** The Mini App login's wallet fields */
-interface MiniAppWalletLink extends WalletLink {
+interface MiniAppWalletLink extends Omit<WalletLink, 'accountId'> {
   /**
-   * Why joining the Telegram wallet to this member's app wallet was refused
-   * (the bot's code, or `unavailable`); null when no join was tried or it
-   * worked
+   * Kept for the app: always null (the Telegram wallet isn't joined to a web
+   * wallet any more; it is a wallet of its own)
    */
   walletJoinError: WalletJoinError | null;
+  /** Our row of this Telegram account's wallet: the session's */
+  walletId: string | null;
 }
 
 /** The user app's origin: the web login returns there (APP_URL, first entry) */
@@ -165,6 +168,8 @@ export class AuthController {
     private readonly ceypassApi: CeyPassApiService,
     private readonly switchover: CeyPassSwitchoverService,
     private readonly ceypassImport: CeyPassImportService,
+    private readonly telegramLinkHint: TelegramLinkHintService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   // ---- Web: Log In with Telegram (removed) ----
@@ -194,7 +199,7 @@ export class AuthController {
    * - required: Mini App members must connect CeyPass first
    *   (whenever `enabled` and the API is on, as `kyc`; until they do,
    *   403 ceypass_required)
-   * - manage_url: CeyPass's own site, where members change their details
+   * - manage_url: CeyPass's profile page, where members change their details
    *   and bank accounts (null while Sign in with CeyPass is off)
    */
   @Get('ceypass')
@@ -212,7 +217,7 @@ export class AuthController {
       kyc: api,
       bank_accounts: api,
       required: isCeyPassRequired(),
-      manage_url: enabled ? this.ceypass.baseUrl() : null,
+      manage_url: enabled ? `${this.ceypass.baseUrl()}/profile` : null,
     };
   }
 
@@ -304,6 +309,7 @@ export class AuthController {
         sessionId: user.sessionId,
         returnTo: safeReturnTo(body.return_to),
         codeVerifier: await this.telegramLinkTicket(body.init_data),
+        switchAccount: body.switch_account === true,
       };
       await this.redis.set(ticketKey(ticket), pending, {
         ttl: MINIAPP_CONNECT_TICKET_TTL_SECONDS,
@@ -313,6 +319,7 @@ export class AuthController {
     const { attempt, url } = this.ceypass.start({
       returnTo: body.return_to,
       linkUserId: user.id,
+      switchAccount: body.switch_account === true,
     });
     res.cookie(
       ceypassAttemptCookieName(),
@@ -351,6 +358,7 @@ export class AuthController {
         linkSessionId: pending.sessionId,
         codeVerifier: pending.codeVerifier,
         forceConsent: !!pending.codeVerifier,
+        switchAccount: pending.switchAccount === true,
       });
       res.cookie(
         ceypassAttemptCookieName(),
@@ -468,13 +476,17 @@ export class AuthController {
             throw new CeyPassConnectError('passkey_required', login.returnTo);
           }
         }
-        let result: 'connected' | 'in_use' | 'other_account' | 'failed' =
-          await this.userService
-            .connectCeyPass(login.linkUserId, linkId)
-            .catch((err: unknown) => {
-              this.logger.error(`CeyPass connect failed: ${errorMessage(err)}`);
-              return 'failed' as const;
-            });
+        let result:
+          | 'connected'
+          | 'in_use'
+          | 'other_account'
+          | 'reconnect_same_account'
+          | 'failed' = await this.userService
+          .connectCeyPass(login.linkUserId, linkId)
+          .catch((err: unknown) => {
+            this.logger.error(`CeyPass connect failed: ${errorMessage(err)}`);
+            return 'failed' as const;
+          });
         // The link is a web member's (no Telegram): the same person, so
         // fold the one without data into the other (ceypass-switchover)
         let memberId = login.linkUserId;
@@ -501,7 +513,9 @@ export class AuthController {
               ? 'ceypass_in_use'
               : result === 'other_account'
                 ? 'ceypass_other_account'
-                : 'exchange_failed',
+                : result === 'reconnect_same_account'
+                  ? 'ceypass_reconnect_same_account'
+                  : 'exchange_failed',
             login.returnTo,
           );
         }
@@ -535,6 +549,8 @@ export class AuthController {
       }
 
       let member = await this.userService.getUserByCeyPassLink(linkId);
+      // Signed in with it again: the link works (CeyPass brought it back)
+      if (member) await this.userService.clearReconnect(member.id, linkId);
       if (!member) {
         member = await this.userService.createCeyPassMember({
           linkId,
@@ -544,11 +560,10 @@ export class AuthController {
         void this.ceypassImport.push(member.id);
       }
       await this.adoptCeyPassName(member.id, login.claims.name);
-      // A member without Telegram has an app wallet (v4 account ID); a
-      // Telegram member's wallet comes from /init at their Telegram login
-      if (!telegramIdOfMember(member) && isAppAccountId(member.id)) {
-        await this.ensureAppWallet(member.id);
-      }
+      // No wallet is made or added here: a member without one sets it up in
+      // the app (Link Telegram, or Use a web wallet: POST /wallets/web), and
+      // the Telegram accounts CeyPass says are theirs are offered to them
+      // there (GET /wallets/telegram-offers), never added without asking
 
       // This browser's previous session ends here, as with a CeyPass sign-in
       const previous = readCookie(req, sessionCookieName());
@@ -634,27 +649,38 @@ export class AuthController {
       tg_username: userData.username,
     };
     let known: CeyPassTelegramSignIn | undefined;
-    let isRegistered = await this.userService.telegramMemberExists(telegramId);
+    // This Telegram account may be another wallet of a member (one CeyPass
+    // account, several Telegram accounts): sign in as that member
+    let member = await this.walletHolder(telegramId);
+    let isRegistered =
+      !!member || (await this.userService.telegramMemberExists(telegramId));
     // Nobody with this Telegram ID: maybe a member who joined with Sign in
-    // with CeyPass, now opening the Mini App. CeyPass says who it is
+    // with CeyPass, or who uses another Telegram account. CeyPass says who
     if (!isRegistered && this.ceypassMiniApp.isEnabled()) {
       known = await this.ceypassMiniApp.signIn(body.initData);
       if (known.kind === 'signed_in') {
-        isRegistered = await this.addTelegramToWebMember(known.linkId, profile);
+        member = await this.addTelegramToCeyPassMember(known.linkId, profile);
+        isRegistered = !!member;
       }
     }
     // Finds them (by Telegram ID), else creates the Telegram member
-    let member = await this.userService.upsertTelegramUser(profile);
+    member ??= await this.userService.upsertTelegramUser(profile);
+    const loggedIn = member;
 
     // The bot wallet and the CeyPass check don't depend on each other
     const [walletLink, ceypassResult] = await Promise.all([
-      this.linkMiniAppWallet(member, body.initData, body.referral_code ?? null),
+      this.linkMiniAppWallet(
+        loggedIn,
+        profile,
+        body.initData,
+        body.referral_code ?? null,
+      ),
       // Nothing here may fail the login
       this.ceypassMiniApp
-        .afterLogin(member.id, body.initData, known)
+        .afterLogin(loggedIn.id, body.initData, known)
         .catch((error: unknown): CeyPassMiniAppResult => {
           this.logger.warn(
-            `CeyPass check after Mini App login failed for ${member.id}: ${errorMessage(error)}`,
+            `CeyPass check after Mini App login failed for ${loggedIn.id}: ${errorMessage(error)}`,
           );
           return { status: 'unavailable' };
         }),
@@ -662,15 +688,26 @@ export class AuthController {
     let link = walletLink;
     const { switchedTo, ...ceypass } = ceypassResult;
     if (switchedTo) {
-      // A switchover moved this Telegram account to the web member it is
+      // A switchover moved this Telegram account to the member it is (or
+      // made it one of their wallets)
       member = (await this.userService.getUserById(switchedTo)) ?? member;
       isRegistered = true;
-      link = await this.linkMiniAppWallet(member, body.initData, null);
+      link = await this.linkMiniAppWallet(member, profile, body.initData, null);
     }
-    const session = await this.sessions.create(member.id, 'miniapp', {
-      userAgent: req.header('user-agent'),
-      ip: req.ip,
-    });
+    // Opened from the web "Link your Telegram wallet" step: tell that web
+    // member when this Telegram account is linked to another CeyPass account
+    await this.telegramLinkHint.afterMiniAppLogin(
+      new URLSearchParams(body.initData).get('start_param') ?? undefined,
+      member.id,
+    );
+    // The session works with this Telegram account's wallet, for good
+    const { walletId, ...walletFields } = link;
+    const session = await this.sessions.create(
+      member.id,
+      'miniapp',
+      { userAgent: req.header('user-agent'), ip: req.ip },
+      walletId,
+    );
     this.logger.log(`Mini App login for user ${member.id}`);
 
     return {
@@ -680,85 +717,118 @@ export class AuthController {
       // The member id under its old name (the app reads `telegram_id`)
       user: { telegram_id: member.id },
       isRegistered,
-      ...link,
+      ...walletFields,
       ceypass,
     };
   }
 
   /**
-   * "Telegram added to a web member": CeyPass's link for this Telegram
-   * account is a member without Telegram (joined with Sign in with CeyPass).
-   * Saves the Telegram ID on them, so this login is theirs. False when the
-   * link is nobody's, or its member already has Telegram.
+   * The member this Telegram account is a wallet of, when it isn't their
+   * own Telegram ID (another Telegram account of the same CeyPass account,
+   * attached before); undefined otherwise (the usual Telegram lookup finds
+   * them and refreshes their profile).
    */
-  private async addTelegramToWebMember(
-    linkId: string,
-    profile: TelegramProfile,
-  ): Promise<boolean> {
-    const web = await this.userService.getUserByCeyPassLink(linkId);
-    if (!web || telegramIdOfMember(web)) return false;
-    const added = await this.userService.attachTelegram(web.id, profile);
-    if (added) {
-      this.logger.log(
-        `Telegram ${profile.id} added to member ${web.id} (CeyPass link ${linkId})`,
-      );
-    }
-    return added;
+  private async walletHolder(telegramId: string): Promise<User | undefined> {
+    const wallet = await this.memberWallets.telegramWallet(telegramId);
+    if (!wallet) return undefined;
+    const holder = await this.userService.getUserById(wallet.user_id);
+    if (!holder || holder.retired_at) return undefined;
+    return telegramIdOfMember(holder) === telegramId ? undefined : holder;
   }
 
   /**
-   * The Mini App's wallet call. A member whose account ID is an app wallet
-   * (v4: joined without Telegram) gets their Telegram account joined to it
-   * (POST /api/v1/wallet/telegram; idempotent, so every launch retries an
-   * unfinished join); everyone else /init. Never blocks login: a refused
-   * join is answered as `walletJoinError`.
+   * A Telegram account nobody here has, that CeyPass says is link
+   * `linkId`'s (CeyPass verified it is theirs):
+   * - "Telegram added to a web member": that member has no Telegram (joined
+   *   with Sign in with CeyPass). Their Telegram ID is saved on them.
+   * - they have another Telegram account: this one becomes another of their
+   *   wallets.
+   * Returns that member; undefined when the link is nobody's (or it
+   * couldn't be saved).
+   */
+  private async addTelegramToCeyPassMember(
+    linkId: string,
+    profile: TelegramProfile,
+  ): Promise<User | undefined> {
+    const owner = await this.userService.getUserByCeyPassLink(linkId);
+    if (!owner) return undefined;
+    if (!telegramIdOfMember(owner)) {
+      if (!(await this.userService.attachTelegram(owner.id, profile))) {
+        return undefined;
+      }
+      this.logger.log(
+        `Telegram ${profile.id} added to member ${owner.id} (CeyPass link ${linkId})`,
+      );
+      return (await this.userService.getUserById(owner.id)) ?? owner;
+    }
+    const wallet = await this.memberWallets.attachTelegram(
+      owner.id,
+      profile.id,
+      telegramWalletLabel(profile.tg_username),
+    );
+    if (!wallet) return undefined;
+    this.logger.log(
+      `Telegram ${profile.id} added to member ${owner.id} as a wallet (CeyPass link ${linkId})`,
+    );
+    void this.telegramLogger.notifyUser(
+      owner.id,
+      "Another Telegram account linked to your CeyPass account was added to Bitcoin Deepa as a wallet. If this wasn't you, contact support.",
+    );
+    return owner;
+  }
+
+  /**
+   * The Mini App's wallet: the bot's wallet of this Telegram account, made
+   * or found by /init with the initData (never blocks login: walletLinked
+   * false), and our row for it, which the session works with. Wallets are
+   * kept apart: a member who joined on the web gets a second wallet here
+   * (no join into their web wallet any more). A Telegram account the bot
+   * joined to their web wallet before (/init names it by that wallet's
+   * account ID) keeps using that web wallet.
    */
   private async linkMiniAppWallet(
     member: User,
+    profile: TelegramProfile,
     initData: string,
     referralCode: string | null,
   ): Promise<MiniAppWalletLink> {
-    const memberId = member.id;
-    // The stored account ID decides, never one derived from telegram_id: a
-    // web member keeps their v4 account ID after Telegram is added
-    const accountId = member.account_id ?? member.id;
-    if (!isAppAccountId(accountId)) {
-      const link = await this.linkWallet(
-        memberId,
-        { kind: 'initData', value: initData },
-        referralCode,
-      );
-      return { ...link, walletJoinError: null };
+    const link = await this.linkWallet(
+      member.id,
+      { kind: 'initData', value: initData },
+      referralCode,
+    );
+    const wallet = await this.miniAppWallet(member, profile, link.accountId);
+    return {
+      walletLinked: link.walletLinked,
+      canMessage: link.canMessage,
+      // Nothing is joined any more (kept for the app)
+      walletJoinError: null,
+      walletId: wallet?.id ?? null,
+    };
+  }
+
+  private async miniAppWallet(
+    member: User,
+    profile: TelegramProfile,
+    botAccountId: string | null,
+  ) {
+    const telegramId = profile.id;
+    const web = await this.memberWallets.webWalletOf(member.id);
+    if (web) {
+      const joined = botAccountId
+        ? botAccountId === web.app_account_id
+        : // The bot didn't answer: as before, a web member's own Telegram
+          // account is their web wallet, unless it is a wallet of its own
+          web.app_account_id === member.id &&
+          telegramIdOfMember(member) === telegramId &&
+          !(await this.memberWallets.telegramWallet(telegramId));
+      if (joined) return web;
     }
-    if (!isP2pEnabled()) {
-      return { walletLinked: false, canMessage: null, walletJoinError: null };
-    }
-    try {
-      const result = await this.p2p.joinTelegramWallet(accountId, initData);
-      this.logger.log(
-        `Telegram wallet joined to ${accountId} (moved ${describeValue(result.body.moved_sats, '0')} sats, retired ${describeValue(result.body.retired_account_id, 'none')})`,
-      );
-      return { walletLinked: true, canMessage: null, walletJoinError: null };
-    } catch (error) {
-      // 409 telegram_wallet_busy, sender_not_allowed, an older bot's 404, no
-      // answer...: the next launch tries again. Every launch of such a member
-      // fails the same way until it's fixed, so each reason is a warning at
-      // most hourly (Redis; every time without it), else debug.
-      const reason = describeHttpError(error);
-      const message = `Login for ${memberId}: bot wallet join failed, tried again next launch (${reason})`;
-      const key = `dca:warn:wallet-join:${reason.replace(/[^\w-]+/g, '_').slice(0, 80)}`;
-      if (await this.redis.setIfAbsent(key, 60 * 60)) {
-        this.logger.warn(`${message} (this reason logged at most hourly)`);
-      } else {
-        this.logger.debug(message);
-      }
-      // The app tells the member how to finish linking (a pot to empty, ...)
-      return {
-        walletLinked: false,
-        canMessage: null,
-        walletJoinError: walletJoinErrorOf(error),
-      };
-    }
+    return this.memberWallets.attachTelegram(
+      member.id,
+      telegramId,
+      telegramWalletLabel(profile.tg_username),
+    );
   }
 
   // ---- Session ----
@@ -958,7 +1028,9 @@ export class AuthController {
     credential: P2pLoginCredential,
     referralCode: string | null,
   ): Promise<WalletLink> {
-    if (!isP2pEnabled()) return { walletLinked: false, canMessage: null };
+    if (!isP2pEnabled()) {
+      return { walletLinked: false, canMessage: null, accountId: null };
+    }
     try {
       const result = await this.p2p.init(
         memberId,
@@ -971,30 +1043,16 @@ export class AuthController {
           typeof result.body.can_message === 'boolean'
             ? result.body.can_message
             : null,
+        accountId:
+          typeof result.body.account_id === 'string'
+            ? result.body.account_id
+            : null,
       };
     } catch (error) {
       this.logger.warn(
         `Login for ${memberId}: bot /init failed, wallet not linked (${errorMessage(error)})`,
       );
-      return { walletLinked: false, canMessage: null };
-    }
-  }
-
-  /**
-   * The bot wallet of a member without Telegram (safe to repeat). Best
-   * effort like linkWallet: an outage or a bot with app wallets off doesn't
-   * block sign-in; wallet calls fail until a later sign-in creates it.
-   */
-  private async ensureAppWallet(accountId: string): Promise<boolean> {
-    if (!isP2pEnabled()) return false;
-    try {
-      await this.p2p.createAppWallet(accountId);
-      return true;
-    } catch (error) {
-      this.logger.warn(
-        `CeyPass login for ${accountId}: bot wallet not created (${errorMessage(error)})`,
-      );
-      return false;
+      return { walletLinked: false, canMessage: null, accountId: null };
     }
   }
 
@@ -1097,20 +1155,3 @@ export class AuthController {
 }
 
 const clientIp = (req: Request): string => req.ip ?? 'unknown';
-
-/** For logs: a bot answer's field */
-const describeValue = (value: unknown, none: string): string =>
-  typeof value === 'string' || typeof value === 'number' ? String(value) : none;
-
-/** For logs: an HttpException's code (the bot's refusal), else the message */
-function describeHttpError(error: unknown): string {
-  if (error instanceof HttpException) {
-    const body = error.getResponse();
-    const code =
-      body && typeof body === 'object' && 'code' in body
-        ? String((body as { code: unknown }).code)
-        : '';
-    return `${error.getStatus()} ${code}`.trim();
-  }
-  return errorMessage(error);
-}

@@ -363,6 +363,9 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
     expect((await launch()).ceypass).toEqual({
       status: 'conflict',
       code: 'ceypass_in_use',
+      reason: 'other_telegram',
+      telegram_username: null,
+      can_switch: false,
     });
     expect(await linkOf(USER)).toBeNull();
   });

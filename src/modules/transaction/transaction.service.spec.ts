@@ -67,6 +67,7 @@ describe('TransactionService (pure logic)', () => {
     {} as never,
     {} as never,
     {} as never,
+    {} as never,
   );
   const original = process.env.PAYHERE_MERCHANT_SECRET;
 
@@ -282,6 +283,7 @@ describe('wallet summary total_lkr', () => {
         getUserBalance: jest.fn().mockResolvedValue(balance),
       } as never,
       {} as never,
+      {} as never,
     );
 
   // The method under test is private: it's all the summary's market part
@@ -348,6 +350,7 @@ describe('TransactionService wallet balance (dca-summary)', () => {
       {} as never,
       {} as never,
       bitcoinDeepa as never,
+      {} as never,
       {} as never,
     );
     return (
@@ -432,6 +435,7 @@ describe('TransactionService dca-summary cache', () => {
               success ? { success, balance: 1 } : { success, message: 'x' },
             ),
         } as never,
+        {} as never,
         {} as never,
       );
       await service.getDCASummaryForUser('42');

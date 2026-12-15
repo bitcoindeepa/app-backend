@@ -12,6 +12,10 @@ import { ForbiddenException, SetMetadata } from '@nestjs/common';
  * orders). Never a route that moves money or changes other data. Web sessions are never gated: a web member signed in
  * with CeyPass or Telegram, and connects from settings. Checked in
  * ConditionalAuthGuard.
+ *
+ * The same routes stay open to a member whose CeyPass account is on hold
+ * (CeyPass suspended it: `ceypass_state` on_hold), in the Mini App and on
+ * the web; every other route answers 403 `account_on_hold`.
  */
 export const isCeyPassRequired = (): boolean =>
   // Never lock members out of a CeyPass we aren't set up for (a client ID

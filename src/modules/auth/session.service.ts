@@ -35,8 +35,19 @@ export interface SessionUser extends JwtPayload {
    * passkeys can't run (Telegram's webview).
    */
   locked: boolean;
-  /** The member has connected CeyPass (`user.ceypass_link_id`): the Mini App CeyPass gate */
+  /**
+   * The member has connected CeyPass (`user.ceypass_link_id`) and the link
+   * still works (not `needs_reconnect`): the Mini App CeyPass gate
+   */
   ceypassLinked: boolean;
+  /** CeyPass suspended their account (`ceypass_state` on_hold): 403 `account_on_hold` */
+  ceypassOnHold: boolean;
+  /**
+   * The Mini App's fixed wallet (`user_session.wallet_id`, the Telegram
+   * account it was opened from). Unused on the web: each tab names its own
+   * (X-Wallet-Id). WalletGuard turns it into `user.wallet`.
+   */
+  walletId: string | null;
 }
 
 /** How long an unlocked web session may move money before unlocking again */
@@ -77,6 +88,8 @@ interface SessionRow {
   unlocked_at: Date | null;
   has_passkey: boolean;
   ceypass_link_id: string | null;
+  ceypass_state: string | null;
+  wallet_id: string | null;
 }
 
 export const hashToken = (token: string): Buffer =>
@@ -106,6 +119,8 @@ export class SessionService {
     userId: string,
     kind: SessionKind,
     meta: { userAgent?: string; ip?: string } = {},
+    /** The Mini App's wallet (the Telegram account it was opened from) */
+    walletId: string | null = null,
   ): Promise<CreatedSession> {
     const policy = SESSION_POLICY[kind];
     const token = randomBytes(32).toString('base64url');
@@ -123,6 +138,7 @@ export class SessionService {
         absolute_expires_at: absoluteExpiresAt,
         user_agent: meta.userAgent?.slice(0, 512) ?? null,
         ip: meta.ip?.slice(0, 64) ?? null,
+        wallet_id: walletId,
       })
       .returning<{ id: string }[]>('id');
     return { token, sessionId: row.id, idleExpiresAt, absoluteExpiresAt };
@@ -153,7 +169,9 @@ export class SessionService {
         'u.username',
         'u.tg_username',
         'u.ceypass_link_id',
+        'u.ceypass_state',
         's.unlocked_at',
+        's.wallet_id',
         this.knex.raw(
           'exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey',
         ),
@@ -192,7 +210,10 @@ export class SessionService {
         row.unlocked_at,
         now.getTime(),
       ),
-      ceypassLinked: !!row.ceypass_link_id,
+      ceypassLinked:
+        !!row.ceypass_link_id && row.ceypass_state !== 'needs_reconnect',
+      ceypassOnHold: row.ceypass_state === 'on_hold',
+      walletId: row.wallet_id ?? null,
     };
   }
 
@@ -201,13 +222,22 @@ export class SessionService {
    * `id`, which stops being the member's `user.id` once they are re-keyed
    * (`rekey:members`): a Telegram ID is looked up by `user.telegram_id`.
    * Anything else (or a Telegram ID nobody has) is returned unchanged.
+   * Also whether their CeyPass account is on hold, so a hold stops these
+   * too (one indexed read per request).
    */
-  async memberIdForLegacyId(id: string): Promise<string> {
-    if (!isTelegramId(id)) return id;
+  async legacyMember(
+    id: string,
+  ): Promise<{ id: string; ceypassOnHold: boolean }> {
     const row = await this.knex('user')
-      .where('telegram_id', id)
-      .first<{ id: string } | undefined>('id');
-    return row?.id ?? id;
+      .where(isTelegramId(id) ? 'telegram_id' : 'id', id)
+      .first<{ id: string; ceypass_state: string | null } | undefined>(
+        'id',
+        'ceypass_state',
+      );
+    return {
+      id: row?.id ?? id,
+      ceypassOnHold: row?.ceypass_state === 'on_hold',
+    };
   }
 
   /** Whether the member's session `sessionId` is still live (not revoked or expired) */

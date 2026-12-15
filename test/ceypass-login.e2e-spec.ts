@@ -160,14 +160,14 @@ describe('Sign in with CeyPass (e2e)', () => {
       redirect_uri: 'https://example.test/auth/ceypass/callback',
       response_type: 'code',
       scope:
-        'openid profile contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout',
+        'openid profile contact kyc.status kyc.profile kyc.address kyc.document bank.read bank.payout telegram',
       code_challenge_method: 'S256',
     });
     expect(cookieFrom(start, 'ceypass_attempt')).toBeDefined();
     expect(cookieFrom(start, 'tg_attempt')).toBeUndefined();
   });
 
-  it('a first sign-in creates a member without Telegram, their wallet and a session', async () => {
+  it('a first sign-in creates a member without Telegram and a session, but no wallet until they ask', async () => {
     const fetchSpy = mockCeyPass(idToken({ name: 'Nimal Silva' }));
     const { back, session } = await signIn();
     expect(back.headers.location).toBe(`${APP}/dashboard`);
@@ -194,13 +194,22 @@ describe('Sign in with CeyPass (e2e)', () => {
       telegram_id: null,
       first_name: 'Nimal Silva',
     });
-    expect(ctx.p2pBot.request).toHaveBeenCalledWith(
+    // No wallet made silently: the app shows "Set up your wallet"
+    expect(ctx.p2pBot.request).not.toHaveBeenCalledWith(
       'POST',
       '/api/v1/wallet',
-      { kind: 'user', userId: member.id },
-      {},
-      LOGIN_INIT_TIMEOUT_MS,
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
     );
+    expect(
+      await ctx.knex('member_wallet').where({ user_id: member.id }),
+    ).toEqual([]);
+    const profile = await http()
+      .get('/user/me')
+      .set('Cookie', session!)
+      .expect(200);
+    expect(profile.body).toMatchObject({ wallet_status: 'none', wallet: null });
 
     const me = await http().get('/auth/me').set('Cookie', session!).expect(200);
     expect(me.body.user).toMatchObject({
@@ -387,6 +396,60 @@ describe('Sign in with CeyPass (e2e)', () => {
     });
   });
 
+  it('a member who must connect again after a revoke can only use the CeyPass account they had', async () => {
+    const OLD_LINK = 'lnk_OldOldOldOldOldOl';
+    process.env.CEYPASS_API_KEY =
+      'ak_live_0123456789abcdef.sk_live_test-secret';
+    const token = ctx.tokenFor(USER);
+    await ctx.knex('user_session').update({ kind: 'web' });
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_link_id: OLD_LINK, ceypass_state: 'needs_reconnect' });
+    let reason = 'revoked';
+    const tokenFetch = mockCeyPass(idToken());
+    const fallback = tokenFetch.getMockImplementation()!;
+    tokenFetch.mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith(`${CEYPASS}/v1/user/status`)) {
+        expect(url).toContain(OLD_LINK);
+        return new Response(
+          JSON.stringify({ link_id: OLD_LINK, active: false, reason }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return fallback(input, init);
+    });
+
+    // Another CeyPass account (LINK): refused, nothing changes
+    const refused = await signIn({ cookie: `sid=${token}`, connect: true });
+    expect(refused.back.headers.location).toBe(
+      `${APP}/dashboard?ceypass_error=ceypass_reconnect_same_account`,
+    );
+    expect(
+      await ctx
+        .knex('user')
+        .where({ id: USER })
+        .first('ceypass_link_id', 'ceypass_state'),
+    ).toEqual({ ceypass_link_id: OLD_LINK, ceypass_state: 'needs_reconnect' });
+    expect(
+      await ctx.knex('user').where({ ceypass_link_id: LINK }).first(),
+    ).toBeUndefined();
+
+    // Once the old account is deleted, any account works
+    reason = 'deleted';
+    const allowed = await signIn({ cookie: `sid=${token}`, connect: true });
+    expect(allowed.back.headers.location).toBe(
+      `${APP}/dashboard?ceypass=connected`,
+    );
+    expect(
+      await ctx
+        .knex('user')
+        .where({ id: USER })
+        .first('ceypass_link_id', 'ceypass_state'),
+    ).toEqual({ ceypass_link_id: LINK, ceypass_state: null });
+  });
+
   it('connects from the Mini App through a one-time link opened in its webview', async () => {
     const auth = { Authorization: `Bearer ${ctx.tokenFor(USER)}` };
     const connect = await http()
@@ -556,13 +619,27 @@ describe('Sign in with CeyPass (e2e)', () => {
         .send({ initData: signedInitData(OTHER_USER) })
         .expect(200);
       expect(relogin.body.user.telegram_id).toBe(web);
+      // Its Telegram wallet is one of theirs now, kept apart (no join)
       expect(ctx.p2pBot.request).toHaveBeenCalledWith(
         'POST',
-        '/api/v1/wallet/telegram',
+        '/api/v1/init',
         { kind: 'initData', value: expect.any(String) as unknown },
-        { account_id: web },
+        {},
         LOGIN_INIT_TIMEOUT_MS,
       );
+      expect(ctx.p2pBot.request).not.toHaveBeenCalledWith(
+        'POST',
+        '/api/v1/wallet/telegram',
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(
+        await ctx
+          .knex('member_wallet')
+          .where({ user_id: web, kind: 'telegram' })
+          .whereNull('closed_at'),
+      ).toMatchObject([{ telegram_id: OTHER_USER }]);
     });
 
     it('from the web: carries on signed in as the web member', async () => {
@@ -649,11 +726,18 @@ describe('Sign in with CeyPass (e2e)', () => {
       });
 
     /** Connect from the Mini App, then open its link: CeyPass's authorize URL */
-    const miniAppAuthorizeUrl = async (initData: string) => {
+    const miniAppAuthorizeUrl = async (
+      initData: string,
+      extra: Record<string, unknown> = {},
+    ) => {
       const connect = await http()
         .post('/auth/ceypass/connect')
         .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
-        .send({ return_to: '/dashboard/profile', init_data: initData })
+        .send({
+          return_to: '/dashboard/profile',
+          init_data: initData,
+          ...extra,
+        })
         .expect(200);
       const link = new URL(connect.body.url);
       const start = await http()
@@ -697,6 +781,43 @@ describe('Sign in with CeyPass (e2e)', () => {
         expect(url.searchParams.has('prompt')).toBe(false);
         jest.restoreAllMocks();
       }
+    });
+
+    it('"Use a different CeyPass account": CeyPass asks who signs in (prompt=login)', async () => {
+      // With a Telegram link ticket: sign in again, then the consent screen
+      mockTicket(() => json({ expires_in: 600 }));
+      let url = await miniAppAuthorizeUrl(signedInitData(), {
+        switch_account: true,
+      });
+      expect(url.searchParams.get('prompt')).toBe('login consent');
+      jest.restoreAllMocks();
+      // Without one
+      await resetData(ctx);
+      mockTicket(() =>
+        json({ error: { code: 'identity_in_use', message: 'In use' } }, 409),
+      );
+      url = await miniAppAuthorizeUrl(signedInitData(), {
+        switch_account: true,
+      });
+      expect(url.searchParams.get('prompt')).toBe('login');
+      // From the web too
+      await resetData(ctx);
+      const token = ctx.tokenFor(USER);
+      await ctx.knex('user_session').update({ kind: 'web' });
+      const web = await http()
+        .post('/auth/ceypass/connect')
+        .set('Cookie', `sid=${token}`)
+        .set('Origin', APP)
+        .send({ switch_account: true })
+        .expect(200);
+      expect(new URL(web.body.url).searchParams.get('prompt')).toBe('login');
+      // Not a boolean: refused
+      await http()
+        .post('/auth/ceypass/connect')
+        .set('Cookie', `sid=${token}`)
+        .set('Origin', APP)
+        .send({ switch_account: 'yes' })
+        .expect(400);
     });
 
     it('is never asked for without the CeyPass API, nor by a web connect', async () => {
@@ -953,7 +1074,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       kyc: !!process.env.CEYPASS_API_KEY,
       bank_accounts: !!process.env.CEYPASS_API_KEY,
       required: !!process.env.CEYPASS_API_KEY,
-      manage_url: CEYPASS,
+      manage_url: `${CEYPASS}/profile`,
     });
     // Without an API key: sign-in only, and no Mini App gate
     delete process.env.CEYPASS_API_KEY;
@@ -963,7 +1084,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       kyc: false,
       bank_accounts: false,
       required: false,
-      manage_url: CEYPASS,
+      manage_url: `${CEYPASS}/profile`,
     });
     delete process.env.CEYPASS_CLIENT_ID;
     const off = await http().get('/auth/ceypass').expect(200);

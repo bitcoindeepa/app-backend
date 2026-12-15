@@ -1,5 +1,4 @@
 import * as request from 'supertest';
-import { Logger } from '@nestjs/common';
 import { createHash, randomUUID } from 'crypto';
 import {
   createTestApp,
@@ -10,11 +9,12 @@ import {
   USER,
 } from './support/test-app';
 import { signedInitData } from './support/init-data';
+import { CAN_SWITCH_BALANCE_TIMEOUT_MS } from '../src/modules/auth/ceypass-miniapp.service';
 import { hashToken } from '../src/modules/auth/session.service';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 import { PayHereService } from '../src/modules/payhere/payhere.service';
-import { RedisService } from '../src/modules/redis/redis.service';
+import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import * as backfillQuestion from '../src/migrations/20261214000006_backfill_telegram_question';
 
 const APP = 'https://app.example.test';
@@ -96,15 +96,6 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       package_id: PACKAGE_WEEKLY,
       is_active: true,
     });
-  const joinAnswer = (accountId: string, moved = 0) => ({
-    status: 200,
-    body: {
-      account_id: accountId,
-      telegram_id: Number(NEW_TG),
-      moved_sats: moved,
-      retired_account_id: null,
-    },
-  });
 
   beforeAll(async () => {
     ctx = await createTestApp();
@@ -172,10 +163,13 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
   });
 
   describe('Mini App login finds a web member by their CeyPass link', () => {
-    it('adds Telegram to the web member, signs in as them and joins the wallets on the bot', async () => {
+    it('adds Telegram to the web member and signs in as them; its wallet is a wallet of its own (no join)', async () => {
       const web = await webMember();
       answers.push(signedIn());
-      ctx.p2pBot.request.mockResolvedValue(joinAnswer(web.id, 1500));
+      ctx.p2pBot.request.mockResolvedValue({
+        status: 201,
+        body: { account_id: accountIdForTelegramId(NEW_TG), created: true },
+      });
       const initData = signedInitData(NEW_TG);
       const res = await launch(initData);
 
@@ -194,17 +188,22 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(
         await ctx.knex('user').where({ telegram_id: NEW_TG }),
       ).toHaveLength(1);
-      // The join, signed like /init; never /init for an app wallet
-      expect(botCalls('/api/v1/init')).toHaveLength(0);
-      expect(botCalls('/api/v1/wallet/telegram')).toEqual([
+      // /init makes or finds this Telegram account's own wallet; never joined
+      expect(botCalls('/api/v1/init')).toEqual([
         [
           'POST',
-          '/api/v1/wallet/telegram',
+          '/api/v1/init',
           { kind: 'initData', value: initData },
-          { account_id: web.id },
+          {},
           LOGIN_INIT_TIMEOUT_MS,
         ],
       ]);
+      expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(0);
+      const [wallet] = await ctx
+        .knex('member_wallet')
+        .where({ user_id: web.id })
+        .whereNull('closed_at');
+      expect(wallet).toMatchObject({ kind: 'telegram', telegram_id: NEW_TG });
       const me = await http()
         .get('/user/me')
         .set('Authorization', `Bearer ${res.token}`)
@@ -213,94 +212,57 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         id: web.id,
         telegram_id: NEW_TG,
         telegram_question: null,
+        wallet_status: 'ready',
+        wallet: { id: wallet.id, kind: 'telegram' },
       });
       expect(me.body).not.toHaveProperty('retired_at');
 
-      // Next launch: found by Telegram ID, CeyPass not asked, join repeated
+      // Next launch: found by Telegram ID, CeyPass not asked, same wallet
       ctx.p2pBot.request.mockClear();
       const again = await launch(signedInitData(NEW_TG));
       expect(again.user.telegram_id).toBe(web.id);
       expect(ceypassCalls).toBe(1);
-      expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(1);
+      expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(0);
+      expect(
+        await ctx.knex('member_wallet').where({ user_id: web.id }),
+      ).toHaveLength(1);
     });
 
-    it('a refused or failed join never blocks login, and is tried again next launch', async () => {
+    it('a Telegram account the bot joined to their web wallet before keeps using that web wallet', async () => {
       const web = await webMember();
+      await ctx
+        .knex('member_wallet')
+        .insert({ user_id: web.id, kind: 'web', app_account_id: web.id });
       answers.push(signedIn());
-      // Each refusal is answered as walletJoinError, so the app can explain it
-      const refusals: [{ status: number; body: unknown }, string][] = [
-        [
-          { status: 409, body: { code: 'telegram_wallet_busy', message: 'x' } },
-          'telegram_wallet_busy',
-        ],
-        [
-          { status: 403, body: { code: 'sender_not_allowed', message: 'x' } },
-          'sender_not_allowed',
-        ],
-        [
-          { status: 409, body: { code: 'telegram_in_use', message: 'x' } },
-          'telegram_in_use',
-        ],
-        [
-          { status: 409, body: { code: 'account_has_telegram', message: 'x' } },
-          'account_has_telegram',
-        ],
-        [
-          { status: 404, body: { code: 'account_not_found', message: 'x' } },
-          'account_not_found',
-        ],
-        [{ status: 404, body: { error: 'Not Found' } }, 'unavailable'], // older bot
-        [
-          { status: 503, body: { code: 'wallet_unavailable', message: 'x' } },
-          'wallet_unavailable',
-        ],
-      ];
-      for (const [refusal, code] of refusals) {
-        ctx.p2pBot.request.mockResolvedValueOnce(refusal);
-        const res = await launch(signedInitData(NEW_TG));
-        expect(res.token).toBeTruthy();
-        expect(res.user.telegram_id).toBe(web.id);
-        expect(res.walletLinked).toBe(false);
-        expect(res.walletJoinError).toBe(code);
-      }
-      ctx.p2pBot.request.mockRejectedValueOnce(new Error('socket hang up'));
-      const noAnswer = await launch(signedInitData(NEW_TG));
-      expect(noAnswer.walletLinked).toBe(false);
-      expect(noAnswer.walletJoinError).toBe('unavailable');
-      expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(
-        refusals.length + 1,
-      );
-      expect(botCalls('/api/v1/init')).toHaveLength(0);
+      // /init finds the joined wallet: it names it by the web account ID
+      ctx.p2pBot.request.mockResolvedValue({
+        status: 200,
+        body: { account_id: web.id, created: false },
+      });
+      const res = await launch(signedInitData(NEW_TG));
+      expect(res.user.telegram_id).toBe(web.id);
+      const wallets = await ctx
+        .knex('member_wallet')
+        .where({ user_id: web.id })
+        .whereNull('closed_at');
+      expect(wallets).toMatchObject([{ kind: 'web' }]);
+      const me = await http()
+        .get('/user/me')
+        .set('Authorization', `Bearer ${res.token}`)
+        .expect(200);
+      expect(me.body.wallet).toMatchObject({ kind: 'web' });
     });
 
-    it('warns about a failed join at most hourly per reason, and still tries every launch', async () => {
-      const redis = ctx.app.get(RedisService);
-      await redis.del('dca:warn:wallet-join:409_telegram_wallet_busy');
-      await redis.del('dca:warn:wallet-join:403_sender_not_allowed');
+    it('a bot that does not answer /init never blocks login', async () => {
       const web = await webMember();
       answers.push(signedIn());
-      const warn = jest.spyOn(Logger.prototype, 'warn');
-      const busy = {
-        status: 409,
-        body: { code: 'telegram_wallet_busy', message: 'x' },
-      };
-      const notAllowed = {
-        status: 403,
-        body: { code: 'sender_not_allowed', message: 'x' },
-      };
-      for (const answer of [busy, busy, notAllowed, busy, notAllowed]) {
-        ctx.p2pBot.request.mockResolvedValueOnce(answer);
-        const res = await launch(signedInitData(NEW_TG));
-        expect(res.user.telegram_id).toBe(web.id);
-        expect(res.walletLinked).toBe(false);
-      }
-      expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(5);
-      const joinWarnings = warn.mock.calls
-        .map((c) => String(c[0]))
-        .filter((m) => m.includes('bot wallet join failed'));
-      expect(joinWarnings).toHaveLength(2);
-      expect(joinWarnings[0]).toContain('409 telegram_wallet_busy');
-      expect(joinWarnings[1]).toContain('403 sender_not_allowed');
+      ctx.p2pBot.request.mockRejectedValue(new Error('socket hang up'));
+      const res = await launch(signedInitData(NEW_TG));
+      expect(res.token).toBeTruthy();
+      expect(res.user.telegram_id).toBe(web.id);
+      expect(res.walletLinked).toBe(false);
+      expect(res.walletJoinError).toBeNull();
+      expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(0);
     });
 
     it('creates a Telegram member as before when the link is nobody, or already has Telegram', async () => {
@@ -403,13 +365,10 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         name: 'Phone',
       });
       answers.push(signedIn());
-      ctx.p2pBot.request.mockImplementation((_m: string, path: string) =>
-        Promise.resolve(
-          path === '/api/v1/wallet/telegram'
-            ? joinAnswer(web.id)
-            : { status: 200, body: { created: false } },
-        ),
-      );
+      ctx.p2pBot.request.mockResolvedValue({
+        status: 200,
+        body: { created: false },
+      });
       const initData = signedInitData(OTHER_USER);
       const res = await launch(initData); // OTHER_USER: nothing
       expect(res.ceypass).toEqual({ status: 'connected' });
@@ -439,16 +398,18 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         .get('/auth/me')
         .set('Authorization', `Bearer ${ctx.tokenFor(OTHER_USER)}`)
         .expect(401);
-      // The wallets are joined on the bot with this launch's initData
-      expect(botCalls('/api/v1/wallet/telegram')).toEqual([
-        [
-          'POST',
-          '/api/v1/wallet/telegram',
-          { kind: 'initData', value: initData },
-          { account_id: web.id },
-          LOGIN_INIT_TIMEOUT_MS,
-        ],
-      ]);
+      // Its Telegram wallet becomes one of theirs (kept apart, never joined)
+      expect(botCalls('/api/v1/wallet/telegram')).toHaveLength(0);
+      expect(botCalls('/api/v1/init').at(-1)?.[2]).toEqual({
+        kind: 'initData',
+        value: initData,
+      });
+      expect(
+        await ctx
+          .knex('member_wallet')
+          .where({ user_id: web.id })
+          .whereNull('closed_at'),
+      ).toMatchObject([{ kind: 'telegram', telegram_id: OTHER_USER }]);
 
       // Next launch finds the web member straight away
       ctx.p2pBot.request.mockClear();
@@ -475,6 +436,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(res.ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
+        reason: 'web_account',
       });
       expect((await member(USER)).ceypass_link_id).toBeNull();
       expect(await member(web.id)).toMatchObject({
@@ -490,6 +452,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect((await launch(signedInitData(OTHER_USER))).ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
+        reason: 'web_account',
       });
       ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
         success: true,
@@ -500,6 +463,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect((await launch(signedInitData(OTHER_USER))).ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
+        reason: 'web_account',
       });
       expect((await member(web.id)).retired_at).toBeNull();
       expect((await member(OTHER_USER)).retired_at).toBeNull();
@@ -514,8 +478,240 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect((await launch()).ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
+        reason: 'other_telegram',
+        telegram_username: null,
+        // USER holds data (approved KYC): nothing to offer
+        can_switch: false,
       });
       expect((await member(OTHER_USER)).retired_at).toBeNull();
+    });
+
+    it('a KYC started but never finished is not data: they are joined', async () => {
+      // Web member's Didit session never finished; USER holds data
+      const web = await webMember({ kyc_status: 'IN_PROGRESS' });
+      answers.push(signedIn());
+      expect((await launch()).ceypass).toEqual({ status: 'connected' });
+      expect((await member(USER)).ceypass_link_id).toBe(LINK);
+      expect((await member(web.id)).retired_into).toBe(USER);
+    });
+
+    it('an abandoned or expired KYC on the Telegram side is not data either', async () => {
+      for (const kyc_status of ['ABANDONED', 'EXPIRED']) {
+        await resetData(ctx);
+        const web = await webMember({ kyc_status: 'APPROVED' });
+        await ctx.knex('user').where({ id: OTHER_USER }).update({ kyc_status });
+        answers.push(signedIn());
+        ctx.p2pBot.request.mockResolvedValue({
+          status: 200,
+          body: { created: false },
+        });
+        const res = await launch(signedInitData(OTHER_USER));
+        expect(res.ceypass).toEqual({ status: 'connected' });
+        expect(res.user.telegram_id).toBe(web.id);
+        expect((await member(OTHER_USER)).retired_into).toBe(web.id);
+      }
+    });
+
+    it('a finished KYC is still data: not joined', async () => {
+      for (const kyc_status of [
+        'APPROVED',
+        'IN_REVIEW',
+        'DECLINED',
+        'KYC_EXPIRED',
+      ]) {
+        await resetData(ctx);
+        const web = await webMember({ kyc_status });
+        answers.push(signedIn());
+        // USER holds data too (approved KYC)
+        expect((await launch()).ceypass).toEqual({
+          status: 'conflict',
+          code: 'ceypass_in_use',
+          reason: 'web_account',
+        });
+        expect((await member(web.id)).retired_at).toBeNull();
+        expect((await member(USER)).ceypass_link_id).toBeNull();
+      }
+    });
+  });
+
+  describe('"already in use" by a member with Telegram (two Telegram accounts, one CeyPass)', () => {
+    /** USER (@first_account) holds the link; OTHER_USER opens the Mini App */
+    const firstAccountHoldsTheLink = () =>
+      ctx
+        .knex('user')
+        .where({ id: USER })
+        .update({ ceypass_link_id: LINK, tg_username: 'first_account' });
+    const otherLaunch = async () => {
+      answers.push(signedIn());
+      return (await launch(signedInitData(OTHER_USER))).ceypass;
+    };
+
+    it('this Telegram account, holding nothing, becomes a wallet of the member: signed in as them', async () => {
+      await firstAccountHoldsTheLink();
+      answers.push(signedIn());
+      // Telegram says this account is @second_account: the wallet's name
+      const res = await launch(
+        signedInitData(OTHER_USER, {
+          user: JSON.stringify({
+            id: Number(OTHER_USER),
+            first_name: 'Member',
+            username: 'second_account',
+          }),
+        }),
+      );
+      expect(res.ceypass).toEqual({ status: 'connected' });
+      expect(res.user.telegram_id).toBe(USER);
+      // OTHER_USER is retired into USER; its Telegram is USER's second wallet
+      expect(await member(OTHER_USER)).toMatchObject({
+        telegram_id: null,
+        retired_into: USER,
+      });
+      expect(await member(USER)).toMatchObject({
+        telegram_id: USER, // their own Telegram stays theirs
+        ceypass_link_id: LINK,
+      });
+      const wallets = await ctx
+        .knex('member_wallet')
+        .where({ user_id: USER })
+        .whereNull('closed_at')
+        .orderBy('created_at');
+      expect(wallets).toMatchObject([
+        { kind: 'telegram', telegram_id: OTHER_USER, label: '@second_account' },
+      ]);
+      // The session works with that wallet, which the bot names by its
+      // Telegram account's account ID
+      const me = await http()
+        .get('/user/me')
+        .set('Authorization', `Bearer ${res.token}`)
+        .expect(200);
+      expect(me.body.wallet).toEqual({
+        id: wallets[0].id,
+        kind: 'telegram',
+        label: '@second_account',
+      });
+      ctx.p2pBot.request.mockResolvedValue({ status: 200, body: {} });
+      await http()
+        .get('/p2p/me')
+        .set('Authorization', `Bearer ${res.token}`)
+        .expect(200);
+      expect(botCalls('/api/v1/p2p/me').at(-1)?.[2]).toEqual({
+        kind: 'user',
+        userId: accountIdForTelegramId(OTHER_USER),
+      });
+      // The old member is signed out; the next launch finds USER at once
+      await http()
+        .get('/auth/me')
+        .set('Authorization', `Bearer ${ctx.tokenFor(OTHER_USER)}`)
+        .expect(401);
+      const again = await launch(signedInitData(OTHER_USER));
+      expect(again.user.telegram_id).toBe(USER);
+      expect(again.ceypass).toEqual({ status: 'connected' });
+    });
+
+    it('a Telegram account nobody has yet becomes a wallet of the member at once', async () => {
+      await firstAccountHoldsTheLink();
+      answers.push(signedIn());
+      const res = await launch(signedInitData(NEW_TG));
+      expect(res.user.telegram_id).toBe(USER);
+      expect(res.isRegistered).toBe(true);
+      expect(res.ceypass).toEqual({ status: 'connected' });
+      expect(await ctx.knex('user').where({ telegram_id: NEW_TG })).toEqual([]);
+      expect(
+        await ctx
+          .knex('member_wallet')
+          .where({ telegram_id: NEW_TG })
+          .whereNull('closed_at'),
+      ).toMatchObject([{ user_id: USER, kind: 'telegram' }]);
+      // Found by the wallet next time, CeyPass not asked
+      const calls = ceypassCalls;
+      expect((await launch(signedInitData(NEW_TG))).user.telegram_id).toBe(
+        USER,
+      );
+      expect(ceypassCalls).toBe(calls);
+    });
+
+    it('names the Telegram account it is used with when this one holds sats', async () => {
+      await firstAccountHoldsTheLink();
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: true,
+        balance: 5,
+        balance_lkr: '1.00',
+      });
+      expect(await otherLaunch()).toEqual({
+        status: 'conflict',
+        code: 'ceypass_in_use',
+        reason: 'other_telegram',
+        telegram_username: 'first_account',
+        can_switch: false,
+      });
+      // The launch waits for the balance only briefly
+      expect(ctx.bitcoinDeepa.getUserBalance).toHaveBeenLastCalledWith(
+        expect.any(String),
+        CAN_SWITCH_BALANCE_TIMEOUT_MS,
+      );
+      // Nothing moved
+      expect((await member(USER)).ceypass_link_id).toBe(LINK);
+      expect(await member(OTHER_USER)).toMatchObject({
+        ceypass_link_id: null,
+        retired_at: null,
+      });
+    });
+
+    it('no switch when this one holds sats, data, a finished KYC, or its balance is unreadable', async () => {
+      await firstAccountHoldsTheLink();
+      const noSwitch = expect.objectContaining({
+        reason: 'other_telegram',
+        can_switch: false,
+      });
+
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: true,
+        balance: 5,
+        balance_lkr: '1.00',
+      });
+      expect(await otherLaunch()).toEqual(noSwitch);
+
+      ctx.bitcoinDeepa.getUserBalance.mockRejectedValue(new Error('down'));
+      expect(await otherLaunch()).toEqual(noSwitch);
+
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: true,
+        balance: 0,
+        balance_lkr: '0.00',
+      });
+      await giveData(OTHER_USER);
+      expect(await otherLaunch()).toEqual(noSwitch);
+      await ctx.knex('subscription').where({ user_id: OTHER_USER }).del();
+
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'IN_REVIEW' });
+      expect(await otherLaunch()).toEqual(noSwitch);
+    });
+
+    it('a started but unfinished KYC is not data: still attached', async () => {
+      await firstAccountHoldsTheLink();
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'IN_PROGRESS' });
+      expect(await otherLaunch()).toEqual({ status: 'connected' });
+      expect((await member(OTHER_USER)).retired_into).toBe(USER);
+    });
+
+    it('no Telegram username on the other member: null', async () => {
+      await giveData(OTHER_USER);
+      await ctx
+        .knex('user')
+        .where({ id: USER })
+        .update({ ceypass_link_id: LINK, tg_username: null });
+      expect(await otherLaunch()).toEqual(
+        expect.objectContaining({
+          reason: 'other_telegram',
+          telegram_username: null,
+        }),
+      );
     });
   });
 

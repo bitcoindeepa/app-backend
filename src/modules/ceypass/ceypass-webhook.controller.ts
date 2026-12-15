@@ -19,8 +19,11 @@ import { CeyPassKycService } from './ceypass-kyc.service';
  * its secret as CEYPASS_WEBHOOK_SECRET). Events say what changed, never the
  * values: on `kyc.updated` we drop our short cache of their KYC (read live), on
  * `bank_account.updated` their bank accounts (handler registered by the bank
- * account module, CeyPassEventsService). Other events are acknowledged and
- * ignored. A failed read answers 503 so
+ * account module, CeyPassEventsService), on `consent.revoked`,
+ * `user.deleted`, `user.suspended` and `user.restored` their account status
+ * (CeyPassAccountService), on `user.updated` with `changed: "telegram"`
+ * their Telegram wallet offers (TelegramOffersService). Other events, and events for a link that is no
+ * member's, are acknowledged and ignored. A failed read answers 503 so
  * CeyPass retries.
  */
 @Controller('ceypass')
@@ -62,7 +65,7 @@ export class CeyPassWebhookController {
       return { received: true };
     }
     try {
-      await handler(userId, event.linkId);
+      await handler(userId, event.linkId, event.data);
     } catch (error) {
       this.logger.error(
         `CeyPass ${event.type} sync failed for ${userId}: ${error instanceof Error ? error.message : String(error)}`,

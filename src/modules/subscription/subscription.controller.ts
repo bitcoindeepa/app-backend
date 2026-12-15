@@ -10,7 +10,12 @@ import {
 } from '@nestjs/common';
 import { SubscriptionService } from './subscription.service';
 import { SubscriptionDetails } from '../../models/subscription';
-import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
+import {
+  ConditionalAuthGuard,
+  type RequestWithUser,
+} from '../auth/conditional-auth.guard';
+import { requireWallet } from '../member-wallet/member-wallet';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 import { KycVerifiedGuard } from '../auth/kyc-verified.guard';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
@@ -54,11 +59,14 @@ export class SubscriptionController {
   }
 
   @Post('payhere-link')
-  @UseGuards(ConditionalAuthGuard, KycVerifiedGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard, KycVerifiedGuard)
   async getPayHereLink(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Body() body: PayHereLinkDto,
   ): Promise<{ link: string }> {
+    // The plan pays into the request's wallet, for good (409 wallet_required
+    // without one)
+    const walletId = requireWallet(user)?.id;
     this.payHereService.checkoutUrls(); // 503 before storing an order nobody can pay
     return this.telegramLoggerService.trackAction(
       body.switch ? '🛒 Plan switch checkout link' : '🛒 Plan checkout link',
@@ -97,6 +105,7 @@ export class SubscriptionController {
           user.id,
           _package.id,
           replaces?.payhere_sub_id,
+          walletId,
         );
         const link = this.payHereService.getLink({
           user_id: user.id,

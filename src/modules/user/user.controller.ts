@@ -20,18 +20,24 @@ import {
 import { UserService, type User } from './user.service';
 import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { CeyPassApiError } from '../ceypass/ceypass-api.service';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
 import { telegramIdOfMember } from './member-id';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
 import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 import { CheckoutDetailsDto } from './dto/checkout-details.dto';
+import { KycInitiateDto } from './dto/kyc-initiate.dto';
 import { MemberContactService } from '../ceypass/member-contact.service';
 import { SetAvatarDto } from './dto/set-avatar.dto';
 import { TelegramQuestionDto } from './dto/telegram-question.dto';
 import { ClaimUsernameDto, UsernameQueryDto } from './dto/claim-username.dto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { KycStatus } from './enums/kyc-status.enum';
+import { TelegramLinkHintService } from './telegram-link-hint.service';
+import type { RequestWithUser } from '../auth/conditional-auth.guard';
+import { requestWallet, walletView } from '../member-wallet/member-wallet';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 
 @Controller('user')
 export class UserController {
@@ -42,6 +48,7 @@ export class UserController {
     private readonly telegramLoggerService: TelegramLoggerService,
     private readonly ceypassKyc: CeyPassKycService,
     private readonly memberContact: MemberContactService,
+    private readonly telegramLinkHint: TelegramLinkHintService,
   ) {}
 
   /**
@@ -83,8 +90,9 @@ export class UserController {
 
   @Get('me')
   @AllowWithoutCeyPass()
-  @UseGuards(ConditionalAuthGuard)
-  async getMe(@CurrentUser() user: JwtPayload) {
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
+  async getMe(@CurrentUser() user: RequestWithUser['user']) {
+    const wallet = requestWallet(user);
     const currentUser = await this.userService.getUserOrThrow(user.id);
     // Internal (a retired member can't sign in anyway)
     const profile: Partial<User> = { ...currentUser };
@@ -104,6 +112,11 @@ export class UserController {
     }
     delete profile.retired_at;
     delete profile.retired_into;
+    // The web "Link your Telegram wallet" step's launch ended on a Telegram
+    // account linked to another CeyPass account (see TelegramLinkHintService)
+    const telegramLink = await this.telegramLinkHint
+      .hintFor(currentUser)
+      .catch(() => null);
 
     return {
       ...profile,
@@ -117,6 +130,14 @@ export class UserController {
         !telegramIdOfMember(currentUser)
           ? 'pending'
           : null,
+      telegram_link: telegramLink,
+      // 'none': a web member without a wallet yet: the app shows "Set up
+      // your wallet" (Link Telegram, or Use a web wallet) and money actions
+      // answer 409 wallet_required. `wallet`: the one this request works
+      // with (the Mini App's Telegram account, or the web tab's X-Wallet-Id,
+      // else the member's first wallet)
+      wallet_status: wallet === null ? 'none' : 'ready',
+      wallet: wallet ? walletView(wallet) : null,
       // Kept for older apps: there is no profile form any more (CeyPass
       // holds the details; the checkout asks for anything missing)
       is_profile_complete: true,
@@ -129,7 +150,8 @@ export class UserController {
    * the profile like GET /user/me.
    */
   @Post('telegram-question')
-  @UseGuards(ConditionalAuthGuard)
+  // Answers /user/me, which shows the request's wallet
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @HttpCode(HttpStatus.OK)
   async answerTelegramQuestion(
     @CurrentUser() user: JwtPayload,
@@ -143,9 +165,31 @@ export class UserController {
     return this.getMe(user);
   }
 
+  /**
+   * Web only: a one-time Mini App start param for the "Link your Telegram
+   * wallet" step (30 min). The launch it opens tells this member when their
+   * Telegram account is linked to another CeyPass account (`telegram_link`
+   * in GET /user/me). `start_param` is null once the member has Telegram.
+   */
+  @Post('telegram-link-ticket')
+  @UseGuards(ConditionalAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async telegramLinkTicket(@CurrentUser() user: RequestWithUser['user']) {
+    if (user.sessionKind !== 'web') {
+      throw new BadRequestException({
+        code: 'web_only',
+        message: 'Only on the web.',
+      });
+    }
+    if (!this.telegramLinkHint.isEnabled()) return { start_param: null };
+    const member = await this.userService.getUserOrThrow(user.id);
+    return { start_param: await this.telegramLinkHint.startParamFor(member) };
+  }
+
   /** Save the user's avatar seed (the app draws the picture). Returns the profile like GET /user/me. */
   @Patch('avatar')
-  @UseGuards(ConditionalAuthGuard)
+  // Answers /user/me, which shows the request's wallet
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   async setAvatar(@CurrentUser() user: JwtPayload, @Body() body: SetAvatarDto) {
     await this.userService.getUserOrThrow(user.id);
     await this.userService.setAvatarSeed(user.id, body.seed);
@@ -164,7 +208,8 @@ export class UserController {
 
   /** Claim the user's Bitcoin Deepa @username (once, permanent). Returns the profile like GET /user/me. */
   @Post('username')
-  @UseGuards(ConditionalAuthGuard)
+  // Answers /user/me, which shows the request's wallet
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   async claimUsername(
     @CurrentUser() user: JwtPayload,
     @Body() body: ClaimUsernameDto,
@@ -186,7 +231,10 @@ export class UserController {
    */
   @Post('kyc/initiate')
   @UseGuards(ConditionalAuthGuard)
-  async initiateKyc(@CurrentUser() user: JwtPayload) {
+  async initiateKyc(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: KycInitiateDto,
+  ) {
     const member = await this.userService.getUserOrThrow(user.id);
     if (!this.ceypassKyc.isEnabled()) {
       throw new GoneException({
@@ -194,7 +242,7 @@ export class UserController {
         message: 'Identity verification runs on CeyPass.',
       });
     }
-    return this.initiateCeyPassKyc(user, member);
+    return this.initiateCeyPassKyc(user, member, body?.returnTo);
   }
 
   /** `{ status, verified_at, rejection_reason, session_id, url }`, read live from CeyPass */
@@ -214,14 +262,18 @@ export class UserController {
    * ceypass_required: the app sends them to Connect CeyPass). Resumes their
    * unfinished CeyPass session, else starts one.
    */
-  private async initiateCeyPassKyc(user: JwtPayload, member: User) {
-    if (!member.ceypass_link_id) {
+  private async initiateCeyPassKyc(
+    user: JwtPayload,
+    member: User,
+    returnTo?: string,
+  ) {
+    const linkId = liveCeyPassLink(member);
+    if (!linkId) {
       throw new ConflictException({
         code: 'ceypass_required',
         message: 'Connect CeyPass to verify your identity.',
       });
     }
-    const linkId = member.ceypass_link_id;
     const kyc = await this.ceypassKyc.kycFor(member).catch(() => null);
     if (kyc?.status === KycStatus.APPROVED) {
       throw new HttpException('KYC already verified', HttpStatus.BAD_REQUEST);
@@ -237,7 +289,7 @@ export class UserController {
       user,
       async () => {
         try {
-          return await this.ceypassKyc.start(linkId);
+          return await this.ceypassKyc.start(linkId, returnTo);
         } catch (error) {
           if (
             error instanceof CeyPassApiError &&

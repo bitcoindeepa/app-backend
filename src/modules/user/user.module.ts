@@ -7,6 +7,7 @@ import { TelegramLoggerModule } from '../telegram-logger/telegram-logger.module'
 import { DiditModule } from '../didit/didit.module';
 import { LarkModule } from '../lark/lark.module';
 import { CeyPassModule } from '../ceypass/ceypass.module';
+import { TelegramLinkHintService } from './telegram-link-hint.service';
 
 @Module({
   imports: [
@@ -18,8 +19,8 @@ import { CeyPassModule } from '../ceypass/ceypass.module';
     forwardRef(() => CeyPassModule),
     forwardRef(() => DiditModule),
   ],
-  providers: [UserService],
-  exports: [UserService],
+  providers: [UserService, TelegramLinkHintService],
+  exports: [UserService, TelegramLinkHintService],
   controllers: [UserController],
 })
 export class UserModule {}
