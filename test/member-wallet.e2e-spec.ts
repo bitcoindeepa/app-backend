@@ -9,6 +9,7 @@ import {
   PACKAGE_WEEKLY,
 } from './support/test-app';
 import * as migration from '../src/migrations/20261216000001_create_member_wallet';
+import * as selection from '../src/migrations/20261217000001_member_wallet_selection';
 import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import { SettlementService } from '../src/modules/settlement/settlement.service';
 import { MemberWalletService } from '../src/modules/member-wallet/member-wallet.service';
@@ -68,6 +69,9 @@ describe('Member wallets (e2e)', () => {
   beforeEach(() => resetData(ctx));
 
   it('the migration gives every member the wallet the backend uses, and every record its wallet', async () => {
+    // The later migration sits on what the create migration adds: taken
+    // down first, put back after
+    await selection.down(ctx.knex);
     await migration.down(ctx.knex);
     try {
       await ctx.knex('user').insert([
@@ -95,6 +99,7 @@ describe('Member wallets (e2e)', () => {
       ]);
     } finally {
       await migration.up(ctx.knex);
+      await selection.up(ctx.knex);
     }
 
     expect(await wallets(USER)).toMatchObject([
@@ -208,7 +213,7 @@ describe('Member wallets (e2e)', () => {
     expect(ctx.bitcoinDeepa.transferFunds.mock.calls[0][1]).toBe(USER);
   });
 
-  it('new members get their wallet', async () => {
+  it('new Telegram members get their wallet; new web members none until they ask', async () => {
     const users = ctx.app.get(UserService);
     const tg = await users.upsertTelegramUser({
       id: '555',
@@ -217,10 +222,9 @@ describe('Member wallets (e2e)', () => {
     expect(await wallets(tg.id)).toMatchObject([
       { kind: 'telegram', telegram_id: '555' },
     ]);
+    // No wallet is made silently: "Set up your wallet" (POST /wallets/web)
     const web = await users.createCeyPassMember({ linkId: 'lnk_wallet' });
-    expect(await wallets(web.id)).toMatchObject([
-      { kind: 'web', app_account_id: web.id },
-    ]);
+    expect(await wallets(web.id)).toEqual([]);
     // Idempotent
     await users.upsertTelegramUser({ id: '555', first_name: 'New' } as never);
     expect(await wallets(tg.id)).toHaveLength(1);

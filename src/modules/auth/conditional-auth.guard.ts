@@ -19,19 +19,27 @@ import { JwtPayload } from './auth.service';
 import { looksLikeSessionToken, SessionService } from './session.service';
 import { appOrigins, readCookie, sessionCookieName } from './cookies';
 import { errorMessage } from '../../common/error-message';
+import type { WalletOnRequest } from '../member-wallet/member-wallet';
 
 export interface RequestWithUser extends Request {
-  /** sessionKind 'legacy' = a pre-session 7-day JWT (SessionRequiredGuard) */
-  user: JwtPayload & {
-    sessionId?: string;
-    sessionKind?: string;
-    /** Set for real sessions only (see SessionUser.locked) */
-    locked?: boolean;
-    /** Set for real sessions only (see SessionUser.ceypassLinked) */
-    ceypassLinked?: boolean;
-    /** Real sessions and legacy JWTs (see SessionUser.ceypassOnHold) */
-    ceypassOnHold?: boolean;
-  };
+  /**
+   * sessionKind 'legacy' = a pre-session 7-day JWT (SessionRequiredGuard).
+   * The wallet (WalletOnRequest) is only set by WalletGuard, on the routes
+   * that use one.
+   */
+  user: JwtPayload &
+    WalletOnRequest & {
+      sessionId?: string;
+      sessionKind?: string;
+      /** Set for real sessions only (see SessionUser.locked) */
+      locked?: boolean;
+      /** Set for real sessions only (see SessionUser.ceypassLinked) */
+      ceypassLinked?: boolean;
+      /** Real sessions and legacy JWTs (see SessionUser.ceypassOnHold) */
+      ceypassOnHold?: boolean;
+      /** Real sessions only (see SessionUser.walletId) */
+      walletId?: string | null;
+    };
 }
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

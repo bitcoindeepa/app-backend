@@ -18,14 +18,18 @@ import {
 import { Response } from 'express';
 import { TransactionService, isNoPaymentId } from './transaction.service';
 import { PayHereNotificationDto } from './dto/payhere-notification.dto';
-import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
+import {
+  ConditionalAuthGuard,
+  type RequestWithUser,
+} from '../auth/conditional-auth.guard';
 import { AdminKeyGuard } from '../auth/admin-key.guard';
 import { CurrentUser } from '../auth/user.decorator';
-import { JwtPayload } from '../auth/auth.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { BitcoinDeepaService } from '../bitcoindeepa/bitcoindeepa.service';
 import { errorMessage } from '../../common/error-message';
 import { AllowWithoutCeyPass } from '../auth/ceypass-required';
+import { WalletGuard } from '../member-wallet/wallet.guard';
+import { requestWallet } from '../member-wallet/member-wallet';
 
 /** Parse a positive integer query param, clamped to [min, max]. */
 function parseIntParam(
@@ -197,10 +201,10 @@ export class TransactionController {
   }
 
   @Get('list')
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @AllowWithoutCeyPass()
   async getUserTransactions(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Query('page') page?: string,
     @Query('limit') limit?: string,
     @Query('include_pending') includePending?: string,
@@ -208,21 +212,27 @@ export class TransactionController {
     const pageNum = parseIntParam(page, 1, 1, 10_000);
     const limitNum = parseIntParam(limit, 10, 1, 100);
 
-    // Read-only: not logged to the ops group (page loads drown real actions)
+    // Read-only: not logged to the ops group (page loads drown real actions).
+    // The request's wallet only, like the balance (dca-summary)
     return this.transactionService.getTransactionsByUserIdPaginated(
       user.id,
       pageNum,
       limitNum,
       includePending === 'true',
+      requestWallet(user),
     );
   }
 
   @Get('latest')
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @AllowWithoutCeyPass()
-  async getLatestTransaction(@CurrentUser() user: JwtPayload) {
+  async getLatestTransaction(@CurrentUser() user: RequestWithUser['user']) {
+    // The plan of the request's wallet (404 when it pays into another one)
     const transaction =
-      await this.transactionService.getLatestTransactionForUser(user.id);
+      await this.transactionService.getLatestTransactionForUser(
+        user.id,
+        requestWallet(user),
+      );
 
     if (!transaction) {
       throw new NotFoundException('No transactions found');
@@ -231,18 +241,30 @@ export class TransactionController {
   }
 
   @Get('bot-history')
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @AllowWithoutCeyPass()
   async getBotTransactionHistory(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
   ) {
     const limitNum = parseIntParam(limit, 100, 1, 250);
     const offsetNum = parseIntParam(offset, 0, 0, Number.MAX_SAFE_INTEGER);
 
+    // The request's wallet; none yet (a web member who hasn't set one up)
+    // has no history
+    const wallet = requestWallet(user);
+    if (wallet === null) {
+      return {
+        success: true,
+        count: 0,
+        limit: limitNum,
+        offset: offsetNum,
+        transactions: [],
+      };
+    }
     const history = await this.bitcoinDeepaService.getUserTransactions(
-      user.id,
+      wallet?.botUserId ?? user.id,
       limitNum,
       offsetNum,
     );
@@ -264,9 +286,13 @@ export class TransactionController {
   }
 
   @Get('dca-summary')
-  @UseGuards(ConditionalAuthGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard)
   @AllowWithoutCeyPass()
-  async getDCASummary(@CurrentUser() user: JwtPayload) {
-    return this.transactionService.getDCASummaryForUser(user.id);
+  async getDCASummary(@CurrentUser() user: RequestWithUser['user']) {
+    // The request's wallet only (null: none yet, no balance to read)
+    return this.transactionService.getDCASummaryForUser(
+      user.id,
+      requestWallet(user),
+    );
   }
 }

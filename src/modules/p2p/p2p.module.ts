@@ -7,6 +7,7 @@ import { P2pController } from './p2p.controller';
 import { P2pService } from './p2p.service';
 import { BitcoinPriceModule } from '../bitcoin-price/bitcoin-price.module';
 import { P2pBotClient } from './p2p-bot.client';
+import { WalletController } from '../member-wallet/wallet.controller';
 
 @Module({
   imports: [
@@ -16,7 +17,8 @@ import { P2pBotClient } from './p2p-bot.client';
     PasskeyModule,
     BitcoinPriceModule,
   ],
-  controllers: [P2pController],
+  // The wallet switcher (/wallets) creates web wallets through the relay
+  controllers: [P2pController, WalletController],
   providers: [P2pService, P2pBotClient],
   exports: [P2pService],
 })
