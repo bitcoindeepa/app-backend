@@ -218,12 +218,14 @@ describe('Telegram wallet offers (e2e)', () => {
     expect(await offers()).toEqual([]);
     expect(calls).toEqual(['GET /v1/user']);
 
+    // The event also reads the list once (TelegramUnlinkService)
+    linked({ id: OTHER_USER, username: null });
     await webhook('user.updated', { changed: 'telegram' }).expect(200);
     linked({ id: OTHER_USER, username: null });
     expect(await offers()).toEqual([
       { telegram_id: OTHER_USER, username: null },
     ]);
-    expect(calls).toEqual(['GET /v1/user', 'GET /v1/user']);
+    expect(calls).toEqual(['GET /v1/user', 'GET /v1/user', 'GET /v1/user']);
   });
 
   it('none while CeyPass is down (and nothing cached), none for a dead link', async () => {

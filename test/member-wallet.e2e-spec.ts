@@ -10,6 +10,7 @@ import {
 } from './support/test-app';
 import * as migration from '../src/migrations/20261216000001_create_member_wallet';
 import * as selection from '../src/migrations/20261217000001_member_wallet_selection';
+import * as ceypassTelegram from '../src/migrations/20261218000001_member_wallet_ceypass_telegram';
 import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import { SettlementService } from '../src/modules/settlement/settlement.service';
 import { MemberWalletService } from '../src/modules/member-wallet/member-wallet.service';
@@ -69,8 +70,9 @@ describe('Member wallets (e2e)', () => {
   beforeEach(() => resetData(ctx));
 
   it('the migration gives every member the wallet the backend uses, and every record its wallet', async () => {
-    // The later migration sits on what the create migration adds: taken
+    // The later migrations sit on what the create migration adds: taken
     // down first, put back after
+    await ceypassTelegram.down(ctx.knex);
     await selection.down(ctx.knex);
     await migration.down(ctx.knex);
     try {
@@ -100,6 +102,7 @@ describe('Member wallets (e2e)', () => {
     } finally {
       await migration.up(ctx.knex);
       await selection.up(ctx.knex);
+      await ceypassTelegram.up(ctx.knex);
     }
 
     expect(await wallets(USER)).toMatchObject([
