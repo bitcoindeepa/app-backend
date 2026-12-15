@@ -189,7 +189,16 @@ export type SendApprovalStatus =
   | 'executed'
   | 'rejected'
   | 'expired'
+  /** Approved, then not paid: no sats moved */
+  | 'failed'
   | 'in_flight';
+
+/** The approval ended and nothing was sent */
+export const SEND_NOT_SENT: readonly SendApprovalStatus[] = [
+  'rejected',
+  'expired',
+  'failed',
+];
 
 export interface SendStatusResponse {
   id?: string;

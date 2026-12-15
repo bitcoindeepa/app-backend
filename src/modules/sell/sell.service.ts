@@ -29,6 +29,7 @@ import { botUserOf, walletRequired } from '../member-wallet/member-wallet';
 import { RedisService } from '../redis/redis.service';
 import {
   BitcoinDeepaService,
+  SEND_NOT_SENT,
   type CollectRequest,
   type CollectResult,
   potSats,
@@ -543,9 +544,22 @@ export class SellService {
     return toSellOrderView(row);
   }
 
-  async listOrders(userId: string, limit = 50): Promise<SellOrderView[]> {
+  async listOrders(
+    userId: string,
+    walletId?: string,
+    limit = 50,
+  ): Promise<SellOrderView[]> {
+    // A sale without a wallet (from before wallets) is the primary wallet's
+    const primary = walletId
+      ? await this.memberWallets.primaryWalletIdFor(userId)
+      : null;
     const rows = await this.knex<SellOrderRow>('sell_order')
       .where('user_id', userId)
+      .where((q) => {
+        if (!walletId) return;
+        void q.where('wallet_id', walletId.toLowerCase());
+        if (primary === walletId.toLowerCase()) void q.orWhereNull('wallet_id');
+      })
       .whereNot('status', SellStatus.EXPIRED)
       .orderBy('created_at', 'desc')
       .limit(limit);
@@ -1329,14 +1343,14 @@ export class SellService {
         }
         return;
       }
-      if (status.status !== 'rejected' && status.status !== 'expired') {
+      if (!SEND_NOT_SENT.includes(status.status)) {
         return this.alertIfRefundOverdue(row); // pending / approved / in_flight
       }
     } else if (status === null) {
       return this.alertIfRefundOverdue(row); // unreadable now: next minute
     }
 
-    // rejected, expired, or the bot doesn't know it: nothing was returned
+    // rejected, expired, failed, or the bot doesn't know it: nothing was returned
     const outcome =
       status === 'NOT_FOUND' ? 'unknown to the bot' : status.status;
     const parked = await this.setStatus(

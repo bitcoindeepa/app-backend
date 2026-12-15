@@ -251,14 +251,20 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       expect(wallets.map((w) => w.kind).sort()).toEqual(['telegram', 'web']);
     });
 
-    it('the Mini App never makes a web wallet (400 web_only)', async () => {
+    it('the Mini App can add one too, and lists it next to its Telegram wallet', async () => {
       const token = await sessionFor(USER, 'miniapp');
       const res = await http()
         .post('/wallets/web')
         .set(bearer(token))
-        .expect(400);
-      expect(res.body).toMatchObject({ code: 'web_only' });
-      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
+        .expect(200);
+      const { wallets, selected_wallet_id } = res.body as {
+        wallets: { id: string; kind: string }[];
+        selected_wallet_id: string;
+      };
+      expect(wallets.map((w) => w.kind).sort()).toEqual(['telegram', 'web']);
+      expect(wallets.find((w) => w.id === selected_wallet_id)?.kind).toBe(
+        'web',
+      );
     });
   });
 
@@ -433,7 +439,7 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
   });
 
   describe('Mini App sessions', () => {
-    it('work with the wallet they were opened from; a header naming another is refused (400 web_only)', async () => {
+    it("work with the wallet they were opened from, or the web wallet when named; never another Telegram account's", async () => {
       const id = await webMember();
       const tg = await telegramWallet(id, '100000051');
       const [web] = await ctx
@@ -441,7 +447,10 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         .insert({ user_id: id, kind: 'web', app_account_id: id })
         .returning('*');
       const token = await sessionFor(id, 'miniapp', tg.id);
-      await ctx.knex('user').where({ id }).update({ ceypass_state: null });
+      await ctx
+        .knex('user')
+        .where({ id })
+        .update({ ceypass_state: null, telegram_id: '100000051' });
       await http().get('/p2p/me').set(bearer(token)).expect(200);
       // Naming its own wallet is fine
       await http().get('/p2p/me').set(tab(token, tg.id)).expect(200);
@@ -461,20 +470,39 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
           .first(),
       ).toMatchObject({ wallet_id: tg.id });
 
+      // The web wallet, named: used, for buys too
       ctx.p2pBot.request.mockClear();
-      for (const res of [
-        await http().get('/p2p/me').set(tab(token, web.id)),
-        await http()
-          .post('/buy/payhere-link')
-          .set(tab(token, web.id))
-          .send({ amount_lkr: 5000 }),
-      ]) {
-        expect([res.status, res.body.code]).toEqual([400, 'web_only']);
+      await http().get('/p2p/me').set(tab(token, web.id)).expect(200);
+      expect(botCalls('/api/v1/p2p/me')[0][2]).toEqual({
+        kind: 'user',
+        userId: id,
+      });
+      const webBuy = await http()
+        .post('/buy/payhere-link')
+        .set(tab(token, web.id))
+        .send({ amount_lkr: 5000 })
+        .expect(201);
+      expect(
+        await ctx
+          .knex('buy_order')
+          .where({ order_id: webBuy.body.order_id })
+          .first(),
+      ).toMatchObject({ wallet_id: web.id });
+
+      // Another Telegram account of theirs, or another member's: unknown here
+      const second = await telegramWallet(id, '100000052');
+      const foreign = await telegramWallet(OTHER_USER, OTHER_USER);
+      ctx.p2pBot.request.mockClear();
+      for (const other of [second, foreign]) {
+        const res = await http().get('/p2p/me').set(tab(token, other.id));
+        expect([res.status, res.body.code]).toEqual([404, 'wallet_not_found']);
       }
       expect(ctx.p2pBot.request).not.toHaveBeenCalled();
-      expect(await ctx.knex('buy_order').where({ user_id: id })).toHaveLength(
-        1,
-      );
+      const list = await http().get('/wallets').set(bearer(token)).expect(200);
+      expect(
+        (list.body.wallets as { id: string }[]).map((w) => w.id).sort(),
+      ).toEqual([tg.id, web.id].sort());
+      expect(list.body.selected_wallet_id).toBe(tg.id);
     });
 
     it('sessions from before (no wallet) keep the member wallet, as before', async () => {

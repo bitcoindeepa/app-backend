@@ -434,7 +434,7 @@ describe('Settlement (e2e)', () => {
       alert.mockRestore();
     });
 
-    it.each(['rejected', 'expired'])(
+    it.each(['rejected', 'expired', 'failed'])(
       'stops and alerts when the approval is %s',
       async (status) => {
         const alert = jest.spyOn(

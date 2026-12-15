@@ -9,7 +9,6 @@ import {
   USER,
 } from './support/test-app';
 import { signedInitData } from './support/init-data';
-import { CAN_SWITCH_BALANCE_TIMEOUT_MS } from '../src/modules/auth/ceypass-miniapp.service';
 import { hashToken } from '../src/modules/auth/session.service';
 import { LOGIN_INIT_TIMEOUT_MS } from '../src/modules/p2p/p2p.service';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
@@ -427,13 +426,31 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect((await member(web.id)).retired_into).toBe(OTHER_USER);
     });
 
-    it('both hold data: conflict as before, nothing moves', async () => {
+    it('a KYC here, a plan there: one member, the plan still pays into its own wallet', async () => {
+      const web = await webMember();
+      const [wallet] = await ctx
+        .knex('member_wallet')
+        .insert({ user_id: web.id, kind: 'web', app_account_id: web.id })
+        .returning('*');
+      await giveData(web.id); // no wallet_id: "the member's own"
+      answers.push(signedIn());
+      const res = await launch(); // USER: approved KYC
+      expect(res.ceypass).toEqual({ status: 'connected' });
+      expect(res.user.telegram_id).toBe(USER);
+      expect((await member(web.id)).retired_into).toBe(USER);
+      expect(await ctx.knex('subscription').first()).toMatchObject({
+        user_id: USER,
+        wallet_id: wallet.id,
+        is_active: true,
+      });
+    });
+
+    it('two active plans: conflict, nothing moves', async () => {
       const web = await webMember();
       await giveData(web.id);
+      await giveData(USER);
       answers.push(signedIn());
-      const res = await launch(); // USER has data too
-      expect(res.token).toBeTruthy();
-      expect(res.ceypass).toEqual({
+      expect((await launch()).ceypass).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
         reason: 'web_account',
@@ -445,7 +462,33 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       });
     });
 
-    it('a bot balance it cannot read, or above 0, counts as data', async () => {
+    it('sats on either side never block it: the wallets just change member', async () => {
+      const web = await webMember();
+      await ctx
+        .knex('member_wallet')
+        .insert({ user_id: web.id, kind: 'web', app_account_id: web.id });
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: true,
+        balance: 5000,
+        balance_lkr: '1.00',
+      });
+      answers.push(signedIn());
+      const res = await launch(signedInitData(OTHER_USER));
+      expect(res.ceypass).toEqual({ status: 'connected' });
+      expect(res.user.telegram_id).toBe(OTHER_USER);
+      expect(
+        (
+          await ctx
+            .knex('member_wallet')
+            .where({ user_id: OTHER_USER })
+            .whereNull('closed_at')
+        )
+          .map((w: { kind: string }) => w.kind)
+          .sort(),
+      ).toEqual(['telegram', 'web']);
+    });
+
+    it('a web member we have no wallet row for: kept when the bot has sats for them, refused when it cannot say', async () => {
       const web = await webMember();
       ctx.bitcoinDeepa.getUserBalance.mockRejectedValue(new Error('down'));
       answers.push(signedIn());
@@ -454,6 +497,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         code: 'ceypass_in_use',
         reason: 'web_account',
       });
+      expect((await member(web.id)).retired_at).toBeNull();
       ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
         success: true,
         balance: 5,
@@ -461,12 +505,22 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       });
       answers.push(signedIn());
       expect((await launch(signedInitData(OTHER_USER))).ceypass).toEqual({
-        status: 'conflict',
-        code: 'ceypass_in_use',
-        reason: 'web_account',
+        status: 'connected',
       });
-      expect((await member(web.id)).retired_at).toBeNull();
-      expect((await member(OTHER_USER)).retired_at).toBeNull();
+      expect(
+        await ctx.knex('member_wallet').where({ app_account_id: web.id }),
+      ).toMatchObject([{ user_id: OTHER_USER, closed_at: null }]);
+    });
+
+    it('the bot saying "no wallet" is not an unreadable balance', async () => {
+      const web = await webMember();
+      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
+        success: false,
+        message: 'User not found or has no wallet',
+      });
+      answers.push(signedIn());
+      expect((await launch()).ceypass).toEqual({ status: 'connected' });
+      expect((await member(web.id)).retired_into).toBe(USER);
     });
 
     it('never folds a link held by a member who has Telegram', async () => {
@@ -630,13 +684,32 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       expect(ceypassCalls).toBe(calls);
     });
 
-    it('names the Telegram account it is used with when this one holds sats', async () => {
+    it('with sats and payments: still attached, with them', async () => {
       await firstAccountHoldsTheLink();
+      await giveData(OTHER_USER);
       ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
         success: true,
         balance: 5,
         balance_lkr: '1.00',
       });
+      expect(await otherLaunch()).toEqual({ status: 'connected' });
+      const [wallet] = await ctx
+        .knex('member_wallet')
+        .where({ telegram_id: OTHER_USER })
+        .whereNull('closed_at');
+      expect(wallet.user_id).toBe(USER);
+      expect(await ctx.knex('subscription').first()).toMatchObject({
+        user_id: USER,
+        wallet_id: wallet.id,
+      });
+    });
+
+    it('names the Telegram account it is used with when this one has a finished KYC', async () => {
+      await firstAccountHoldsTheLink();
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'IN_REVIEW' });
       expect(await otherLaunch()).toEqual({
         status: 'conflict',
         code: 'ceypass_in_use',
@@ -644,50 +717,12 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
         telegram_username: 'first_account',
         can_switch: false,
       });
-      // The launch waits for the balance only briefly
-      expect(ctx.bitcoinDeepa.getUserBalance).toHaveBeenLastCalledWith(
-        expect.any(String),
-        CAN_SWITCH_BALANCE_TIMEOUT_MS,
-      );
       // Nothing moved
       expect((await member(USER)).ceypass_link_id).toBe(LINK);
       expect(await member(OTHER_USER)).toMatchObject({
         ceypass_link_id: null,
         retired_at: null,
       });
-    });
-
-    it('no switch when this one holds sats, data, a finished KYC, or its balance is unreadable', async () => {
-      await firstAccountHoldsTheLink();
-      const noSwitch = expect.objectContaining({
-        reason: 'other_telegram',
-        can_switch: false,
-      });
-
-      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
-        success: true,
-        balance: 5,
-        balance_lkr: '1.00',
-      });
-      expect(await otherLaunch()).toEqual(noSwitch);
-
-      ctx.bitcoinDeepa.getUserBalance.mockRejectedValue(new Error('down'));
-      expect(await otherLaunch()).toEqual(noSwitch);
-
-      ctx.bitcoinDeepa.getUserBalance.mockResolvedValue({
-        success: true,
-        balance: 0,
-        balance_lkr: '0.00',
-      });
-      await giveData(OTHER_USER);
-      expect(await otherLaunch()).toEqual(noSwitch);
-      await ctx.knex('subscription').where({ user_id: OTHER_USER }).del();
-
-      await ctx
-        .knex('user')
-        .where({ id: OTHER_USER })
-        .update({ kyc_status: 'IN_REVIEW' });
-      expect(await otherLaunch()).toEqual(noSwitch);
     });
 
     it('a started but unfinished KYC is not data: still attached', async () => {
@@ -701,7 +736,10 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
     });
 
     it('no Telegram username on the other member: null', async () => {
-      await giveData(OTHER_USER);
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'APPROVED' });
       await ctx
         .knex('user')
         .where({ id: USER })
@@ -761,6 +799,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       const ticket = new URL(connect.body.url);
       await http()
         .get(ticket.pathname + ticket.search)
+        .set('Cookie', connect.headers['set-cookie'][0].split(';')[0])
         .expect(302)
         .expect('Location', /^https:\/\/pass\.example\.test\//);
       await http().post('/auth/logout').set(bearer()).expect(204);
