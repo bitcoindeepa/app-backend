@@ -554,10 +554,10 @@ export class AuthController {
           name: login.claims.name,
         }));
       await this.adoptCeyPassName(member.id, login.claims.name);
-      // No wallet is made here: a member without one sets it up in the app
-      // (Link Telegram, or Use a web wallet: POST /wallets/web). Case A: the
-      // Telegram accounts CeyPass says are theirs become their wallets
-      await this.attachLinkedTelegrams(member.id, linkId);
+      // No wallet is made or added here: a member without one sets it up in
+      // the app (Link Telegram, or Use a web wallet: POST /wallets/web), and
+      // the Telegram accounts CeyPass says are theirs are offered to them
+      // there (GET /wallets/telegram-offers), never added without asking
 
       // This browser's previous session ends here, as with a CeyPass sign-in
       const previous = readCookie(req, sessionCookieName());
@@ -1044,28 +1044,6 @@ export class AuthController {
         `Login for ${memberId}: bot /init failed, wallet not linked (${errorMessage(error)})`,
       );
       return { walletLinked: false, canMessage: null, accountId: null };
-    }
-  }
-
-  /**
-   * Case A: the Telegram accounts this CeyPass
-   * account shares with us (scope `telegram`) become the member's wallets
-   * where nothing is lost (CeyPassSwitchoverService.attachLinkedTelegrams).
-   * Best effort: CeyPass not answering never fails the sign-in.
-   */
-  private async attachLinkedTelegrams(
-    memberId: string,
-    linkId: string,
-  ): Promise<void> {
-    if (!this.ceypassApi.isEnabled()) return;
-    try {
-      const { telegram } = await this.ceypassApi.getUser(linkId);
-      if (!telegram?.length) return;
-      await this.switchover.attachLinkedTelegrams(memberId, telegram);
-    } catch (error) {
-      this.logger.warn(
-        `Linked Telegram accounts of ${memberId} not read: ${errorMessage(error)}`,
-      );
     }
   }
 

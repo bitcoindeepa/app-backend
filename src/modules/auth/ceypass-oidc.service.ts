@@ -35,7 +35,7 @@ export function ceypassScopes(): string[] {
 /**
  * The browser sign-in's scopes: ceypassScopes plus `telegram`, the person's
  * linked Telegram accounts, so a web sign-up can take over a Telegram wallet
- * they already have (CeyPassSwitchoverService.attachLinkedTelegrams). Only
+ * they already have (offered to them: GET /wallets/telegram-offers). Only
  * the browser sign-in asks: CeyPass doesn't offer it on the Mini App's
  * consent. CeyPass must allow the scope for our client first, or it refuses
  * the sign-in (invalid_scope).
