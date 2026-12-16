@@ -278,6 +278,70 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(ctx.p2pBot.request).not.toHaveBeenCalled();
   });
 
+  it('tells the member about a web sign-in from a new browser, not the first one or a known one', async () => {
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_link_id: LINK });
+    const newBrowserDms = (): [string, string][] =>
+      (notifyUser.mock.calls as [string, string][]).filter(([, text]) =>
+        text.startsWith('New sign-in to Bitcoin Deepa on the web'),
+      );
+    /** Signs in from a browser holding these cookies; what it holds after */
+    const signInAs = async (cookies = '', userAgent = 'jest') => {
+      mockCeyPass(idToken());
+      const start = await http()
+        .get('/auth/ceypass/start')
+        .query({ return_to: '/dashboard' })
+        .set('Cookie', cookies)
+        .expect(302);
+      const url = new URL(start.headers.location);
+      const back = await http()
+        .get('/auth/ceypass/callback')
+        .query({ code: 'the-code', state: url.searchParams.get('state') })
+        .set('User-Agent', userAgent)
+        .set(
+          'Cookie',
+          [cookieFrom(start, 'ceypass_attempt'), cookies]
+            .filter(Boolean)
+            .join('; '),
+        )
+        .expect(302);
+      return {
+        browser: cookieFrom(back, 'bd_browser')!,
+        sid: cookieFrom(back, 'sid')!,
+      };
+    };
+
+    // Their first web sign-in: no message
+    const laptop = await signInAs();
+    expect(laptop.browser).toMatch(/^bd_browser=[A-Za-z0-9_-]{22}$/);
+    // Again from it: known, the same tag kept
+    expect((await signInAs(laptop.browser)).browser).toBe(laptop.browser);
+    expect(newBrowserDms()).toHaveLength(0);
+
+    // Another browser: told, with what it is
+    const MAC_CHROME =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const phone = await signInAs('', MAC_CHROME);
+    expect(newBrowserDms()).toEqual([
+      [
+        USER,
+        "New sign-in to Bitcoin Deepa on the web (Chrome on Mac). If this wasn't you, contact support in this chat right away.",
+      ],
+    ]);
+
+    // A browser from before this shipped: no tag yet, but still holding a
+    // session cookie of theirs, is known (and gets its tag)
+    const before = await signInAs(phone.sid);
+    expect(before.browser).toBe(phone.browser);
+    expect(newBrowserDms()).toHaveLength(1);
+
+    // A made-up tag counts as a new browser
+    await signInAs('bd_browser=AAAAAAAAAAAAAAAAAAAAAA');
+    expect(newBrowserDms()).toHaveLength(2);
+  });
+
   it('connects CeyPass to the signed-in member instead of signing in', async () => {
     // Signed out, or without the app's Origin (any page could POST otherwise)
     await http().post('/auth/ceypass/connect').send({}).expect(401);
