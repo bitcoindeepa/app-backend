@@ -324,7 +324,10 @@ describe('KYC through CeyPass (e2e)', () => {
       kyc_full_name: null,
     });
     expect(JSON.stringify(row)).not.toContain('199012345678');
-    expect(calls).toHaveLength(1);
+    // KYC read once (/user/me also reads their name)
+    expect(
+      calls.filter((call) => call.path.startsWith('/v1/kyc')),
+    ).toHaveLength(1);
   });
 
   it('says so when CeyPass is down, never falling back to the stored status', async () => {

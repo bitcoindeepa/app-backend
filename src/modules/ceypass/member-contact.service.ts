@@ -12,6 +12,7 @@ import {
   type CeyPassUser,
 } from './ceypass-api.service';
 import { liveCeyPassLink } from './ceypass-state';
+import { RedisService } from '../redis/redis.service';
 
 /** What we keep of a member's contact details ourselves */
 export interface StoredContact {
@@ -55,6 +56,10 @@ export interface MemberContact {
 
 const DEFAULT_COUNTRY = 'Sri Lanka';
 
+/** CeyPass sends no event when a name changes: a rename shows within a minute */
+const NAME_CACHE_SECONDS = 60;
+const nameCacheKey = (linkId: string) => `dca:ceypass-name:${linkId}`;
+
 /**
  * A member's contact details, read live: name and email from CeyPass
  * (`GET /v1/user`), the address on their ID from CeyPass (`GET /v1/kyc`
@@ -67,7 +72,10 @@ const DEFAULT_COUNTRY = 'Sri Lanka';
 export class MemberContactService {
   private readonly logger = new Logger(MemberContactService.name);
 
-  constructor(private readonly api: CeyPassApiService) {}
+  constructor(
+    private readonly api: CeyPassApiService,
+    private readonly redis: RedisService,
+  ) {}
 
   /** CeyPass holds members' details (its API is set up) */
   isOn(): boolean {
@@ -93,6 +101,33 @@ export class MemberContactService {
       return resolveContact(member, user, kyc);
     } catch (error) {
       throw this.ceypassFailure(error);
+    }
+  }
+
+  /**
+   * The name a member goes by on CeyPass, read live (`GET /v1/user`, cached
+   * for a minute in Redis: name only), so a rename on CeyPass shows here too.
+   * null while CeyPass is off, the link is dead, CeyPass has no name or
+   * can't be read: the caller keeps our own copy (never written to).
+   */
+  async nameFor(
+    member: StoredContact,
+  ): Promise<{ first_name: string; last_name: string } | null> {
+    if (!this.api.isEnabled()) return null;
+    const linkId = liveCeyPassLink(member);
+    if (!linkId) return null;
+    try {
+      const name = await this.redis.getOrSet<string>(
+        nameCacheKey(linkId),
+        NAME_CACHE_SECONDS,
+        async () => (await this.api.getUser(linkId)).name,
+      );
+      if (!name) return null;
+      const [first_name, last_name] = splitName(name);
+      return { first_name, last_name };
+    } catch (error) {
+      this.logger.warn(`CeyPass name read failed: ${errorMessage(error)}`);
+      return null;
     }
   }
 
