@@ -8,6 +8,7 @@ import {
   USER,
 } from './support/test-app';
 import { ADMIN_ORIGIN, signInAdmin } from './support/admin-session';
+import { RedisService } from '../src/modules/redis/redis.service';
 
 const CEYPASS = 'https://pass.example.test';
 const KEY = 'ak_live_0123456789abcdef.sk_live_test-secret';
@@ -248,5 +249,46 @@ describe('Contact details from CeyPass (e2e)', () => {
       phone: '0771234567',
       liveUnavailable: true,
     });
+  });
+
+  it('shows the name they go by on CeyPass, a rename too', async () => {
+    await ctx.knex('user').where('id', USER).update({
+      first_name: 'Old',
+      last_name: 'Copy',
+    });
+    const me = () => http().get('/user/me').set(auth()).expect(200);
+
+    expect((await me()).body).toMatchObject({
+      first_name: 'Nimal',
+      last_name: 'Kumara Perera',
+    });
+    // Renamed on CeyPass: shows once the minute's cache is gone
+    answers['/v1/user'] = ceyPassUser({ name: 'Kamal' });
+    await ctx.app.get(RedisService).delByPattern('dca:ceypass-name:*');
+    expect((await me()).body).toMatchObject({
+      first_name: 'Kamal',
+      last_name: '',
+    });
+    // Our copy is never written
+    expect(
+      await ctx.knex('user').where('id', USER).first('first_name'),
+    ).toEqual({ first_name: 'Old' });
+  });
+
+  it('keeps our copy of the name while CeyPass cannot be read', async () => {
+    await ctx.knex('user').where('id', USER).update({ first_name: 'Old' });
+    failLink = LINK;
+    const res = await http().get('/user/me').set(auth()).expect(200);
+    expect(res.body.first_name).toBe('Old');
+  });
+
+  it('keeps our copy of the name once the link died', async () => {
+    await ctx.knex('user').where('id', USER).update({
+      first_name: 'Old',
+      ceypass_state: 'needs_reconnect',
+    });
+    const res = await http().get('/user/me').set(auth()).expect(200);
+    expect(res.body.first_name).toBe('Old');
+    expect(calls).not.toContain('GET /v1/user');
   });
 });

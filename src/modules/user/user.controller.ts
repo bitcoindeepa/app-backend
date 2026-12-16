@@ -96,6 +96,9 @@ export class UserController {
     const currentUser = await this.userService.getUserOrThrow(user.id);
     // Internal (a retired member can't sign in anyway)
     const profile: Partial<User> = { ...currentUser };
+    // The name they go by on CeyPass, read live; our copy while it can't be
+    const ceypassName = await this.memberContact.nameFor(currentUser);
+    if (ceypassName) Object.assign(profile, ceypassName);
     if (this.ceypassKyc.isEnabled()) {
       // KYC is CeyPass's: same fields, read live (never the stored copies).
       // The profile loads even while CeyPass can't be read (the app needs

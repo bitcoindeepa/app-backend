@@ -135,7 +135,8 @@ describe('Web "Link your Telegram wallet": wrong CeyPass account hint (e2e)', ()
         answer = signIns.shift();
       } else if (url.startsWith(`${CEYPASS}/v1/user?link_id=`)) {
         const link = decodeURIComponent(url.split('link_id=')[1]);
-        userReads.push(link);
+        // The web member's own name (/user/me) isn't the hint's read
+        if (link !== WEB_LINK) userReads.push(link);
         answer = users[link];
       }
       if (!answer) throw new Error(`No CeyPass answer for ${url}`);
