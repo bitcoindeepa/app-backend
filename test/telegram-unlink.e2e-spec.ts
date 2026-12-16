@@ -189,6 +189,7 @@ describe('Telegram account removed from CeyPass (e2e)', () => {
     expect(after.ceypass).toEqual({
       status: 'connect_required',
       reconnect: true,
+      reason: 'telegram_removed',
     });
     expect(await stateOf(USER)).toBe('unlinked');
     // The wallet stays theirs

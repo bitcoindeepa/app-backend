@@ -63,6 +63,7 @@ import { PasskeyService } from '../passkey/passkey.service';
 import { PasskeyUnlockedGuard } from './passkey-unlocked.guard';
 import {
   CeyPassMiniAppService,
+  ceypassConnectedDm,
   type CeyPassMiniAppResult,
   type CeyPassTelegramSignIn,
 } from './ceypass-miniapp.service';
@@ -87,6 +88,7 @@ import {
   withQueryParam,
 } from './ceypass-oidc.service';
 import { accountIdOf, isMemberId, telegramIdOfMember } from '../user/member-id';
+import { TelegramUnlinkService } from './telegram-unlink.service';
 
 interface TelegramUser {
   id: number;
@@ -108,6 +110,8 @@ interface MiniAppConnectTicket {
   codeVerifier?: string;
   /** "Use a different CeyPass account": CeyPass asks who signs in */
   switchAccount?: boolean;
+  /** This launch's Telegram account (checked on CeyPass once connected) */
+  telegramId?: string;
 }
 
 const MINIAPP_CONNECT_TICKET_TTL_SECONDS = 120;
@@ -178,6 +182,7 @@ export class AuthController {
     private readonly ceypassImport: CeyPassImportService,
     private readonly telegramLinkHint: TelegramLinkHintService,
     private readonly memberWallets: MemberWalletService,
+    private readonly telegramUnlink: TelegramUnlinkService,
   ) {}
 
   // ---- Web: Log In with Telegram (removed) ----
@@ -321,6 +326,10 @@ export class AuthController {
             : safeReturnTo(body.return_to),
         codeVerifier: await this.telegramLinkTicket(body.init_data),
         switchAccount: body.switch_account === true,
+        // Checked just above (assertSameMiniAppUser)
+        telegramId: this.verifiedMiniAppUser(
+          body.init_data ?? '',
+        ).id.toString(),
       };
       await this.redis.set(ticketKey(ticket), pending, {
         ttl: MINIAPP_CONNECT_TICKET_TTL_SECONDS,
@@ -377,6 +386,7 @@ export class AuthController {
         returnTo: pending.returnTo,
         linkUserId: pending.userId,
         linkSessionId: pending.sessionId,
+        linkTelegramId: pending.telegramId ?? null,
         codeVerifier: pending.codeVerifier,
         forceConsent: !!pending.codeVerifier,
         switchAccount: pending.switchAccount === true,
@@ -501,6 +511,12 @@ export class AuthController {
             throw new CeyPassConnectError('passkey_required', login.returnTo);
           }
         }
+        // Already connected to this CeyPass account (e.g. adding Telegram
+        // back): no new way in, so no "CeyPass was connected" message
+        const before = await this.userService.getUserOrThrow(login.linkUserId);
+        const alreadyLinked =
+          before.ceypass_link_id === linkId &&
+          before.ceypass_state !== 'needs_reconnect';
         let result:
           | 'connected'
           | 'in_use'
@@ -548,10 +564,9 @@ export class AuthController {
         await this.adoptCeyPassName(memberId, login.claims.name);
         // Push what we verified for this member to CeyPass (never blocks)
         void this.ceypassImport.push(memberId);
-        void this.telegramLogger.notifyUser(
-          memberId,
-          "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.",
-        );
+        if (!alreadyLinked || memberId !== login.linkUserId) {
+          void this.telegramLogger.notifyUser(memberId, ceypassConnectedDm());
+        }
         if (memberId !== login.linkUserId && !login.linkSessionId) {
           // This browser's member was retired into the web member: carry on
           // signed in as them (the Mini App re-exchanges its initData on the
@@ -565,6 +580,26 @@ export class AuthController {
             session.token,
             cookieOptions(SESSION_POLICY.web.absoluteMs),
           );
+        }
+        // Connected, but their gate (this launch's Telegram account removed
+        // from their CeyPass) stays while it isn't added back: unticked
+        // "Link Telegram" on CeyPass's page. Say so, not "connected".
+        if (
+          login.linkTelegramId &&
+          (await this.telegramUnlink
+            .afterConnect(memberId, linkId, login.linkTelegramId)
+            .catch((err: unknown) => {
+              this.logger.warn(
+                `CeyPass Telegram check after connect failed: ${errorMessage(err)}`,
+              );
+              return 'unknown' as const;
+            })) === 'not_linked'
+        ) {
+          res.redirect(
+            HttpStatus.FOUND,
+            `${appUrl()}${withQueryParam(login.returnTo, 'ceypass_error', 'telegram_not_linked')}`,
+          );
+          return;
         }
         res.redirect(
           HttpStatus.FOUND,

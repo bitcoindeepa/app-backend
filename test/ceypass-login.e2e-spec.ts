@@ -302,7 +302,7 @@ describe('Sign in with CeyPass (e2e)', () => {
     // The member hears about it
     expect(notifyUser).toHaveBeenCalledWith(
       USER,
-      expect.stringContaining('CeyPass was connected'),
+      expect.stringContaining('CeyPass</a> was connected'),
     );
 
     // That CeyPass account can't be connected to anyone else
@@ -497,7 +497,7 @@ describe('Sign in with CeyPass (e2e)', () => {
     ).toBe(LINK);
     expect(notifyUser).toHaveBeenCalledWith(
       USER,
-      expect.stringContaining('CeyPass was connected'),
+      expect.stringContaining('CeyPass</a> was connected'),
     );
   });
 
@@ -779,6 +779,101 @@ describe('Sign in with CeyPass (e2e)', () => {
       .expect(302);
     expect(brokenBack.headers.location).toBe(
       `${DONE}?ceypass_error=exchange_failed`,
+    );
+  });
+
+  it('a connect from the "Telegram removed" gate that leaves Telegram off their CeyPass says so', async () => {
+    process.env.CEYPASS_API_KEY =
+      'ak_live_0123456789abcdef.sk_live_test-secret';
+    await ctx
+      .knex('user')
+      .where({ id: USER })
+      .update({ ceypass_link_id: LINK });
+    await ctx.knex('member_wallet').insert({
+      user_id: USER,
+      kind: 'telegram',
+      telegram_id: USER,
+      ceypass_telegram: 'unlinked',
+    });
+    const token = ctx.tokenFor(USER);
+    const DONE = `${APP}/ceypass-connected`;
+    /** CeyPass, whose list of their Telegram accounts is `listed` */
+    const ceypassListing = (listed: string[]) =>
+      jest.spyOn(global, 'fetch').mockImplementation(async (input) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const json = (body: unknown, status = 200) =>
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        if (url === `${ISSUER}/jwks`) return json(jwks);
+        if (url === `${ISSUER}/oauth2/token`) {
+          return json({ id_token: await idToken(), token_type: 'Bearer' });
+        }
+        if (url.startsWith(`${CEYPASS}/v1/auth/telegram/ticket`)) {
+          return json(
+            { error: { code: 'identity_in_use', message: 'x' } },
+            409,
+          );
+        }
+        if (url.startsWith(`${CEYPASS}/v1/user?`)) {
+          return json({
+            link_id: LINK,
+            email: null,
+            name: null,
+            telegram: listed.map((id) => ({ id, username: null })),
+          });
+        }
+        return json({ error: 'unexpected' }, 404);
+      });
+    const connect = async () => {
+      const link = new URL(
+        (
+          await http()
+            .post('/auth/ceypass/connect')
+            .set('Authorization', `Bearer ${token}`)
+            .send({ init_data: signedInitData(), in_browser: true })
+            .expect(200)
+        ).body.url,
+      );
+      const start = await http()
+        .get(link.pathname + link.search)
+        .expect(302);
+      return http()
+        .get('/auth/ceypass/callback')
+        .query({
+          code: 'the-code',
+          state: new URL(start.headers.location).searchParams.get('state'),
+        })
+        .set('Cookie', cookieFrom(start, 'ceypass_attempt')!)
+        .expect(302);
+    };
+    const stateOf = async (): Promise<string | null> =>
+      (
+        (await ctx
+          .knex('member_wallet')
+          .where({ telegram_id: USER })
+          .first()) as { ceypass_telegram: string | null }
+      ).ceypass_telegram;
+
+    // "Link Telegram" unticked: connected, but the gate stays: say so
+    const unticked = ceypassListing([]);
+    expect((await connect()).headers.location).toBe(
+      `${DONE}?ceypass_error=telegram_not_linked`,
+    );
+    expect(await stateOf()).toBe('unlinked');
+
+    // Ticked: back in at once (no wait for user.updated)
+    unticked.mockRestore();
+    ceypassListing([USER]);
+    expect((await connect()).headers.location).toBe(
+      `${DONE}?ceypass=connected`,
+    );
+    expect(await stateOf()).toBe('linked');
+    // Connected to that CeyPass account all along: no "CeyPass was connected"
+    expect(notifyUser).not.toHaveBeenCalledWith(
+      USER,
+      expect.stringContaining('CeyPass</a> was connected'),
     );
   });
 

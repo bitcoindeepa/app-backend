@@ -78,6 +78,11 @@ export class CeyPassConnectError extends LoginError {
   }
 }
 
+/** CeyPass's origin (CEYPASS_URL, default https://pass.ceylon.cash) */
+export function ceypassOrigin(): string {
+  return (process.env.CEYPASS_URL || DEFAULT_CEYPASS_URL).replace(/\/$/, '');
+}
+
 /** `path` with one query parameter set (a same-app path from safeReturnTo) */
 export function withQueryParam(
   path: string,
@@ -102,6 +107,8 @@ export interface CeyPassLoginResult {
   linkUserId: string | null;
   /** Set when that connect started in the Mini App: its session (no cookie to check) */
   linkSessionId: string | null;
+  /** That Mini App launch's Telegram account (null on the web) */
+  linkTelegramId: string | null;
 }
 
 /** A sign-in in progress, kept only in the browser's attempt cookie */
@@ -112,6 +119,8 @@ interface Attempt {
   linkUserId: string | null;
   /** The Mini App session a connect started from (null on the web) */
   linkSessionId?: string | null;
+  /** That launch's Telegram account (null on the web) */
+  linkTelegramId?: string | null;
   /** ms since the epoch */
   expiresAt: number;
 }
@@ -200,7 +209,10 @@ export class CeyPassOidcService {
         typeof value.returnTo !== 'string' ||
         typeof value.expiresAt !== 'number' ||
         (value.linkUserId !== null && typeof value.linkUserId !== 'string') ||
-        (value.linkSessionId != null && typeof value.linkSessionId !== 'string')
+        (value.linkSessionId != null &&
+          typeof value.linkSessionId !== 'string') ||
+        (value.linkTelegramId != null &&
+          typeof value.linkTelegramId !== 'string')
       ) {
         return null;
       }
@@ -217,7 +229,7 @@ export class CeyPassOidcService {
 
   /** CeyPass's origin (CEYPASS_URL, default https://pass.ceylon.cash) */
   baseUrl(): string {
-    return (process.env.CEYPASS_URL || DEFAULT_CEYPASS_URL).replace(/\/$/, '');
+    return ceypassOrigin();
   }
 
   /** `<CEYPASS_URL>/api/auth`, the `iss` of its tokens */
@@ -254,6 +266,7 @@ export class CeyPassOidcService {
     returnTo: unknown;
     linkUserId?: string | null;
     linkSessionId?: string | null;
+    linkTelegramId?: string | null;
     codeVerifier?: string;
     forceConsent?: boolean;
     switchAccount?: boolean;
@@ -269,6 +282,7 @@ export class CeyPassOidcService {
       returnTo: safeReturnTo(params.returnTo),
       linkUserId: params.linkUserId ?? null,
       linkSessionId: params.linkSessionId ?? null,
+      linkTelegramId: params.linkTelegramId ?? null,
       expiresAt: Date.now() + LOGIN_ATTEMPT_TTL_MS,
     });
 
@@ -342,6 +356,7 @@ export class CeyPassOidcService {
       returnTo: attempt.returnTo,
       linkUserId: attempt.linkUserId,
       linkSessionId: attempt.linkSessionId ?? null,
+      linkTelegramId: attempt.linkTelegramId ?? null,
     };
   }
 
