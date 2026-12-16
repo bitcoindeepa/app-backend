@@ -118,7 +118,7 @@ export class TelegramUnlinkService implements OnModuleInit {
       // E.g. 403 second_factor_required (an account with a passkey or an
       // authenticator app answers no initData sign-in): their own list
       // (read by link ID) still says whether it is theirs
-      if (await this.listedOn(linkId, telegramId)) {
+      if ((await this.listedOn(linkId, telegramId)) === true) {
         if (wallet.ceypass_telegram !== 'linked') {
           await this.set(wallet.id, 'linked');
         }
@@ -143,14 +143,43 @@ export class TelegramUnlinkService implements OnModuleInit {
   }
 
   /**
-   * Whether the member's CeyPass list (scope `telegram`) has this Telegram
-   * account. False when it can't be told (no scope, CeyPass not answering):
-   * never a reason to gate on its own.
+   * After a Mini App connect (`telegramId`: that launch's account): linked
+   * when their CeyPass now lists it (no need to wait for user.updated);
+   * not_linked when it doesn't and its wallet is gated (unlinked), i.e. they
+   * unticked "Link Telegram" on CeyPass's page and the gate stays; n/a for a
+   * wallet that isn't theirs or was never gated.
    */
-  private async listedOn(linkId: string, telegramId: string): Promise<boolean> {
+  async afterConnect(
+    userId: string,
+    linkId: string,
+    telegramId: string,
+  ): Promise<'linked' | 'not_linked' | 'n/a'> {
+    const wallet = await this.wallets.telegramWallet(telegramId);
+    if (!wallet || wallet.user_id !== userId) return 'n/a';
+    const listed = await this.listedOn(linkId, telegramId);
+    if (listed === true) {
+      if (wallet.ceypass_telegram !== 'linked') {
+        await this.set(wallet.id, 'linked');
+      }
+      return 'linked';
+    }
+    // Can't tell (CeyPass not answering, no scope): say nothing
+    return listed === false && wallet.ceypass_telegram === 'unlinked'
+      ? 'not_linked'
+      : 'n/a';
+  }
+
+  /**
+   * Whether the member's CeyPass list (scope `telegram`) has this Telegram
+   * account; null when it can't be told (no scope, CeyPass not answering)
+   */
+  private async listedOn(
+    linkId: string,
+    telegramId: string,
+  ): Promise<boolean | null> {
     try {
       const { telegram } = await this.api.getUser(linkId);
-      return telegram?.some((t) => t.id === telegramId) ?? false;
+      return telegram ? telegram.some((t) => t.id === telegramId) : null;
     } catch (error) {
       this.logger.warn(
         `CeyPass Telegram list read failed: ${
@@ -159,7 +188,7 @@ export class TelegramUnlinkService implements OnModuleInit {
             : errorMessage(error)
         }`,
       );
-      return false;
+      return null;
     }
   }
 

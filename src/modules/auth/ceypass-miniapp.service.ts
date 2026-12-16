@@ -5,7 +5,7 @@ import {
   CeyPassApiService,
   type CeyPassSignIn,
 } from '../ceypass/ceypass-api.service';
-import { ceypassScopes } from './ceypass-oidc.service';
+import { ceypassOrigin, ceypassScopes } from './ceypass-oidc.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 import { CeyPassImportService } from '../ceypass/ceypass-import.service';
@@ -23,7 +23,8 @@ export const CAN_SWITCH_BALANCE_TIMEOUT_MS = 2000;
  * - connect_required: not linked, or CeyPass needs them to allow more: the app
  *   sends them to CeyPass (Connect CeyPass). `reconnect`: they were linked,
  *   but stopped sharing with us or deleted that CeyPass account
- *   (needs_reconnect): "Connect CeyPass again"
+ *   (needs_reconnect): "Connect CeyPass again"; `reason: telegram_removed`:
+ *   this Telegram account was removed from their CeyPass (TelegramUnlinkService)
  * - on_hold: CeyPass suspended their account (every route but the gate's few
  *   answers 403 `account_on_hold`)
  * - conflict: that CeyPass account is another member's, or this member has another,
@@ -33,7 +34,12 @@ export const CAN_SWITCH_BALANCE_TIMEOUT_MS = 2000;
  */
 export type CeyPassMiniAppState =
   | { status: 'off' | 'connected' | 'unavailable' | 'on_hold' }
-  | { status: 'connect_required'; reconnect?: true }
+  | {
+      status: 'connect_required';
+      reconnect?: true;
+      /** This launch's Telegram account was removed from their CeyPass */
+      reason?: 'telegram_removed';
+    }
   | CeyPassConflict;
 
 /**
@@ -87,8 +93,14 @@ export type CeyPassMiniAppResult = CeyPassMiniAppState & {
 const ATTACHED_DM =
   "A Telegram account linked to your CeyPass account was added to Bitcoin Deepa as another wallet. If this wasn't you, contact support.";
 
-const CONNECTED_DM =
-  "CeyPass was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, disconnect it in Settings and contact support.";
+/**
+ * Sent when CeyPass is connected (a member can't disconnect it: the backend
+ * answers 409 ceypass_required). HTML: "CeyPass" links to its profile page,
+ * where they see their account.
+ */
+export function ceypassConnectedDm(): string {
+  return `<a href="${ceypassOrigin()}/profile">CeyPass</a> was connected to your Bitcoin Deepa account, so it can now sign you in. If this wasn't you, contact support in this chat right away.`;
+}
 
 /**
  * At Mini App launch, links members CeyPass already knows by their Telegram
@@ -195,7 +207,11 @@ export class CeyPassMiniAppService {
             })
         : 'linked';
       if (telegram === 'unlinked') {
-        return { status: 'connect_required', reconnect: true };
+        return {
+          status: 'connect_required',
+          reconnect: true,
+          reason: 'telegram_removed',
+        };
       }
       if (telegram === 'other_account') {
         return { status: 'conflict', code: 'ceypass_other_account' };
@@ -243,7 +259,7 @@ export class CeyPassMiniAppService {
     if (linked === 'connected') {
       this.logger.log(`CeyPass linked to user ${userId} at Mini App launch`);
       // Like a connect: every new way to sign in is told to the member
-      void this.telegramLogger.notifyUser(userId, CONNECTED_DM);
+      void this.telegramLogger.notifyUser(userId, ceypassConnectedDm());
       // Push what we verified for this member to CeyPass (never blocks)
       void this.ceypassImport.push(userId);
       return { status: 'connected' };
@@ -254,7 +270,10 @@ export class CeyPassMiniAppService {
         switched.kind === 'kept_telegram' ||
         switched.kind === 'moved_to_web'
       ) {
-        void this.telegramLogger.notifyUser(switched.memberId, CONNECTED_DM);
+        void this.telegramLogger.notifyUser(
+          switched.memberId,
+          ceypassConnectedDm(),
+        );
         void this.ceypassImport.push(switched.memberId);
         return switched.kind === 'moved_to_web'
           ? { status: 'connected', switchedTo: switched.memberId }

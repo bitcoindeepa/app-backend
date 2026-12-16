@@ -176,7 +176,14 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
     // Told, like a connect: a new way to sign in
     expect(notify).toHaveBeenCalledWith(
       USER,
-      expect.stringContaining('CeyPass was connected'),
+      expect.stringContaining(
+        `<a href="${process.env.CEYPASS_URL}/profile">CeyPass</a> was connected`,
+      ),
+    );
+    // Nothing in the app disconnects it (409 ceypass_required)
+    expect(notify).not.toHaveBeenCalledWith(
+      USER,
+      expect.stringContaining('Settings'),
     );
 
     // Linked: later launches only check it still has this Telegram
