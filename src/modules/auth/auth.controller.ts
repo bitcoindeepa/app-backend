@@ -461,6 +461,9 @@ export class AuthController {
     if (error && error !== 'access_denied') {
       await this.alertCeyPassOAuthError(error, errorDescription);
     }
+    // A connect goes back to where it started, whatever goes wrong after
+    // CeyPass answered (e.g. the database down): not to the sign-in screen
+    let connectReturnTo: string | undefined;
     try {
       await this.rateLimiter.hit('callback', clientIp(req));
       const login = await this.ceypass.callback({
@@ -472,6 +475,7 @@ export class AuthController {
       const linkId = login.claims.link_id;
 
       if (login.linkUserId) {
+        connectReturnTo = login.returnTo;
         if (login.linkSessionId) {
           // From the Mini App: its session must still be live (no cookie here)
           const live = await this.sessions.isLive(
@@ -601,6 +605,14 @@ export class AuthController {
       this.logger.log(`CeyPass web login for user ${member.id}`);
       res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
     } catch (err) {
+      if (connectReturnTo !== undefined && !(err instanceof LoginError)) {
+        this.logger.error(`CeyPass connect failed: ${errorMessage(err)}`);
+        this.loginFailed(
+          res,
+          new CeyPassConnectError('exchange_failed', connectReturnTo),
+        );
+        return;
+      }
       this.loginFailed(res, err);
     }
   }

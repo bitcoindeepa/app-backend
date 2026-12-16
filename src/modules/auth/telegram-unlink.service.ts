@@ -39,7 +39,8 @@ export type LaunchTelegramState = 'linked' | 'unlinked' | 'other_account';
  *   granted scope `telegram`, i.e. signed in on the web): the whole list
  * - every Mini App launch of a linked member, at most every 10 min per
  *   Telegram account (always while unlinked): CeyPass's answer to its
- *   initData (`POST /v1/auth/telegram`)
+ *   initData (`POST /v1/auth/telegram`), or, when that has no answer (an
+ *   account with a second factor gets 403), the member's own list
  * A Mini App "Connect CeyPass again" ends back in the app, which runs its
  * login again: the launch check (always while unlinked) clears it.
  */
@@ -113,7 +114,18 @@ export class TelegramUnlinkService implements OnModuleInit {
       knownLinkId !== undefined
         ? { linkId: knownLinkId }
         : await this.askCeyPass(initData);
-    if (now === 'unavailable') return unlinked ? 'unlinked' : 'linked';
+    if (now === 'unavailable') {
+      // E.g. 403 second_factor_required (an account with a passkey or an
+      // authenticator app answers no initData sign-in): their own list
+      // (read by link ID) still says whether it is theirs
+      if (await this.listedOn(linkId, telegramId)) {
+        if (wallet.ceypass_telegram !== 'linked') {
+          await this.set(wallet.id, 'linked');
+        }
+        return 'linked';
+      }
+      return unlinked ? 'unlinked' : 'linked';
+    }
     if (now.linkId === linkId) {
       if (wallet.ceypass_telegram !== 'linked') {
         await this.set(wallet.id, 'linked');
@@ -128,6 +140,27 @@ export class TelegramUnlinkService implements OnModuleInit {
     }
     if (wallet.ceypass_telegram === null) return 'linked';
     return now.linkId ? 'other_account' : 'unlinked';
+  }
+
+  /**
+   * Whether the member's CeyPass list (scope `telegram`) has this Telegram
+   * account. False when it can't be told (no scope, CeyPass not answering):
+   * never a reason to gate on its own.
+   */
+  private async listedOn(linkId: string, telegramId: string): Promise<boolean> {
+    try {
+      const { telegram } = await this.api.getUser(linkId);
+      return telegram?.some((t) => t.id === telegramId) ?? false;
+    } catch (error) {
+      this.logger.warn(
+        `CeyPass Telegram list read failed: ${
+          error instanceof CeyPassApiError
+            ? `${error.status} ${error.code}`
+            : errorMessage(error)
+        }`,
+      );
+      return false;
+    }
   }
 
   /** The CeyPass account this Telegram account is on (none: not on any) */

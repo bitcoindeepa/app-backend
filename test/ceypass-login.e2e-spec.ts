@@ -18,6 +18,7 @@ import {
   CeyPassApiService,
 } from '../src/modules/ceypass/ceypass-api.service';
 import { CeyPassImportService } from '../src/modules/ceypass/ceypass-import.service';
+import { SessionService } from '../src/modules/auth/session.service';
 
 type Jose = typeof import('jose');
 
@@ -755,6 +756,30 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(
       (await ctx.knex('user').where({ id: USER }).first()).ceypass_link_id,
     ).toBeNull();
+
+    // Anything else going wrong after CeyPass answered (the database down):
+    // that page too, not the sign-in screen
+    await resetData(ctx);
+    token = ctx.tokenFor(USER);
+    const broken = await connectLink();
+    const brokenStart = await http()
+      .get(broken.pathname + broken.search)
+      .expect(302);
+    jest
+      .spyOn(ctx.app.get(SessionService), 'isLive')
+      .mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
+    mockCeyPass(idToken());
+    const brokenBack = await http()
+      .get('/auth/ceypass/callback')
+      .query({
+        code: 'the-code',
+        state: new URL(brokenStart.headers.location).searchParams.get('state'),
+      })
+      .set('Cookie', cookieFrom(brokenStart, 'ceypass_attempt')!)
+      .expect(302);
+    expect(brokenBack.headers.location).toBe(
+      `${DONE}?ceypass_error=exchange_failed`,
+    );
   });
 
   it("refuses a Mini App connect without this member's fresh initData", async () => {
