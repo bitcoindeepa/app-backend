@@ -194,7 +194,9 @@ describe('Web "Link your Telegram wallet": wrong CeyPass account hint (e2e)', ()
       email_hint: 'r•••@gmail.com',
     });
     expect(JSON.stringify(hint)).not.toContain('ruwan@');
-    expect(userReads).toEqual([TG_LINK]);
+    // Only that member's account is read (the launch's Telegram check reads
+    // it too when CeyPass's sign-in can't answer), never the bystander's
+    expect([...new Set(userReads)]).toEqual([TG_LINK]);
     // Never stored: the email isn't in Redis or the database
     const stored = await ctx.knex('user').where({ id: web.id }).first();
     expect(JSON.stringify(stored)).not.toContain('gmail');
