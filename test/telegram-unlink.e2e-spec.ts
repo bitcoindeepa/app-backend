@@ -245,6 +245,67 @@ describe('Telegram account removed from CeyPass (e2e)', () => {
     expect(await stateOf(USER)).toBe('unlinked');
   });
 
+  it('an account with a second factor (no initData answer): their own list decides', async () => {
+    const secondFactor = () =>
+      answer('POST /v1/auth/telegram', {
+        status: 403,
+        body: {
+          error: 'second_factor_required',
+          message: 'Sign in with your passkey or authenticator app',
+        },
+      });
+    const list = (...ids: string[]) =>
+      answer('GET /v1/user', {
+        body: {
+          link_id: LINK,
+          email: null,
+          name: null,
+          telegram: ids.map((id) => ({ id, username: null })),
+        },
+      });
+    await ctx
+      .knex('member_wallet')
+      .where({ telegram_id: USER })
+      .update({ ceypass_telegram: 'unlinked' });
+
+    // Still not on their CeyPass: still gated
+    secondFactor();
+    secondFactor();
+    list(OTHER_USER);
+    expect((await launch()).ceypass).toMatchObject({ reconnect: true });
+    expect(await stateOf(USER)).toBe('unlinked');
+
+    // Added back (its user.updated lost): let in
+    secondFactor();
+    secondFactor();
+    list(USER);
+    const res = await launch();
+    expect(res.ceypass).toEqual({ status: 'connected' });
+    expect(await stateOf(USER)).toBe('linked');
+    await gated(res.token).expect(200);
+  });
+
+  it('a second factor confirms a never-confirmed wallet from their list', async () => {
+    answer('POST /v1/auth/telegram', {
+      status: 403,
+      body: { error: 'second_factor_required', message: 'x' },
+    });
+    answer('POST /v1/auth/telegram', {
+      status: 403,
+      body: { error: 'second_factor_required', message: 'x' },
+    });
+    answer('GET /v1/user', {
+      body: {
+        link_id: LINK,
+        email: null,
+        name: null,
+        telegram: [{ id: USER, username: null }],
+      },
+    });
+    expect((await launch()).ceypass).toEqual({ status: 'connected' });
+    expect(await stateOf(USER)).toBe('linked');
+  });
+
   describe('user.updated (members who granted scope telegram)', () => {
     beforeEach(async () => {
       // OTHER_USER's Telegram account is another wallet of USER
