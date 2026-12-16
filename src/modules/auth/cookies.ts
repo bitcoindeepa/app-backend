@@ -28,6 +28,10 @@ export const attemptCookieName = (): string =>
 export const ceypassAttemptCookieName = (): string =>
   isProduction() ? '__Host-ceypass_attempt' : 'ceypass_attempt';
 
+/** Signed tags of the members who signed in on this browser (KnownBrowserService) */
+export const browserCookieName = (): string =>
+  isProduction() ? '__Host-bd_browser' : 'bd_browser';
+
 /** HttpOnly, Path=/, never a Domain; Lax (None in cross-site dev); Secure in production */
 export const cookieOptions = (maxAgeMs?: number): CookieOptions => ({
   httpOnly: true,

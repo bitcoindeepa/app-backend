@@ -1,3 +1,4 @@
+import { KnownBrowserService } from './known-browser.service';
 import {
   Body,
   ConflictException,
@@ -175,6 +176,7 @@ export class AuthController {
     private readonly passkeys: PasskeyService,
     private readonly ceypass: CeyPassOidcService,
     private readonly telegramLogger: TelegramLoggerService,
+    private readonly knownBrowsers: KnownBrowserService,
     private readonly ceypassMiniApp: CeyPassMiniAppService,
     private readonly redis: RedisService,
     private readonly ceypassApi: CeyPassApiService,
@@ -638,6 +640,12 @@ export class AuthController {
         cookieOptions(SESSION_POLICY.web.absoluteMs),
       );
       this.logger.log(`CeyPass web login for user ${member.id}`);
+      await this.knownBrowsers.afterWebSignIn(
+        req,
+        res,
+        member.id,
+        session.sessionId,
+      );
       res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
     } catch (err) {
       if (connectReturnTo !== undefined && !(err instanceof LoginError)) {
@@ -694,6 +702,12 @@ export class AuthController {
       cookieOptions(SESSION_POLICY.web.absoluteMs),
     );
     this.logger.log(`Passkey web login for user ${memberId}`);
+    await this.knownBrowsers.afterWebSignIn(
+      req,
+      res,
+      memberId,
+      session.sessionId,
+    );
     // `telegram_id` is the member id under its old name (the app reads it)
     return { user: { telegram_id: memberId } };
   }

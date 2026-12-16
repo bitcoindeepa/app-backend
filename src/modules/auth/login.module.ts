@@ -1,3 +1,4 @@
+import { KnownBrowserService } from './known-browser.service';
 import { Module } from '@nestjs/common';
 import { AuthModule } from './auth.module';
 import { AuthController } from './auth.controller';
@@ -36,6 +37,7 @@ import { TelegramUnlinkService } from './telegram-unlink.service';
     TelegramUnlinkService,
     AuthRateLimiter,
     SessionCleanupService,
+    KnownBrowserService,
   ],
 })
 export class LoginModule {}
