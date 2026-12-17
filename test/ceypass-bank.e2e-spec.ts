@@ -597,8 +597,8 @@ describe('Bank accounts through CeyPass (e2e)', () => {
         a.payout,
       ]),
     ).toEqual([
-      ['bac_2', '4321', false, false],
-      ['bac_1', '7890', true, true],
+      ['bac_2', '••••4321', false, false],
+      ['bac_1', '••••7890', true, true],
     ]);
     // Read only: one list call, no payout detail, no CeyPay, no row touched
     expect(calls.map((c) => `${c.method} ${c.path.split('?')[0]}`)).toEqual([

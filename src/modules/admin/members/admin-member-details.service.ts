@@ -1,6 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { errorMessage } from '../../../common/error-message';
-import { maskAccountNumber } from '../../bank-account/bank-account.service';
 import {
   CeyPassApiService,
   type CeyPassBankAccount,
@@ -25,7 +24,7 @@ export interface AdminMemberBankAccount {
   /** CeyPass account id, or our row id for an account kept here */
   id: string;
   bankName: string;
-  /** Last 4 digits only */
+  /** Last 4 digits only, as ••••1234 */
   accountNumber: string;
   holderName: string;
   status: string;
@@ -68,7 +67,12 @@ interface StoredBankRow {
   status: string;
   rejection_reason: string | null;
   ceypass_bank_account_id: string | null;
+  ceypay_user_bank_id: string | null;
 }
+
+/** ••••1234, whatever the source (a full number here, a masked one from CeyPass) */
+const lastFour = (number: string) =>
+  `••••${number.replace(/\D/g, '').slice(-4)}`;
 
 /**
  * One member's wallets and bank accounts, for the admin details sheet. Read
@@ -118,13 +122,17 @@ export class AdminMemberDetailsService {
         .orderBy('created_at', 'desc')
         .select<
           StoredBankRow[]
-        >('id', 'bank_name', 'account_number', 'account_name', 'status', 'rejection_reason', 'ceypass_bank_account_id'),
+        >('id', 'bank_name', 'account_number', 'account_name', 'status', 'rejection_reason', 'ceypass_bank_account_id', 'ceypay_user_bank_id'),
     ]);
     // Sells pay out to the active verified row: for a connected member the one
-    // pointing at their chosen CeyPass account (payout picker)
+    // pointing at their chosen CeyPass account and registered with CeyPay
+    // (as the payout picker's ensureChosen reads it)
     const payoutRow =
       stored.find(
-        (row) => row.status === 'VERIFIED' && row.ceypass_bank_account_id,
+        (row) =>
+          row.status === 'VERIFIED' &&
+          row.ceypass_bank_account_id &&
+          row.ceypay_user_bank_id,
       ) ??
       (member.ceypass_link_id
         ? undefined
@@ -153,7 +161,7 @@ export class AdminMemberDetailsService {
       bankAccounts = stored.map((row) => ({
         id: row.id,
         bankName: row.bank_name,
-        accountNumber: maskAccountNumber(row.account_number),
+        accountNumber: lastFour(row.account_number),
         holderName: row.account_name,
         status: row.status,
         rejectionReason: row.rejection_reason,
@@ -185,9 +193,7 @@ const fromCeyPass = (
 ): AdminMemberBankAccount => ({
   id: account.id,
   bankName: account.bankName,
-  accountNumber: maskAccountNumber(
-    account.accountNumberMasked.replace(/\D/g, '').slice(-4),
-  ),
+  accountNumber: lastFour(account.accountNumberMasked),
   holderName: account.holderName,
   status: account.status,
   rejectionReason: account.rejectionReason,

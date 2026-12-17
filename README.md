@@ -371,6 +371,7 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 - `GET /admin/analytics/summary`, `GET /admin/analytics/daily?days=7|30|90`, `GET /admin/analytics/breakdowns?days=`,
   `GET /admin/analytics/price`, `GET /admin/analytics/buyers-vs-price?period=&oneTimeOnly=` (settled buys over the
   BTC/LKR line) (`dashboard`)
+- `GET /admin/members/:id/details` (`member`): one member's wallets and bank accounts (live from CeyPass when connected), the payout account marked; read only, audited against the member.
 - `GET /admin/transactions`, `GET /admin/sells` (`transaction`), `GET /admin/members` (`member`): paged, filtered,
   searchable
 - `GET /admin/audit-log` (`log`)

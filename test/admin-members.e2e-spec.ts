@@ -263,7 +263,7 @@ describe('Admin members list (e2e)', () => {
     expect(body.bankSource).toBe('stored');
     expect(body.bankAccounts).toEqual([
       expect.objectContaining({
-        accountNumber: '••••••7890',
+        accountNumber: '••••7890',
         status: 'VERIFIED',
         isDefault: null,
         payout: true,
@@ -272,6 +272,17 @@ describe('Admin members list (e2e)', () => {
     ]);
     // The full number never leaves
     expect(JSON.stringify(body)).not.toContain('1234567890');
+    // Audited against the member: who looked at whose bank accounts (the
+    // entry is written after the answer, so wait for it)
+    let audit: { action: string; succeeded: boolean } | undefined;
+    for (let tries = 0; !audit && tries < 20; tries++) {
+      audit = await ctx
+        .knex('audit_log')
+        .where({ entity_type: 'user', entity_id: id })
+        .first<{ action: string; succeeded: boolean } | undefined>();
+      if (!audit) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(audit).toMatchObject({ action: 'READ', succeeded: true });
   });
 
   it('answers 404 for a member that does not exist', async () => {
