@@ -34,13 +34,16 @@ export interface AdminMemberBankAccount {
   isDefault: boolean | null;
   /** Sells pay out to this one */
   payout: boolean;
+  /** Came from CeyPass (a pointer kept here, or read live) */
+  fromCeyPass: boolean;
 }
 
 export interface AdminMemberDetails {
   wallets: AdminMemberWallet[];
   /**
    * Read live from CeyPass for a connected member, else the accounts kept
-   * here (added before CeyPass). null = CeyPass couldn't be read
+   * here: added before CeyPass, or the CeyPass ones last chosen while the
+   * link worked (`fromCeyPass`). null = CeyPass couldn't be read
    */
   bankAccounts: AdminMemberBankAccount[] | null;
   /** Where `bankAccounts` came from */
@@ -156,6 +159,7 @@ export class AdminMemberDetailsService {
         rejectionReason: row.rejection_reason,
         isDefault: null,
         payout: row.id === payoutRow?.id,
+        fromCeyPass: row.ceypass_bank_account_id !== null,
       }));
     }
 
@@ -188,5 +192,10 @@ const fromCeyPass = (
   status: account.status,
   rejectionReason: account.rejectionReason,
   isDefault: account.isDefault,
-  payout: account.id === payoutRow?.ceypass_bank_account_id,
+  // As the payout picker sees it: a chosen account CeyPass no longer has
+  // verified isn't paid to (the member's next read moves payouts off it)
+  payout:
+    account.status === 'VERIFIED' &&
+    account.id === payoutRow?.ceypass_bank_account_id,
+  fromCeyPass: true,
 });

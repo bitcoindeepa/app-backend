@@ -259,6 +259,7 @@ describe('Admin members list (e2e)', () => {
         status: 'VERIFIED',
         isDefault: null,
         payout: true,
+        fromCeyPass: false,
       }),
     ]);
     // The full number never leaves

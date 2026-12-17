@@ -606,6 +606,23 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     ]);
     expect(await rows()).toEqual(before);
 
+    // The chosen account rejected on CeyPass since: not marked as the payout one
+    answers['GET /v1/bank-account/list'] = [
+      list(
+        BAC_2(),
+        verified('bac_1', { is_default: true, status: 'REJECTED' }),
+      ),
+    ];
+    const rejected = await admin
+      .get(`/admin/members/${USER}/details`)
+      .expect(200);
+    expect(
+      (rejected.body.bankAccounts as { payout: boolean }[]).some(
+        (a) => a.payout,
+      ),
+    ).toBe(false);
+    expect(await rows()).toEqual(before);
+
     // CeyPass down: the accounts are unknown, not "none"
     answers['GET /v1/bank-account/list'] = [new Error('connect ECONNREFUSED')];
     const down = await admin.get(`/admin/members/${USER}/details`).expect(200);
