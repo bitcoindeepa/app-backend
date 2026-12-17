@@ -570,6 +570,48 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     await asUser(ctx, USER).get('/bank-accounts').expect(503);
   });
 
+  it("shows an admin the member's CeyPass accounts and the payout one, changing nothing", async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = [
+      list(BAC_2(), BAC_1()),
+      list(BAC_2(), BAC_1()),
+    ];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    await picker(); // the member's own read chooses bac_1 (the default)
+    const before = await rows();
+    calls = [];
+
+    answers['GET /v1/bank-account/list'] = [list(BAC_2(), BAC_1())];
+    const admin = asAdmin(ctx, await signInAdmin(ctx));
+    const { body } = await admin
+      .get(`/admin/members/${USER}/details`)
+      .expect(200);
+    expect(body.bankSource).toBe('ceypass');
+    expect(
+      (body.bankAccounts as Record<string, unknown>[]).map((a) => [
+        a.id,
+        a.accountNumber,
+        a.isDefault,
+        a.payout,
+      ]),
+    ).toEqual([
+      ['bac_2', '4321', false, false],
+      ['bac_1', '7890', true, true],
+    ]);
+    // Read only: one list call, no payout detail, no CeyPay, no row touched
+    expect(calls.map((c) => `${c.method} ${c.path.split('?')[0]}`)).toEqual([
+      'GET /v1/bank-account/list',
+    ]);
+    expect(await rows()).toEqual(before);
+
+    // CeyPass down: the accounts are unknown, not "none"
+    answers['GET /v1/bank-account/list'] = [new Error('connect ECONNREFUSED')];
+    const down = await admin.get(`/admin/members/${USER}/details`).expect(200);
+    expect(down.body.bankAccounts).toBeNull();
+  });
+
   it('is managed on CeyPass, not removed here', async () => {
     await link();
     answers['GET /v1/bank-account/list'] = [list(BAC_1())];
