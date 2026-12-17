@@ -46,6 +46,7 @@ import { AuthRateLimiter, AuthRateLimitedError } from './auth-rate-limiter';
 import {
   LOGIN_ATTEMPT_TTL_MS,
   LoginError,
+  NEW_MEMBER_PARAM,
   safeReturnTo,
 } from './login-redirect';
 import {
@@ -86,7 +87,6 @@ import {
   CeyPassOidcService,
   codeChallengeOf,
   newCodeVerifier,
-  NEW_MEMBER_PARAM,
   withQueryParam,
 } from './ceypass-oidc.service';
 import { accountIdOf, isMemberId, telegramIdOfMember } from '../user/member-id';
