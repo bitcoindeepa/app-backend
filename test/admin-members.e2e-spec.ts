@@ -14,6 +14,7 @@ interface Member {
   id: string;
   name: string;
   kycStatus: string;
+  ceypass: string;
   activePlan: string | null;
   totalPaidLkr: number;
   satoshis: number;
@@ -138,8 +139,27 @@ describe('Admin members list (e2e)', () => {
     });
   });
 
-  it('filters by KYC status and subscription', async () => {
-    expect((await ok('?kyc=APPROVED')).total).toBe(13); // USER + 12 odd Ms
+  it('filters by CeyPass status and subscription', async () => {
+    // M01 connected, M02 stopped sharing, M03 held by CeyPass; the rest never connected
+    const set = (n: number, link: string, state: string | null) =>
+      ctx
+        .knex('user')
+        .where({ id: String(200000000 + n) })
+        .update({ ceypass_link_id: link, ceypass_state: state });
+    await set(1, 'link-1', null);
+    await set(2, 'link-2', 'needs_reconnect');
+    await set(3, 'link-3', 'on_hold');
+    const ids = async (status: string) =>
+      (await ok(`?ceypass=${status}`)).items.map((m) => m.id);
+    expect(await ids('connected')).toEqual([String(200000001)]);
+    expect(await ids('needs_reconnect')).toEqual([String(200000002)]);
+    expect(await ids('on_hold')).toEqual([String(200000003)]);
+    expect((await ok('?ceypass=not_connected')).total).toBe(22); // USER, OTHER_USER + 20 Ms
+    const all = await ok('?pageSize=50');
+    const status = new Map(all.items.map((m) => [m.id, m.ceypass]));
+    expect(status.get(String(200000002))).toBe('needs_reconnect');
+    expect(status.get(USER)).toBe('not_connected');
+
     expect((await ok('?subscription=active')).items.map((m) => m.id)).toEqual([
       USER,
     ]);
@@ -193,7 +213,7 @@ describe('Admin members list (e2e)', () => {
   });
 
   it('rejects invalid parameters', async () => {
-    await list('?kyc=DONE').expect(400);
+    await list('?ceypass=gone').expect(400);
     await list('?subscription=yes').expect(400);
     await list('?pageSize=7').expect(400);
   });

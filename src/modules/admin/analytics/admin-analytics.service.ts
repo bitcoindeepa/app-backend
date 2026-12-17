@@ -6,7 +6,14 @@ import { KnexService } from '../../knex/knex.service';
 const TZ = 'Asia/Colombo';
 
 export interface AnalyticsSummary {
-  users: { total: number; kycApproved: number; newLast30Days: number };
+  users: {
+    total: number;
+    /** Stored (pre-CeyPass) KYC status: no longer updated. Use ceypassConnected */
+    kycApproved: number;
+    /** Linked to CeyPass and fine (not needs_reconnect / on_hold) */
+    ceypassConnected: number;
+    newLast30Days: number;
+  };
   subscriptions: { active: number; total: number };
   payments: {
     successful: number;
@@ -49,8 +56,13 @@ export interface DailyPoint {
 }
 
 export interface AnalyticsBreakdowns {
-  /** Every member, per KYC status */
+  /** Every member, per stored (pre-CeyPass) KYC status: no longer updated */
   kyc: { status: string; count: number }[];
+  /**
+   * Every member, per CeyPass status (connected, not_connected,
+   * needs_reconnect, on_hold: as on the members list)
+   */
+  ceypass: { status: string; count: number }[];
   /** Active subscriptions, per package */
   activePlans: {
     packageId: string | null;
@@ -92,6 +104,7 @@ export class AdminAnalyticsService {
       select
         (select count(*) from "user" where retired_at is null) as users_total,
         (select count(*) from "user" where retired_at is null and kyc_status = 'APPROVED') as users_kyc_approved,
+        (select count(*) from "user" where retired_at is null and ceypass_link_id is not null and ceypass_state is null) as users_ceypass_connected,
         (select count(*) from "user" where retired_at is null and created_at >= now() - interval '30 days') as users_new_30d,
         (select count(*) from subscription where is_active) as subs_active,
         (select count(*) from subscription) as subs_total,
@@ -129,6 +142,7 @@ export class AdminAnalyticsService {
       users: {
         total: num(r.users_total),
         kycApproved: num(r.users_kyc_approved),
+        ceypassConnected: num(r.users_ceypass_connected),
         newLast30Days: num(r.users_new_30d),
       },
       subscriptions: {
@@ -242,10 +256,21 @@ export class AdminAnalyticsService {
    */
   async breakdowns(days: number): Promise<AnalyticsBreakdowns> {
     const knex = this.knex;
-    const [kyc, plans, sells] = await Promise.all([
+    const [kyc, ceypass, plans, sells] = await Promise.all([
       knex('user')
         .whereNull('retired_at')
         .select(knex.raw("coalesce(kyc_status::text, 'NOT_STARTED') as status"))
+        .count('* as count')
+        .groupByRaw('1') as unknown as Promise<
+        { status: string; count: string }[]
+      >,
+      knex('user')
+        .whereNull('retired_at')
+        .select(
+          knex.raw(
+            `coalesce(ceypass_state::text, case when ceypass_link_id is null then 'not_connected' else 'connected' end) as status`,
+          ),
+        )
         .count('* as count')
         .groupByRaw('1') as unknown as Promise<
         { status: string; count: string }[]
@@ -283,6 +308,10 @@ export class AdminAnalyticsService {
 
     return {
       kyc: kyc.map((r) => ({
+        status: r.status,
+        count: num(r.count),
+      })),
+      ceypass: ceypass.map((r) => ({
         status: r.status,
         count: num(r.count),
       })),
