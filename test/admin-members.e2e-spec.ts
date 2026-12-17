@@ -149,12 +149,20 @@ describe('Admin members list (e2e)', () => {
     await set(1, 'link-1', null);
     await set(2, 'link-2', 'needs_reconnect');
     await set(3, 'link-3', 'on_hold');
+    // Held, then disconnected: still on hold, not "not connected"
+    await ctx
+      .knex('user')
+      .where({ id: String(200000004) })
+      .update({ ceypass_link_id: null, ceypass_state: 'on_hold' });
     const ids = async (status: string) =>
       (await ok(`?ceypass=${status}`)).items.map((m) => m.id);
     expect(await ids('connected')).toEqual([String(200000001)]);
     expect(await ids('needs_reconnect')).toEqual([String(200000002)]);
-    expect(await ids('on_hold')).toEqual([String(200000003)]);
-    expect((await ok('?ceypass=not_connected')).total).toBe(22); // USER, OTHER_USER + 20 Ms
+    expect(await ids('on_hold')).toEqual([
+      String(200000004),
+      String(200000003),
+    ]);
+    expect((await ok('?ceypass=not_connected')).total).toBe(21); // USER, OTHER_USER + 19 Ms
     const all = await ok('?pageSize=50');
     const status = new Map(all.items.map((m) => [m.id, m.ceypass]));
     expect(status.get(String(200000002))).toBe('needs_reconnect');

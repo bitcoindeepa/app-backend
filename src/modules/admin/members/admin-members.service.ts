@@ -109,8 +109,11 @@ export class AdminMembersService {
     const knex = this.knexService.knex;
 
     const filtered = knex('user as u').modify((qb: Knex.QueryBuilder) => {
-      if (ceypass === 'not_connected') qb.whereNull('u.ceypass_link_id');
-      else if (ceypass === 'connected') {
+      // As ceypassStatus shows it: a hold outlasts a disconnect (only CeyPass
+      // ends it), so on_hold wins over not_connected
+      if (ceypass === 'not_connected') {
+        qb.whereNull('u.ceypass_link_id').whereNull('u.ceypass_state');
+      } else if (ceypass === 'connected') {
         qb.whereNotNull('u.ceypass_link_id').whereNull('u.ceypass_state');
       } else if (ceypass) qb.where('u.ceypass_state', ceypass);
       if (subscription === 'active') {
