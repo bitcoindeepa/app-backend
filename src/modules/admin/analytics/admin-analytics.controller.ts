@@ -25,14 +25,14 @@ export class AdminAnalyticsController {
   }
 
   @Get('daily')
-  daily(@Query() { days }: DailyAnalyticsQueryDto) {
-    return this.analytics.daily(days);
+  async daily(@Query() { days }: DailyAnalyticsQueryDto) {
+    return this.analytics.daily(await this.analytics.rangeDays(days));
   }
 
   /** KYC funnel, active plans and sell orders by status */
   @Get('breakdowns')
-  breakdowns(@Query() { days }: DailyAnalyticsQueryDto) {
-    return this.analytics.breakdowns(days);
+  async breakdowns(@Query() { days }: DailyAnalyticsQueryDto) {
+    return this.analytics.breakdowns(await this.analytics.rangeDays(days));
   }
 
   /** Live BTC/LKR and the buy and sell fees */
