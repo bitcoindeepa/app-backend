@@ -86,6 +86,7 @@ import {
   CeyPassOidcService,
   codeChallengeOf,
   newCodeVerifier,
+  NEW_MEMBER_PARAM,
   withQueryParam,
 } from './ceypass-oidc.service';
 import { accountIdOf, isMemberId, telegramIdOfMember } from '../user/member-id';
@@ -611,13 +612,16 @@ export class AuthController {
       }
 
       let member = await this.userService.getUserByCeyPassLink(linkId);
+      // This sign-in is their sign-up: the app counts it (`sign_up`)
+      let isNewMember = false;
       // Signed in with it again: the link works (CeyPass brought it back)
       if (member) await this.userService.clearReconnect(member.id, linkId);
       if (!member) {
-        member = await this.userService.createCeyPassMember({
-          linkId,
-          name: login.claims.name,
-        });
+        ({ member, created: isNewMember } =
+          await this.userService.createCeyPassMember({
+            linkId,
+            name: login.claims.name,
+          }));
         // Push what we verified for this member to CeyPass (never blocks)
         void this.ceypassImport.push(member.id);
       }
@@ -646,7 +650,10 @@ export class AuthController {
         member.id,
         session.sessionId,
       );
-      res.redirect(HttpStatus.FOUND, `${appUrl()}${login.returnTo}`);
+      const returnTo = isNewMember
+        ? withQueryParam(login.returnTo, NEW_MEMBER_PARAM, '1')
+        : login.returnTo;
+      res.redirect(HttpStatus.FOUND, `${appUrl()}${returnTo}`);
     } catch (err) {
       if (connectReturnTo !== undefined && !(err instanceof LoginError)) {
         this.logger.error(`CeyPass connect failed: ${errorMessage(err)}`);

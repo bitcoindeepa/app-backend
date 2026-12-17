@@ -94,6 +94,20 @@ export function withQueryParam(
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+/** Added to the return path of a sign-in that created the member: the app counts `sign_up` */
+export const NEW_MEMBER_PARAM = 'new_member';
+
+/**
+ * The return path without our own marker: the app may send back the address
+ * it is on, and only a sign-in that creates a member may carry it.
+ */
+export function withoutNewMember(path: string): string {
+  const url = new URL(path, 'http://app.invalid');
+  if (!url.searchParams.has(NEW_MEMBER_PARAM)) return path;
+  url.searchParams.delete(NEW_MEMBER_PARAM);
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
 export interface CeyPassLoginStart {
   /** The sealed attempt, for the attempt cookie (it holds no other copy) */
   attempt: string;
@@ -279,7 +293,7 @@ export class CeyPassOidcService {
     const attempt = this.seal({
       state,
       codeVerifier,
-      returnTo: safeReturnTo(params.returnTo),
+      returnTo: withoutNewMember(safeReturnTo(params.returnTo)),
       linkUserId: params.linkUserId ?? null,
       linkSessionId: params.linkSessionId ?? null,
       linkTelegramId: params.linkTelegramId ?? null,

@@ -2,6 +2,7 @@ import {
   CeyPassOidcService,
   codeChallengeOf,
   newCodeVerifier,
+  withoutNewMember,
 } from './ceypass-oidc.service';
 
 describe('CeyPassOidcService.start', () => {
@@ -46,5 +47,22 @@ describe('CeyPassOidcService.start', () => {
       'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
     );
     expect(newCodeVerifier()).toMatch(/^[A-Za-z0-9_-]{64}$/);
+  });
+});
+
+describe('withoutNewMember', () => {
+  it('drops only our marker, keeping the rest of the path', () => {
+    expect(withoutNewMember('/dashboard?tab=wallet&new_member=1')).toBe(
+      '/dashboard?tab=wallet',
+    );
+    expect(withoutNewMember('/dashboard?new_member=1&new_member=2#top')).toBe(
+      '/dashboard#top',
+    );
+  });
+
+  it('leaves any other path exactly as it is', () => {
+    for (const path of ['/', '/dashboard?q=a%20b', '/x?new_members=1']) {
+      expect(withoutNewMember(path)).toBe(path);
+    }
   });
 });

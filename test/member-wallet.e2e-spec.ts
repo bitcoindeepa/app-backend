@@ -226,7 +226,14 @@ describe('Member wallets (e2e)', () => {
       { kind: 'telegram', telegram_id: '555' },
     ]);
     // No wallet is made silently: "Set up your wallet" (POST /wallets/web)
-    const web = await users.createCeyPassMember({ linkId: 'lnk_wallet' });
+    const { member: web, created } = await users.createCeyPassMember({
+      linkId: 'lnk_wallet',
+    });
+    expect(created).toBe(true);
+    // Two first sign-ins at once: the second finds the member, not a new one
+    expect(
+      await users.createCeyPassMember({ linkId: 'lnk_wallet' }),
+    ).toMatchObject({ member: { id: web.id }, created: false });
     expect(await wallets(web.id)).toEqual([]);
     // Idempotent
     await users.upsertTelegramUser({ id: '555', first_name: 'New' } as never);
