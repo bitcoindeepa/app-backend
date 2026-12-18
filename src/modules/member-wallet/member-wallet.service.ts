@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import {
@@ -23,9 +23,26 @@ export interface WalletSession {
   walletId?: string | null;
 }
 
+/**
+ * What a request does with the wallet it names (forRequest): `read` (a GET:
+ * balance, history), `receive` (the target of a move) or `spend` (anything
+ * else: sends, moves out, sells, checkouts, approvals). Unknown = `spend`.
+ */
+export type WalletUse = 'read' | 'receive' | 'spend';
+
+/** The wallet of the member's own Telegram account, not of a second one */
+const isOwnTelegram = (
+  member: MemberIds,
+  wallet: MemberWallet | undefined,
+): boolean =>
+  wallet?.kind === 'telegram' &&
+  String(wallet.telegram_id) === telegramIdOfMember(member);
+
 /** Reads and keeps `member_wallet` (member-wallet.ts) */
 @Injectable()
 export class MemberWalletService {
+  private readonly logger = new Logger(MemberWalletService.name);
+
   constructor(private readonly knexService: KnexService) {}
 
   private db(trx?: Knex.Transaction): Knex {
@@ -95,17 +112,27 @@ export class MemberWalletService {
    *   open wallet (defaultWalletOf), or null: none yet (money actions answer
    *   409 wallet_required). Each tab names its own, so a pick in one tab
    *   never moves another.
-   * - Mini App (and a legacy JWT): fixed, the session's wallet, else the
-   *   member's primary one. A header naming another wallet: 400 web_only.
+   * - Mini App: the Telegram account it was opened from (the session's
+   *   wallet), or, when the header names it, the member's web wallet, but
+   *   only from the member's own Telegram account (mayUseWebWallet), and
+   *   only to read it or move sats into it (`use`). Spending from the web
+   *   wallet is web-only (400 web_only): the Mini App has no passkey
+   *   approval, and a member who joined on the web may have got this
+   *   Telegram account through a taken-over CeyPass. Another Telegram
+   *   account's wallet is 404: that one is used from its own Mini App, or
+   *   the web.
+   * - a legacy JWT: the member's primary wallet; another is 400 web_only.
    * Undefined for an unknown member (the caller uses user.id, as before).
    */
   async forRequest(
     session: WalletSession,
     named?: string | null,
+    use: WalletUse = 'spend',
   ): Promise<SelectedWallet | null | undefined> {
     const member = await this.knexService
       .knex<MemberIds>('user')
       .where('id', session.id)
+      .whereNull('retired_at')
       .first('id', 'telegram_id');
     if (!member) return undefined;
     const wanted = named?.trim().toLowerCase() || null;
@@ -119,12 +146,61 @@ export class MemberWalletService {
       const wallet = await this.defaultWalletOf(member);
       return wallet ? this.selected(wallet) : null;
     }
-    const fixed =
-      (session.walletId
-        ? await this.openWalletOf(member.id, session.walletId)
-        : undefined) ?? (await this.primaryWalletOf(member));
-    if (wanted && wanted !== fixed?.id.toLowerCase()) throw webOnly();
-    return fixed ? this.selected(fixed) : undefined;
+    const own = await this.sessionWalletOf(member, session);
+    if (wanted && wanted !== own?.id.toLowerCase()) {
+      if (session.sessionKind !== 'miniapp') throw webOnly();
+      const wallet = await this.openWalletOf(member.id, wanted);
+      if (wallet?.kind !== 'web' || !isOwnTelegram(member, own)) {
+        throw walletNotFound();
+      }
+      if (use === 'spend') throw spendOnTheWeb();
+      return this.selected(wallet);
+    }
+    return own ? this.selected(own) : null;
+  }
+
+  /**
+   * Whether this session may use the member's web wallet: on the web, and in
+   * the Mini App of the member's own Telegram account. Not from a second one:
+   * it came in through CeyPass, and the Mini App has no passkey approval, so
+   * a taken-over CeyPass could empty the web wallet from there.
+   */
+  async mayUseWebWallet(session: WalletSession): Promise<boolean> {
+    if (session.sessionKind !== 'miniapp') return true;
+    const member = await this.knexService
+      .knex<MemberIds>('user')
+      .where('id', session.id)
+      .whereNull('retired_at')
+      .first('id', 'telegram_id');
+    return (
+      !!member &&
+      isOwnTelegram(member, await this.sessionWalletOf(member, session))
+    );
+  }
+
+  /**
+   * The wallet of a Mini App session (or a legacy JWT). A session without
+   * one: from before wallets, or the bot didn't answer at launch. It is then
+   * the member's primary wallet, unless that would pass their web wallet off
+   * as their Telegram account's: none (409 wallet_required; the next launch
+   * settles it).
+   */
+  private async sessionWalletOf(
+    member: MemberIds,
+    session: WalletSession,
+  ): Promise<MemberWallet | undefined> {
+    if (session.walletId) {
+      const wallet = await this.openWalletOf(member.id, session.walletId);
+      // Gone since (support removed that Telegram account): not another one
+      return wallet;
+    }
+    const primary = await this.primaryWalletOf(member);
+    if (session.sessionKind !== 'miniapp' || primary?.kind !== 'web') {
+      return primary;
+    }
+    const tg = telegramIdOfMember(member);
+    const own = tg ? await this.telegramWallet(tg) : undefined;
+    return own?.user_id === member.id ? own : undefined;
   }
 
   /**
@@ -223,16 +299,19 @@ export class MemberWalletService {
   /**
    * Gives the member the wallet of this Telegram account (idempotent), and
    * refreshes its label. Undefined when another member holds it open: never
-   * taken from them here (the caller retires that member first).
+   * taken from them here (the caller retires that member first). A Telegram
+   * account other than the member's own is only added through their CeyPass
+   * link (`viaLink`), which must still be theirs at that moment.
    */
   async attachTelegram(
     userId: string,
     telegramId: string,
     label: string | null,
+    viaLink?: string,
     trx?: Knex.Transaction,
   ): Promise<MemberWallet | undefined> {
     const db = this.db(trx);
-    await this.insertTelegram(userId, telegramId, label, db);
+    await this.insertTelegram(userId, telegramId, label, db, viaLink);
     const wallet = await this.telegramWallet(telegramId, trx);
     if (!wallet || wallet.user_id !== userId) return undefined;
     if (label && wallet.label !== label) {
@@ -288,12 +367,40 @@ export class MemberWalletService {
     telegramId: string,
     label: string | null,
     db: Knex,
+    viaLink?: string,
   ): Promise<void> {
+    // Only for a live member whose Telegram account it is, or whose CeyPass
+    // link named it: a login racing with the switchover that retires them, or
+    // with support taking the link off, waits for its row lock here, then
+    // adds nothing
     await db.raw(
-      `INSERT INTO member_wallet (user_id, kind, telegram_id, label)
-       VALUES (?, 'telegram', ?, ?)
+      // One that isn't their own came in because CeyPass named it: marked so,
+      // or removing it from CeyPass would go unnoticed (TelegramUnlinkService)
+      `INSERT INTO member_wallet (user_id, kind, telegram_id, label, ceypass_telegram)
+       SELECT id, 'telegram', ?, ?,
+              (CASE WHEN telegram_id = ? OR (telegram_id IS NULL AND id = ?)
+                    THEN NULL ELSE 'linked'
+               END)::enum_member_wallet_ceypass_telegram
+         FROM "user"
+        WHERE id = ? AND retired_at IS NULL
+          AND (telegram_id = ? OR (telegram_id IS NULL AND id = ?)
+               OR (ceypass_link_id = ? AND NOT EXISTS (
+                     SELECT 1 FROM ceypass_removed_link r
+                      WHERE r.telegram_id = ? AND r.link_id = ?)))
+          FOR SHARE
        ON CONFLICT (telegram_id) WHERE closed_at IS NULL DO NOTHING`,
-      [userId, telegramId, label],
+      [
+        telegramId,
+        label,
+        telegramId,
+        telegramId,
+        userId,
+        telegramId,
+        telegramId,
+        viaLink ?? null,
+        telegramId,
+        viaLink ?? null,
+      ],
     );
   }
 
@@ -302,13 +409,118 @@ export class MemberWalletService {
     await this.primaryWalletOf(member, trx);
   }
 
-  /** A retired member's wallets are closed (switchover) */
-  async closeAll(userId: string, trx: Knex.Transaction): Promise<void> {
+  /**
+   * A retired member's open wallets become the kept member's (switchover).
+   * The bot names a wallet by itself, not by its member: nothing changes
+   * there.
+   */
+  async moveAll(
+    fromUserId: string,
+    toUserId: string,
+    trx: Knex.Transaction,
+  ): Promise<void> {
+    await trx('member_wallet')
+      .where('user_id', fromUserId)
+      .whereNull('closed_at')
+      .update({ user_id: toUserId });
+  }
+
+  /**
+   * Their CeyPass link changes (another one, or none): what CeyPass confirmed
+   * about their Telegram accounts (`ceypass_telegram`) was about the old one.
+   * Kept, it would lock their Mini App as "removed from your CeyPass".
+   */
+  async forgetCeyPassTelegram(
+    userId: string,
+    trx: Knex.Transaction,
+  ): Promise<void> {
     await trx('member_wallet')
       .where('user_id', userId)
+      .whereNotNull('ceypass_telegram')
+      .update({ ceypass_telegram: null });
+  }
+
+  /** CeyPass named this Telegram account as theirs (TelegramUnlinkService) */
+  async confirmCeyPassTelegram(
+    userId: string,
+    telegramId: string,
+    trx: Knex.Transaction,
+  ): Promise<void> {
+    await trx('member_wallet')
+      .where({ user_id: userId, kind: 'telegram', telegram_id: telegramId })
       .whereNull('closed_at')
-      .update({ closed_at: trx.fn.now() });
+      .update({ ceypass_telegram: 'linked' });
+  }
+
+  /**
+   * Support took the member's CeyPass off (a taken-over account): Telegram
+   * accounts other than their own came in through it, so they go. Their sats
+   * stay in their own bot wallets. A plan paying into one pays into the
+   * member's own wallet from now on. Returns the Telegram IDs removed.
+   * `member` without a Telegram ID: every Telegram account goes.
+   */
+  async detachOtherTelegrams(
+    member: MemberIds,
+    trx: Knex.Transaction,
+  ): Promise<string[]> {
+    const own = telegramIdOfMember(member);
+    const closed = await trx<MemberWallet>('member_wallet')
+      .where({ user_id: member.id, kind: 'telegram' })
+      .modify((q) => {
+        if (own) void q.whereNot('telegram_id', own);
+      })
+      .whereNull('closed_at')
+      .update({ closed_at: trx.fn.now() })
+      .returning<{ id: string; telegram_id: string }[]>(['id', 'telegram_id']);
+    if (closed.length === 0) return [];
+    const primary = await this.primaryWalletOf(member, trx);
+    const ids = closed.map((w) => w.id);
+    await trx('subscription')
+      .where('user_id', member.id)
+      // Also one whose first charge is still being made
+      .where((q) => {
+        void q.where('is_active', true).orWhereNull('ended_at');
+      })
+      .whereIn('wallet_id', ids)
+      .update({ wallet_id: primary?.id ?? null });
+    // Paid, not delivered yet (also held ones). The memo stays, so a send
+    // that did go out already is never made twice: the bot refuses it
+    const due = await trx('transaction')
+      .where({ user_id: member.id, settled: false })
+      .whereIn('wallet_id', ids)
+      .update({ wallet_id: primary?.id ?? null })
+      .returning<{ payhere_pay_id: string; bot_send_id: string | null }[]>([
+        'payhere_pay_id',
+        'bot_send_id',
+      ]);
+    for (const { payhere_pay_id, bot_send_id } of due) {
+      // Asked for before: the bot would still pay the removed account
+      if (bot_send_id) {
+        this.logger.warn(
+          `Payment ${payhere_pay_id}: reject ${bot_send_id} in the bot, it pays a Telegram account support removed from ${member.id}; then reset its retries`,
+        );
+      }
+    }
+    // A checkout opened for it, not paid yet
+    await trx('buy_order')
+      .where('user_id', member.id)
+      .whereIn('wallet_id', ids)
+      .whereNotExists((q) => {
+        void q
+          .from('transaction as t')
+          .select(trx.raw('1'))
+          .whereRaw('t.payhere_order_id = buy_order.order_id');
+      })
+      .update({ wallet_id: primary?.id ?? null });
+    return closed.map((w) => String(w.telegram_id));
   }
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 400 web_only: the Mini App named the web wallet to spend from it */
+const spendOnTheWeb = () =>
+  new BadRequestException({
+    code: 'web_only',
+    message: 'Spend from your web wallet on the web.',
+  });

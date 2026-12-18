@@ -156,17 +156,24 @@ export class CeyPassMiniAppService {
   /**
    * After the member is known: link them to CeyPass when it knows them.
    * `known` is CeyPass's answer when the login already asked (not asked
-   * twice). A linked member whose Telegram account (`telegramId`, the one
-   * this launch is from) was removed from their CeyPass connects again
-   * (TelegramUnlinkService).
+   * twice). `telegramId`: the Telegram account this launch is from. A linked
+   * member who removed it from their CeyPass connects again
+   * (TelegramUnlinkService). `viaOtherWallet`: it is only another wallet of
+   * theirs. It came in through their CeyPass, so its own answer never links
+   * (or links again) anything to them: only their own Telegram account, or
+   * connecting it themselves, does.
    */
   async afterLogin(
     userId: string,
     initData: string,
     known?: CeyPassTelegramSignIn,
-    telegramId?: string,
+    from: { telegramId?: string; viaOtherWallet?: boolean } = {},
   ): Promise<CeyPassMiniAppResult> {
     if (!this.api.isEnabled()) return { status: 'off' };
+    const { telegramId } = from;
+    // Only says whether this Telegram account is still on their CeyPass
+    const launchLinkId = known?.kind === 'signed_in' ? known.linkId : undefined;
+    if (from.viaOtherWallet) known = { kind: 'connect_required' };
     const user = await this.userService.getUserOrThrow(userId);
     if (user.ceypass_link_id && user.ceypass_state === 'on_hold') {
       // Ask CeyPass again, in case its user.restored never reached us
@@ -179,7 +186,8 @@ export class CeyPassMiniAppService {
           return undefined;
         });
       if (now === null) return { status: 'connected' };
-      if (now === 'needs_reconnect') return this.reconnect(userId, initData);
+      if (now === 'needs_reconnect')
+        return this.reconnect(userId, initData, known);
       return { status: 'on_hold' };
     }
     if (user.ceypass_state === 'needs_reconnect') {
@@ -197,7 +205,7 @@ export class CeyPassMiniAppService {
               user.ceypass_link_id,
               telegramId,
               initData,
-              known?.kind === 'signed_in' ? known.linkId : undefined,
+              launchLinkId,
             )
             .catch((error: unknown) => {
               this.logger.warn(
@@ -245,6 +253,11 @@ export class CeyPassMiniAppService {
     const signIn = known ?? (await this.signIn(initData));
     if (signIn.kind === 'unavailable') return { status: 'unavailable' };
     if (signIn.kind !== 'signed_in') return { status: 'connect_required' };
+    // Support took this link off them: only connecting it themselves counts
+    const user = await this.userService.getUserOrThrow(userId);
+    if (await this.userService.ceypassLinkRemoved(user, signIn.linkId)) {
+      return { status: 'connect_required' };
+    }
 
     let linked: Awaited<ReturnType<UserService['connectCeyPass']>>;
     try {

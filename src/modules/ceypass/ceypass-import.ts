@@ -337,6 +337,14 @@ export async function pushImports(
   return result;
 }
 
+/** Their link is still this one, and works */
+const linkedTo = async (knex: Knex, memberId: string, linkId: string) =>
+  !!(await knex('user')
+    .where({ id: memberId, ceypass_link_id: linkId })
+    .whereNull('ceypass_state')
+    .whereNull('retired_at')
+    .first('id'));
+
 /** The recorded answer, or null when it wasn't final */
 async function pushKyc(
   deps: ImportPushDeps,
@@ -358,6 +366,7 @@ async function pushKyc(
       member.kyc_session_id!,
       deps.diditAppId,
     );
+    if (!(await linkedTo(deps.knex, member.id, linkId))) return null;
     const answer = await deps.ceypass.importKyc(linkId, token);
     // Their own CeyPass verification is under way: ask again later
     if (answer === 'in_progress') {
@@ -416,7 +425,14 @@ async function pushBank(
       .knex('user_bank_account')
       .where({ id: bank.id, is_active: true })
       .whereNull('ceypass_bank_account_id')
-      .whereNull('ceypass_import');
+      .whereNull('ceypass_import')
+      // An answer about a link they no longer have says nothing
+      .whereExists(
+        deps
+          .knex('user')
+          .select(deps.knex.raw('1'))
+          .where({ id: memberId, ceypass_link_id: linkId }),
+      );
     try {
       await update.clone().update({
         ceypass_import: value,
@@ -459,6 +475,8 @@ async function pushBank(
     return null;
   }
 
+  // Support may have taken the link off meanwhile: nothing more goes there
+  if (!(await linkedTo(deps.knex, memberId, linkId))) return null;
   try {
     const answer = await deps.ceypass.importBankAccount({
       linkId,

@@ -12,7 +12,7 @@ import {
   type RequestWithUser,
 } from '../auth/conditional-auth.guard';
 import { requireWallet } from '../member-wallet/member-wallet';
-import { WalletGuard } from '../member-wallet/wallet.guard';
+import { PaysIntoWallet, WalletGuard } from '../member-wallet/wallet.guard';
 import { KycVerifiedGuard } from '../auth/kyc-verified.guard';
 import { CurrentUser } from '../auth/user.decorator';
 import type { JwtPayload } from '../auth/auth.service';
@@ -40,6 +40,7 @@ export class BuyController {
 
   @Post('payhere-link')
   @UseGuards(ConditionalAuthGuard, WalletGuard, KycVerifiedGuard)
+  @PaysIntoWallet()
   createPayHereLink(
     @CurrentUser() user: RequestWithUser['user'],
     @Body() body: BuyLinkDto,

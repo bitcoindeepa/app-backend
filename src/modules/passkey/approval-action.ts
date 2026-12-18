@@ -5,13 +5,16 @@
  * (recipient, amount, idempotency key, and the wallet it leaves from) or one
  * sale can't be used for another. A send's wallet is the request's on both
  * sides (the tab's X-Wallet-Id, WalletGuard; never the body's): approved
- * from wallet A, a send from wallet B doesn't match its approval. A sale
+ * from wallet A, a send from wallet B doesn't match its approval. A move
+ * between the member's own wallets names both the same way. A sale
  * pays from its own wallet, which the order already names.
  */
-export type ApprovalKind = 'p2p_send' | 'sell_pay';
+export type ApprovalKind = 'p2p_send' | 'wallet_move' | 'sell_pay';
 
 export interface ApprovalInput {
   to_telegram_id?: unknown;
+  /** wallet_move: the member's other wallet */
+  to_wallet_id?: unknown;
   amount?: unknown;
   idempotency_key?: unknown;
   order_id?: unknown;
@@ -48,6 +51,14 @@ export function approvalKey(
     const wallet = part(input.wallet_id).toLowerCase();
     // The wallet goes before the free-text key, so no key can fake it
     return `p2p_send${wallet ? `@${wallet}` : ''}:${to}:${amount}:${key}`;
+  }
+  if (kind === 'wallet_move') {
+    const from = part(input.wallet_id).toLowerCase();
+    const to = part(input.to_wallet_id).toLowerCase();
+    const amount = whole(input.amount);
+    const key = part(input.idempotency_key);
+    if (!from || !to || amount === null || !key) return null;
+    return `wallet_move@${from}:${to}:${amount}:${key}`;
   }
   const order = part(input.order_id).toLowerCase();
   return order ? `sell_pay:${order}` : null;

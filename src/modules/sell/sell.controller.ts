@@ -9,6 +9,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   RawBodyRequest,
   Req,
   UnauthorizedException,
@@ -129,8 +130,13 @@ export class SellController {
   @Get('orders')
   @UseGuards(ConditionalAuthGuard)
   @AllowWithoutCeyPass()
-  listOrders(@CurrentUser() user: JwtPayload) {
-    return this.sellService.listOrders(user.id);
+  listOrders(
+    @CurrentUser() user: JwtPayload,
+    /** Only the sales of this wallet of theirs (none of another member's) */
+    @Query('wallet_id', new ParseUUIDPipe({ optional: true }))
+    walletId?: string,
+  ) {
+    return this.sellService.listOrders(user.id, walletId);
   }
 
   @Get('orders/:id')

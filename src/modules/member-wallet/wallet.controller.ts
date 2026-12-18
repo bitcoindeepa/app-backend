@@ -1,13 +1,17 @@
 import {
+  BadRequestException,
+  Body,
   Controller,
   Get,
   HttpCode,
   HttpStatus,
   Logger,
   Post,
+  Res,
   ServiceUnavailableException,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { createHash } from 'crypto';
 import {
   ConditionalAuthGuard,
@@ -16,11 +20,20 @@ import {
 import { SessionRequiredGuard } from '../auth/session-required.guard';
 import { CurrentUser } from '../auth/user.decorator';
 import { P2pService } from '../p2p/p2p.service';
+import { reply } from '../p2p/p2p.controller';
+import { WalletMoveDto } from '../p2p/dto/p2p.dto';
+import { P2pEnabledGuard } from '../../common/p2p-enabled';
+import {
+  PasskeyApprovalGuard,
+  RequirePasskeyApproval,
+} from '../passkey/passkey-approval.guard';
 import { isAppAccountId } from '../user/member-id';
 import { errorMessage } from '../../common/error-message';
 import { MemberWalletService } from './member-wallet.service';
 import {
   requestWallet,
+  walletNotFound,
+  walletRequired,
   walletLabel,
   webOnly,
   type WalletView,
@@ -57,9 +70,10 @@ export function webAccountIdFor(memberId: string): string {
 
 /**
  * A member's wallets (member-wallet.ts): one per Telegram account, and an
- * optional web wallet. Only the web switches between them, per tab: the app
- * keeps the picked wallet and names it in X-Wallet-Id (WalletGuard). The Mini
- * App always works with the Telegram account it was opened from.
+ * optional web wallet. The app keeps the picked wallet and names it in
+ * X-Wallet-Id (WalletGuard): any of them on the web, per tab; in the Mini App
+ * the Telegram account it was opened from (the default) or the web wallet.
+ * Wallets are never merged; sats go between them with POST /wallets/move.
  */
 @Controller('wallets')
 @UseGuards(ConditionalAuthGuard)
@@ -74,11 +88,49 @@ export class WalletController {
   @Get()
   @UseGuards(WalletGuard)
   list(@CurrentUser() user: RequestUser): Promise<WalletList> {
-    return this.listFor(user.id, requestWallet(user)?.id ?? null);
+    return this.listFor(user, requestWallet(user)?.id ?? null);
   }
 
   /**
-   * Web only: "Use a web wallet". Creates the member's web wallet (the bot's
+   * Sats from the request's wallet (X-Wallet-Id) to another of the member's
+   * own. Like a send: 200 when final, 202 while it's still going, and on the
+   * web a passkey approval naming both wallets. The target is one this
+   * session may use: never another member's, and in the Mini App never
+   * another Telegram account's (404 wallet_not_found). In the Mini App the
+   * web wallet can be the target, never the source (400 web_only).
+   */
+  @Post('move')
+  @UseGuards(
+    P2pEnabledGuard,
+    SessionRequiredGuard,
+    WalletGuard,
+    PasskeyApprovalGuard,
+  )
+  @RequirePasskeyApproval('wallet_move')
+  async move(
+    @CurrentUser() user: RequestUser,
+    @Body() dto: WalletMoveDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const from = requestWallet(user);
+    if (!from) throw walletRequired();
+    const to = await this.wallets.forRequest(user, dto.to_wallet_id, 'receive');
+    if (!to) throw walletNotFound();
+    if (to.id === from.id) {
+      throw new BadRequestException({
+        code: 'same_wallet',
+        message: 'Pick two different wallets.',
+      });
+    }
+    const result = await this.p2p.move(user.id, from, to, dto);
+    this.logger.log(
+      `Move of ${dto.amount} sats for ${user.id}: ${from.id} -> ${to.id} (HTTP ${result.status})`,
+    );
+    return reply(res, result);
+  }
+
+  /**
+   * "Use a web wallet", on the web or in the Mini App. Creates the member's web wallet (the bot's
    * app wallet, then our row) and answers the list with it selected; the
    * app then names it in X-Wallet-Id. Safe to repeat: the same wallet comes
    * back.
@@ -87,7 +139,13 @@ export class WalletController {
   @HttpCode(HttpStatus.OK)
   @UseGuards(SessionRequiredGuard)
   async createWeb(@CurrentUser() user: RequestUser): Promise<WalletList> {
-    if (user.sessionKind !== 'web' || !user.sessionId) throw webOnly();
+    if (!user.sessionId) throw webOnly();
+    if (!(await this.wallets.mayUseWebWallet(user))) {
+      throw new BadRequestException({
+        code: 'web_only',
+        message: 'Use your web wallet on the web, or from your main Telegram.',
+      });
+    }
     const existing = await this.wallets.webWalletOf(user.id);
     const accountId = existing?.app_account_id ?? webAccountIdFor(user.id);
     try {
@@ -112,17 +170,27 @@ export class WalletController {
       });
     }
     if (!existing) this.logger.log(`Web wallet ${accountId} for ${user.id}`);
-    return this.listFor(user.id, wallet.id);
+    return this.listFor(user, wallet.id);
   }
 
   private async listFor(
-    userId: string,
+    user: RequestUser,
     selectedId: string | null,
   ): Promise<WalletList> {
-    const rows = await this.wallets.walletsOf(userId);
-    const primaryId = rows.length
-      ? await this.wallets.primaryWalletIdFor(userId)
-      : null;
+    // First: both make the Telegram wallet's row of a member from before
+    // member_wallet, which the list below must have
+    const primaryId = await this.wallets.primaryWalletIdFor(user.id);
+    // The Mini App: this Telegram account's wallet and the web wallet
+    const own =
+      user.sessionKind === 'miniapp'
+        ? (await this.wallets.forRequest(user))?.id
+        : undefined;
+    const web = await this.wallets.mayUseWebWallet(user);
+    const all = await this.wallets.walletsOf(user.id);
+    const rows =
+      user.sessionKind === 'miniapp'
+        ? all.filter((w) => (web && w.kind === 'web') || w.id === own)
+        : all;
     return {
       wallets: rows.map((w) => ({
         id: w.id,
