@@ -35,6 +35,7 @@ describe('Admin members list (e2e)', () => {
       .get(`/admin/members${query}`)
       .set('Origin', ADMIN_ORIGIN)
       .set('Cookie', cookies);
+  const http = () => request(ctx.app.getHttpServer());
   const ok = async (query = '') => (await list(query).expect(200)).body as Page;
 
   beforeAll(async () => {
@@ -218,6 +219,78 @@ describe('Admin members list (e2e)', () => {
       retiredAt: null,
       retiredInto: null,
     });
+  });
+
+  it("shows a member's wallets and the bank accounts kept here", async () => {
+    const id = String(200000005);
+    await ctx.knex('member_wallet').insert([
+      {
+        user_id: id,
+        kind: 'telegram',
+        telegram_id: '777000111',
+        ceypass_telegram: 'unlinked',
+      },
+      {
+        user_id: id,
+        kind: 'telegram',
+        telegram_id: '777000222',
+        closed_at: new Date('2026-12-01T00:00:00Z'),
+      },
+    ]);
+    await ctx.knex('user_bank_account').insert({
+      user_id: id,
+      bank_code: 7010,
+      bank_name: 'Bank of Ceylon',
+      account_number: '1234567890',
+      account_name: 'MEMBER M05',
+      status: 'VERIFIED',
+      is_active: true,
+    });
+    const { body } = await http()
+      .get(`/admin/members/${id}/details`)
+      .set('Origin', ADMIN_ORIGIN)
+      .set('Cookie', cookies)
+      .expect(200);
+    const wallets = (body.wallets as Record<string, unknown>[]).filter(
+      (w) => w.kind === 'telegram',
+    );
+    expect(
+      wallets.map((w) => [w.telegramId, w.ceypassTelegram, !!w.closedAt]),
+    ).toEqual([
+      ['777000111', 'unlinked', false],
+      ['777000222', null, true],
+    ]);
+    expect(body.bankSource).toBe('stored');
+    expect(body.bankAccounts).toEqual([
+      expect.objectContaining({
+        accountNumber: '••••7890',
+        status: 'VERIFIED',
+        isDefault: null,
+        payout: true,
+        fromCeyPass: false,
+      }),
+    ]);
+    // The full number never leaves
+    expect(JSON.stringify(body)).not.toContain('1234567890');
+    // Audited against the member: who looked at whose bank accounts (the
+    // entry is written after the answer, so wait for it)
+    let audit: { action: string; succeeded: boolean } | undefined;
+    for (let tries = 0; !audit && tries < 20; tries++) {
+      audit = await ctx
+        .knex('audit_log')
+        .where({ entity_type: 'user', entity_id: id })
+        .first<{ action: string; succeeded: boolean } | undefined>();
+      if (!audit) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(audit).toMatchObject({ action: 'READ', succeeded: true });
+  });
+
+  it('answers 404 for a member that does not exist', async () => {
+    await http()
+      .get('/admin/members/999999999/details')
+      .set('Origin', ADMIN_ORIGIN)
+      .set('Cookie', cookies)
+      .expect(404);
   });
 
   it('rejects invalid parameters', async () => {
