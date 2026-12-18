@@ -278,7 +278,7 @@ export class UserService {
   async createCeyPassMember(profile: {
     linkId: string;
     name?: string;
-  }): Promise<User> {
+  }): Promise<{ member: User; created: boolean }> {
     const accountId = randomUUID();
     const [created] = await this.knexService
       .knex<User>('user')
@@ -293,10 +293,11 @@ export class UserService {
       .onConflict('ceypass_link_id')
       .ignore()
       .returning('*');
+    // Not created: another sign-in of theirs, at the same moment, made it
     const user = created ?? (await this.getUserByCeyPassLink(profile.linkId));
     if (!user) throw new Error('CeyPass member was not created');
     await this.memberWallets.syncMember(user);
-    return user;
+    return { member: user, created: !!created };
   }
 
   /**

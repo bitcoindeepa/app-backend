@@ -79,17 +79,21 @@ describe('Sign in with CeyPass (e2e)', () => {
       .send({ return_to: returnTo });
 
   /** start (as this browser), then CeyPass sends it back with a code */
-  const signIn = async (opts: { cookie?: string; connect?: boolean } = {}) => {
+  const signIn = async (
+    opts: { cookie?: string; connect?: boolean; returnTo?: string } = {},
+  ) => {
     let url: URL;
     let attempt: string | undefined;
     if (opts.connect) {
-      const start = await startConnect(opts.cookie ?? '').expect(200);
+      const start = await startConnect(opts.cookie ?? '', opts.returnTo).expect(
+        200,
+      );
       url = new URL(start.body.url);
       attempt = cookieFrom(start, 'ceypass_attempt');
     } else {
       const start = await http()
         .get('/auth/ceypass/start')
-        .query({ return_to: '/dashboard' })
+        .query({ return_to: opts.returnTo ?? '/dashboard' })
         .set('Cookie', opts.cookie ?? '')
         .expect(302);
       url = new URL(start.headers.location);
@@ -171,7 +175,8 @@ describe('Sign in with CeyPass (e2e)', () => {
   it('a first sign-in creates a member without Telegram and a session, but no wallet until they ask', async () => {
     const fetchSpy = mockCeyPass(idToken({ name: 'Nimal Silva' }));
     const { back, session } = await signIn();
-    expect(back.headers.location).toBe(`${APP}/dashboard`);
+    // The app counts the sign-up from this
+    expect(back.headers.location).toBe(`${APP}/dashboard?new_member=1`);
     expect(session).toBeDefined();
 
     // The code went to CeyPass with the attempt's PKCE verifier, no secret
@@ -219,9 +224,25 @@ describe('Sign in with CeyPass (e2e)', () => {
       account_id: member.id,
     });
 
-    // Signing in again finds the same member
+    // Signing in again finds the same member, who isn't new any more
     mockCeyPass(idToken());
-    await signIn();
+    const again = await signIn();
+    expect(again.back.headers.location).toBe(`${APP}/dashboard`);
+
+    // Nor when the app sends back the address it was on, marker included
+    const marked = '/dashboard?tab=wallet&new_member=1';
+    mockCeyPass(idToken());
+    const relogin = await signIn({ returnTo: marked });
+    expect(relogin.back.headers.location).toBe(`${APP}/dashboard?tab=wallet`);
+    mockCeyPass(idToken());
+    const connect = await signIn({
+      cookie: relogin.session,
+      connect: true,
+      returnTo: marked,
+    });
+    expect(connect.back.headers.location).toBe(
+      `${APP}/dashboard?tab=wallet&ceypass=connected`,
+    );
     expect(
       await ctx.knex('user').where({ ceypass_link_id: LINK }),
     ).toHaveLength(1);
@@ -268,7 +289,8 @@ describe('Sign in with CeyPass (e2e)', () => {
       .where({ id: USER })
       .update({ ceypass_link_id: LINK });
     mockCeyPass(idToken());
-    const { session } = await signIn();
+    const { back, session } = await signIn();
+    expect(back.headers.location).toBe(`${APP}/dashboard`); // not a new member
     const row = await ctx
       .knex('user_session')
       .where({ user_id: USER, kind: 'web' })
@@ -422,7 +444,7 @@ describe('Sign in with CeyPass (e2e)', () => {
       );
       mockCeyPass(idToken({ name: 'Nimal Silva' }));
       const { back, session } = await signIn();
-      expect(back.headers.location).toBe(`${APP}/dashboard`);
+      expect(back.headers.location).toBe(`${APP}/dashboard?new_member=1`);
       expect(session).toBeDefined();
       const member = await ctx
         .knex('user')
