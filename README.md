@@ -310,15 +310,19 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 - Which wallet a request works with: on the web, each browser tab names its own in the `X-Wallet-Id` header
   (one of the member's open wallets, else 404 `wallet_not_found`); without the header, the member's first wallet.
   The Mini App works with the Telegram account it was opened from, or with the web wallet when the header names
-  it (any other wallet is 404 `wallet_not_found`). Only routes that work with a wallet read it: balance and P2P, buys, plans, sale quotes,
+  it, from the member's own Telegram account only, and only to read it (GET), buy or start a plan into it, or as a
+  move's target: spending from it (sends, moves out, sale quotes, approvals) is 400 `web_only`, done on the web
+  (any other wallet is 404 `wallet_not_found`). Only routes that work with a wallet read it: balance and P2P, buys, plans, sale quotes,
   transaction history, `/wallets`, `/user/me` and passkey approvals
 - `GET /wallets`: `{ wallets: [{ id, kind, label, selected, primary }], selected_wallet_id }`. `selected` is this
   request's wallet; `primary` is the wallet records from before wallets belong to
 - `POST /wallets/web`: creates the web wallet and answers the list with it selected (asking again
   returns the same one). The app then names it in `X-Wallet-Id`
-- `GET /wallets/telegram-offers`: `{ offers: [{ telegram_id, username }] }`, the Telegram accounts linked in the
-  member's CeyPass that could become one of their wallets without losing anything (web only; worked out live
-  from CeyPass, cached 10 min; empty when CeyPass doesn't answer). Nothing is added until they choose one
+- `GET /wallets/telegram-offers`: `{ offers: [{ telegram_id, username }], open_in_telegram: [...] }`. `offers`:
+  the Telegram accounts linked in the member's CeyPass that could become one of their wallets now (holding
+  nothing). `open_in_telegram`: linked ones the bot holds sats for (or didn't answer about), never added from the
+  web: the app links to the Mini App, whose launch from that account adds it (web only; worked out live from
+  CeyPass, cached 10 min; both empty when CeyPass doesn't answer). Nothing is added until they choose one
 - `POST /wallets/telegram-offers/:telegramId/add`: adds that one as a wallet and tells the Telegram account by DM
   (`{ added: true }`; needs an unlocked session, 403 `passkey_required`; 404 `offer_not_found` when it can't be
   added any more; 503 `ceypass_unavailable`)

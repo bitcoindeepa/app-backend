@@ -29,6 +29,9 @@ const WALLET_CHECK_TIMEOUT_MS = 2000;
 const OFFER_CHECKS_MS = 3000;
 
 /** A Telegram account a CeyPass account shares (scope `telegram`) */
+/** What the bot has for a Telegram account (botWalletsOf) */
+type BotWallet = 'none' | 'empty' | 'holds' | 'unknown';
+
 export interface TelegramAccount {
   id: string;
   username: string | null;
@@ -208,10 +211,14 @@ export class CeyPassSwitchoverService {
    *   account is theirs too, not only the CeyPass account;
    * - another member's that is linked to another CeyPass account, or that
    *   only holds this Telegram account as a second wallet: not offered;
-   * - nobody's here: offered only when the bot has a wallet for it (they
-   *   used the bot). Without one there is nothing to add, and nothing can
-   *   make it: the bot only creates a Telegram wallet from that account's
-   *   own Telegram login (/init). Their first Mini App launch adds it;
+   * - nobody's here: offered only when the bot has an empty wallet for it
+   *   (they used the bot). One with sats, or one the bot didn't answer
+   *   about, is listed in `inTelegram` instead: the web says "Open Telegram
+   *   to add this wallet", and its own Mini App launch adds it (same reason
+   *   as above). Without a bot wallet there is nothing to add, and nothing
+   *   can make it: the bot only creates a Telegram wallet from that
+   *   account's own Telegram login (/init). Their first Mini App launch
+   *   adds it;
    * - one support took this CeyPass link off: never.
    * The bot is asked about every account at once (one overall limit).
    * `complete` is false when the bot didn't answer about one of them: it may
@@ -220,26 +227,32 @@ export class CeyPassSwitchoverService {
   async offersFor(
     memberId: string,
     accounts: TelegramAccount[],
-  ): Promise<{ offers: TelegramAccount[]; complete: boolean }> {
-    const { found: botWallets, complete } = await this.botWalletsOf(
+  ): Promise<{
+    offers: TelegramAccount[];
+    inTelegram: TelegramAccount[];
+    complete: boolean;
+  }> {
+    const { wallets, complete } = await this.botWalletsOf(
       accounts.map((a) => a.id),
     );
     const offers: TelegramAccount[] = [];
+    const inTelegram: TelegramAccount[] = [];
     for (const account of accounts) {
       try {
         const plan = await this.attachPlan(
           memberId,
           account,
-          botWallets.has(account.id),
+          wallets.get(account.id) ?? 'unknown',
         );
-        if (plan) offers.push(account);
+        if (plan?.kind === 'in_telegram') inTelegram.push(account);
+        else if (plan) offers.push(account);
       } catch (error) {
         this.logger.warn(
           `Telegram ${account.id} not offered to ${memberId}: ${errorMessage(error)}`,
         );
       }
     }
-    return { offers, complete };
+    return { offers, inTelegram, complete };
   }
 
   /**
@@ -252,13 +265,13 @@ export class CeyPassSwitchoverService {
     memberId: string,
     account: TelegramAccount,
   ): Promise<boolean> {
-    const { found } = await this.botWalletsOf([account.id]);
+    const { wallets } = await this.botWalletsOf([account.id]);
     const plan = await this.attachPlan(
       memberId,
       account,
-      found.has(account.id),
+      wallets.get(account.id) ?? 'unknown',
     );
-    if (!plan) return false;
+    if (!plan || plan.kind === 'in_telegram') return false;
     const attached =
       plan.kind === 'join'
         ? (
@@ -275,15 +288,16 @@ export class CeyPassSwitchoverService {
   }
 
   /**
-   * Which of these Telegram accounts the bot has a wallet for, asked all at
-   * once. An answer later than OFFER_CHECKS_MS (or none) counts as no
-   * wallet: that account is attached at its first Mini App launch instead.
+   * What the bot has for each of these Telegram accounts, asked all at once:
+   * `none` (no wallet), `empty` (a wallet of exactly 0 sats), `holds` (a
+   * wallet with sats, or a balance it didn't give) or `unknown` (no answer,
+   * or one later than OFFER_CHECKS_MS: missing from the map).
    * `complete`: the bot answered about every one in time.
    */
   private async botWalletsOf(
     telegramIds: string[],
-  ): Promise<{ found: Set<string>; complete: boolean }> {
-    const found = new Set<string>();
+  ): Promise<{ wallets: Map<string, BotWallet>; complete: boolean }> {
+    const wallets = new Map<string, BotWallet>();
     let answered = 0;
     const checks = Promise.all(
       telegramIds.map(async (id) => {
@@ -292,10 +306,18 @@ export class CeyPassSwitchoverService {
             id,
             WALLET_CHECK_TIMEOUT_MS,
           );
-          if (balance.success === true) found.add(id);
-          if (!balance.unreachable) answered++;
+          if (balance.unreachable) return;
+          answered++;
+          wallets.set(
+            id,
+            balance.success !== true
+              ? 'none'
+              : balance.balance === 0
+                ? 'empty'
+                : 'holds',
+          );
         } catch {
-          // No answer: no wallet
+          // No answer: unknown
         }
       }),
     );
@@ -309,7 +331,7 @@ export class CeyPassSwitchoverService {
     clearTimeout(timer);
     // A copy: answers arriving after the limit change nothing
     return {
-      found: new Set(found),
+      wallets: new Map(wallets),
       complete: answered === telegramIds.length,
     };
   }
@@ -317,15 +339,17 @@ export class CeyPassSwitchoverService {
   /**
    * How a linked Telegram account would become this member's wallet, or null
    * when it can't (offersFor). Reads only; `join` and `attachTelegram` check
-   * again under their locks.
+   * again under their locks. `in_telegram`: not added from the web, but its
+   * own Mini App launch (which Telegram signs) adds it.
    */
   private async attachPlan(
     memberId: string,
     account: TelegramAccount,
-    botHasWallet: boolean,
+    botWallet: BotWallet,
   ): Promise<
     | { kind: 'join'; memberId: string; linkId: string }
     | { kind: 'bot'; linkId: string }
+    | { kind: 'in_telegram' }
     | null
   > {
     const m = await this.member(this.knex, memberId);
@@ -354,8 +378,12 @@ export class CeyPassSwitchoverService {
       if (!(await this.isEmpty(t.id, WALLET_CHECK_TIMEOUT_MS))) return null;
       return { kind: 'join', memberId: t.id, linkId };
     }
-    // Nobody here: only a wallet the bot has (a 404 / no answer = none)
-    return botHasWallet ? { kind: 'bot', linkId } : null;
+    // Nobody here: only a wallet the bot has. As above, adding it from the
+    // web proves the CeyPass account only: an empty one is added, one with
+    // sats (or the bot didn't say) only from its own Mini App launch
+    if (botWallet === 'none') return null;
+    if (botWallet === 'empty') return { kind: 'bot', linkId };
+    return { kind: 'in_telegram' };
   }
 
   /** A Telegram wallet nobody here holds (the bot has it) becomes theirs */

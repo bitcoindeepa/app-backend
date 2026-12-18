@@ -167,7 +167,7 @@ describe('Two wallets kept apart (e2e)', () => {
       };
     };
 
-    it('moves sats either way in the Mini App, naming both wallets by account ID', async () => {
+    it('moves sats into the web wallet in the Mini App, naming it by account ID; out of it only on the web', async () => {
       const { tg, web, webAccount } = await twoWallets();
       const auth = await session(USER, 'miniapp', tg.id);
       const key = randomUUID();
@@ -176,24 +176,16 @@ describe('Two wallets kept apart (e2e)', () => {
         .set(auth)
         .send({ to_wallet_id: web.id, amount: 1000, idempotency_key: key });
       expect([res.status, res.body.status]).toEqual([200, 'completed']);
-      const back = randomUUID();
-      await http()
+      const back = await http()
         .post('/wallets/move')
         .set({ ...auth, 'X-Wallet-Id': web.id })
-        .send({ to_wallet_id: tg.id, amount: 400, idempotency_key: back })
-        .expect(200);
+        .send({ to_wallet_id: tg.id, amount: 400, idempotency_key: key })
+        .expect(400);
+      expect(back.body.code).toBe('web_only');
       expect(sends().map((c) => [c[2], c[3]])).toEqual([
         [
           { kind: 'user', userId: USER },
           { to_account_id: webAccount, amount: 1000, idempotency_key: key },
-        ],
-        [
-          { kind: 'user', userId: webAccount },
-          {
-            to_account_id: accountIdForTelegramId(USER),
-            amount: 400,
-            idempotency_key: back,
-          },
         ],
       ]);
     });
@@ -392,6 +384,7 @@ describe('Two wallets kept apart (e2e)', () => {
       }));
       expect(await switchover.offersFor(intruder, theirLinked)).toEqual({
         offers: [],
+        inTelegram: [],
         complete: true,
       });
       for (const account of theirLinked) {
@@ -1089,7 +1082,7 @@ describe('Two wallets kept apart (e2e)', () => {
       const again = await ctx.app
         .get(UserService)
         .createCeyPassMember({ linkId: OLD, name: 'Old' });
-      expect(again.ceypass_link_id).toBe(OLD);
+      expect(again.member.ceypass_link_id).toBe(OLD);
     });
 
     it('is not offered when both have a plan, or it is only a second wallet of somebody', async () => {
@@ -1195,6 +1188,67 @@ describe('Two wallets kept apart (e2e)', () => {
         second.id,
       ]);
       await http().post('/wallets/web').set(auth).expect(400);
+    });
+
+    it('a web-only member whose Telegram arrived through CeyPass cannot send or move from the web wallet in the Mini App', async () => {
+      // Joined on the web; this Telegram account came in through CeyPass (so
+      // possibly a taken-over CeyPass's), and is now their own one
+      const id = randomUUID();
+      const TG = '100000888';
+      await ctx.knex('user').insert({
+        id,
+        account_id: id,
+        ceypass_link_id: LINK,
+        first_name: 'Web',
+        telegram_id: TG,
+      });
+      const webAccount = randomUUID();
+      const web = await addWallet(id, { web: webAccount });
+      const tg = await addWallet(id, { telegram: TG });
+      const auth = await session(id, 'miniapp', tg.id);
+      const fromWeb = { ...auth, 'X-Wallet-Id': web.id };
+      const refused: [number, unknown][] = [];
+      for (const call of [
+        http()
+          .post('/p2p/send')
+          .set(fromWeb)
+          .send({
+            to_telegram_id: Number(OTHER_USER),
+            amount: 5,
+            idempotency_key: randomUUID(),
+          }),
+        http().post('/wallets/move').set(fromWeb).send({
+          to_wallet_id: tg.id,
+          amount: 5,
+          idempotency_key: randomUUID(),
+        }),
+        http().post('/sell/quote').set(fromWeb).send({ sats: 5000 }),
+      ]) {
+        const res = await call;
+        refused.push([res.status, res.body.code]);
+      }
+      expect(refused).toEqual([
+        [400, 'web_only'],
+        [400, 'web_only'],
+        [400, 'web_only'],
+      ]);
+      expect(sends()).toEqual([]);
+
+      // Seeing it, and moving sats into it, are fine
+      const list = await http().get('/wallets').set(auth).expect(200);
+      expect(
+        (list.body.wallets as { id: string }[]).map((w) => w.id).sort(),
+      ).toEqual([tg.id, web.id].sort());
+      await http().get('/p2p/me').set(fromWeb).expect(200);
+      const key = randomUUID();
+      await http()
+        .post('/wallets/move')
+        .set(auth)
+        .send({ to_wallet_id: web.id, amount: 5, idempotency_key: key })
+        .expect(200);
+      expect(sends().map((c) => c[3])).toEqual([
+        { to_account_id: webAccount, amount: 5, idempotency_key: key },
+      ]);
     });
 
     it('a paid buy not delivered yet never goes to a Telegram account support removed', async () => {

@@ -96,7 +96,8 @@ export class WalletController {
    * own. Like a send: 200 when final, 202 while it's still going, and on the
    * web a passkey approval naming both wallets. The target is one this
    * session may use: never another member's, and in the Mini App never
-   * another Telegram account's (404 wallet_not_found).
+   * another Telegram account's (404 wallet_not_found). In the Mini App the
+   * web wallet can be the target, never the source (400 web_only).
    */
   @Post('move')
   @UseGuards(
@@ -113,7 +114,7 @@ export class WalletController {
   ) {
     const from = requestWallet(user);
     if (!from) throw walletRequired();
-    const to = await this.wallets.forRequest(user, dto.to_wallet_id);
+    const to = await this.wallets.forRequest(user, dto.to_wallet_id, 'receive');
     if (!to) throw walletNotFound();
     if (to.id === from.id) {
       throw new BadRequestException({

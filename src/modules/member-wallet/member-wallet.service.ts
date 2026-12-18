@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import {
@@ -22,6 +22,13 @@ export interface WalletSession {
   /** user_session.wallet_id: the Mini App's fixed wallet */
   walletId?: string | null;
 }
+
+/**
+ * What a request does with the wallet it names (forRequest): `read` (a GET:
+ * balance, history), `receive` (the target of a move) or `spend` (anything
+ * else: sends, moves out, sells, checkouts, approvals). Unknown = `spend`.
+ */
+export type WalletUse = 'read' | 'receive' | 'spend';
 
 /** The wallet of the member's own Telegram account, not of a second one */
 const isOwnTelegram = (
@@ -107,15 +114,20 @@ export class MemberWalletService {
    *   never moves another.
    * - Mini App: the Telegram account it was opened from (the session's
    *   wallet), or, when the header names it, the member's web wallet, but
-   *   only from the member's own Telegram account (mayUseWebWallet). Another
-   *   Telegram account's wallet is 404: that one is used from its own Mini
-   *   App, or the web.
+   *   only from the member's own Telegram account (mayUseWebWallet), and
+   *   only to read it or move sats into it (`use`). Spending from the web
+   *   wallet is web-only (400 web_only): the Mini App has no passkey
+   *   approval, and a member who joined on the web may have got this
+   *   Telegram account through a taken-over CeyPass. Another Telegram
+   *   account's wallet is 404: that one is used from its own Mini App, or
+   *   the web.
    * - a legacy JWT: the member's primary wallet; another is 400 web_only.
    * Undefined for an unknown member (the caller uses user.id, as before).
    */
   async forRequest(
     session: WalletSession,
     named?: string | null,
+    use: WalletUse = 'spend',
   ): Promise<SelectedWallet | null | undefined> {
     const member = await this.knexService
       .knex<MemberIds>('user')
@@ -141,6 +153,7 @@ export class MemberWalletService {
       if (wallet?.kind !== 'web' || !isOwnTelegram(member, own)) {
         throw walletNotFound();
       }
+      if (use === 'spend') throw spendOnTheWeb();
       return this.selected(wallet);
     }
     return own ? this.selected(own) : null;
@@ -504,3 +517,10 @@ export class MemberWalletService {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 400 web_only: the Mini App named the web wallet to spend from it */
+const spendOnTheWeb = () =>
+  new BadRequestException({
+    code: 'web_only',
+    message: 'Spend from your web wallet on the web.',
+  });

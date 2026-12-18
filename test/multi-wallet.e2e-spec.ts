@@ -470,7 +470,17 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
           .first(),
       ).toMatchObject({ wallet_id: tg.id });
 
-      // The web wallet, named: used, for buys too
+      // The web wallet, named: read, and bought into; never spent from here
+      const spend = await http()
+        .post('/p2p/send')
+        .set(tab(token, web.id))
+        .send({
+          to_telegram_id: Number(OTHER_USER),
+          amount: 5,
+          idempotency_key: randomUUID(),
+        })
+        .expect(400);
+      expect(spend.body.code).toBe('web_only');
       ctx.p2pBot.request.mockClear();
       await http().get('/p2p/me').set(tab(token, web.id)).expect(200);
       expect(botCalls('/api/v1/p2p/me')[0][2]).toEqual({
@@ -683,10 +693,11 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       const id = await webMember();
       // OTHER_USER: holds nothing (balance 0, no KYC): offered
       // USER: approved KYC → data: not offered
-      // 100000061: only the bot has it: offered; 100000062: nobody has it
+      // 100000061: only the bot has it, empty: offered; 100000062: nobody
+      // has it; 100000063: only the bot has it, with sats: open in Telegram
       ctx.bitcoinDeepa.getUserBalance.mockImplementation((who: string) =>
         Promise.resolve(
-          who === '100000061'
+          who === '100000063'
             ? { success: true, balance: 1200, balance_lkr: '1.00' }
             : who === '100000062'
               ? { success: false, message: 'Not found' }
@@ -699,12 +710,14 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         { id: USER, username: 'user' },
         { id: '100000061', username: 'botonly' },
         { id: '100000062', username: null },
+        { id: '100000063', username: 'botsats' },
       ];
       expect(await switchover.offersFor(id, linked)).toEqual({
         offers: [
           { id: OTHER_USER, username: 'other' },
           { id: '100000061', username: 'botonly' },
         ],
+        inTelegram: [{ id: '100000063', username: 'botsats' }],
         complete: true,
       });
       // Nothing changed, nobody was told
@@ -717,8 +730,9 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
       // They add both
       expect(await switchover.attachOffered(id, linked[0])).toBe(true);
       expect(await switchover.attachOffered(id, linked[2])).toBe(true);
-      // Never one holding data, even when asked
+      // Never one holding data, nor a bot wallet with sats, even when asked
       expect(await switchover.attachOffered(id, linked[1])).toBe(false);
+      expect(await switchover.attachOffered(id, linked[4])).toBe(false);
       expect(dm.mock.calls.map(([to]) => to).sort()).toEqual(
         [OTHER_USER, '100000061'].sort(),
       );
@@ -759,7 +773,7 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         who === '100000074' ? later(5000, has) : later(700, has),
       );
       const started = Date.now();
-      const { offers, complete } = await ctx.app
+      const { offers, inTelegram, complete } = await ctx.app
         .get(CeyPassSwitchoverService)
         .offersFor(id, [
           { id: '100000071', username: null },
@@ -777,7 +791,9 @@ describe('Multi-wallet: one member, several wallets (e2e)', () => {
         '100000072',
         '100000073',
       ]);
-      // The slow one may have a wallet: not a final answer
+      // The slow one may have a wallet: not a final answer, and only its own
+      // Mini App launch adds it
+      expect(inTelegram.map((o) => o.id)).toEqual(['100000074']);
       expect(complete).toBe(false);
     }, 15_000);
   });
