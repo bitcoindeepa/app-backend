@@ -303,6 +303,13 @@ class EnvironmentVariables {
   @Matches(/(^| )openid( |$)/)
   CEYPASS_SCOPE?: string;
 
+  // 'true' = the browser sign-in also asks for wallet.transfer (payments
+  // from the member's CeyPass wallet). CeyPass must allow our client the
+  // scope first, or it refuses every sign-in
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  CEYPASS_WALLET_PAYMENTS?: string;
+
   // CeyPass server API key (ak_live_<id>.sk_live_<secret>). With
   // CEYPASS_CLIENT_ID it turns on the Mini App's CeyPass check at launch
   @ValidateIf(whenSet('CEYPASS_API_KEY'))

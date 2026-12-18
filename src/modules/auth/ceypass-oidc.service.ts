@@ -32,6 +32,9 @@ export function ceypassScopes(): string[] {
     .filter(Boolean);
 }
 
+/** Lets a member set a limit for payments from their CeyPass wallet */
+const WALLET_TRANSFER_SCOPE = 'wallet.transfer';
+
 /**
  * The browser sign-in's scopes: ceypassScopes plus `telegram`, the person's
  * linked Telegram accounts, so a web sign-up can take over a Telegram wallet
@@ -39,10 +42,22 @@ export function ceypassScopes(): string[] {
  * the browser sign-in asks: CeyPass doesn't offer it on the Mini App's
  * consent. CeyPass must allow the scope for our client first, or it refuses
  * the sign-in (invalid_scope).
+ *
+ * With CEYPASS_WALLET_PAYMENTS=true it also asks for `wallet.transfer`
+ * ("Send payments from your wallet"): only then does CeyPass show the
+ * member "Payments without asking" for Bitcoin Deepa on its Apps page.
+ * Browser only, like `telegram`: the Mini App's own Allow screen can't
+ * grant it, so the launch check (ceypassScopes) never waits for it. Off by
+ * default, because a CeyPass that doesn't allow our client the scope (and
+ * "Move funds") refuses every sign-in.
  */
 export function ceypassWebScopes(): string[] {
   const scopes = ceypassScopes();
-  return scopes.includes('telegram') ? scopes : [...scopes, 'telegram'];
+  const extra = ['telegram'];
+  if (process.env.CEYPASS_WALLET_PAYMENTS === 'true') {
+    extra.push(WALLET_TRANSFER_SCOPE);
+  }
+  return [...scopes, ...extra.filter((s) => !scopes.includes(s))];
 }
 const TOKEN_TIMEOUT_MS = 10_000;
 const JWKS_TTL_MS = 10 * 60 * 1000;
