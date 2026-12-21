@@ -15,7 +15,8 @@ import { TelegramLinkHintService } from './telegram-link-hint.service';
     KnexModule,
     TelegramLoggerModule,
     LarkModule,
-    CeyPassModule,
+    // CeyPassModule → DiditModule → this module
+    forwardRef(() => CeyPassModule),
     forwardRef(() => DiditModule),
   ],
   providers: [UserService, TelegramLinkHintService],

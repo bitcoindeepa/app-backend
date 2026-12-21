@@ -642,6 +642,70 @@ describe('Passkeys (e2e)', () => {
       expect(ctx.p2pBot.request).toHaveBeenCalledTimes(1);
     });
 
+    it('pays an invoice with an approval for exactly that invoice, once', async () => {
+      const web = await webSession();
+      const { key } = await register(web);
+      const invoiceBody = {
+        invoice: 'lnbc210u1pcoffee',
+        idempotency_key: 'a1b2c3d4-e5f6',
+      };
+      const missing = await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .send(invoiceBody)
+        .expect(403);
+      expect(missing.body.code).toBe('passkey_approval_required');
+
+      // Approved for another invoice: refused
+      const other = await approve(web, key, {
+        action: 'p2p_invoice',
+        ...invoiceBody,
+        invoice: 'lnbc990u1pother',
+      });
+      await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .set(other)
+        .send(invoiceBody)
+        .expect(403);
+      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
+
+      // A send's approval can't pay an invoice
+      const send = await approve(web, key, sendAction());
+      await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .set(send)
+        .send(invoiceBody)
+        .expect(403);
+
+      const approval = await approve(web, key, {
+        action: 'p2p_invoice',
+        ...invoiceBody,
+      });
+      await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .set(approval)
+        .send({ ...invoiceBody, invoice: 'lightning:LNBC210U1PCOFFEE' })
+        .expect(200);
+      expect(ctx.p2pBot.request).toHaveBeenCalledTimes(1);
+
+      await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .set(approval)
+        .send(invoiceBody)
+        .expect(403);
+      expect(ctx.p2pBot.request).toHaveBeenCalledTimes(1);
+
+      await http()
+        .post('/passkey/approve/options')
+        .set(web)
+        .send({ action: 'p2p_invoice', idempotency_key: 'k1234567' })
+        .expect(400);
+    });
+
     it('matches the send however its numbers are written', async () => {
       const web = await webSession();
       const { key } = await register(web);
@@ -772,6 +836,76 @@ describe('Passkeys (e2e)', () => {
         .post(`/sell/orders/${orderId}/pay`)
         .set(miniApp())
         .expect(404);
+    });
+
+    it("binds a send's approval to the tab's wallet, and shows it", async () => {
+      const web = await webSession();
+      const { key } = await register(web);
+      // Their own Telegram wallet and a second Telegram account's
+      await ctx
+        .knex('member_wallet')
+        .insert({ user_id: USER, kind: 'telegram', telegram_id: USER })
+        .onConflict(ctx.knex.raw('(telegram_id) WHERE closed_at IS NULL'))
+        .ignore();
+      const own = await ctx
+        .knex('member_wallet')
+        .where({ telegram_id: USER })
+        .whereNull('closed_at')
+        .first<{ id: string }>('id');
+      const [second] = await ctx
+        .knex('member_wallet')
+        .insert({ user_id: USER, kind: 'telegram', telegram_id: '100000071' })
+        .returning<{ id: string }[]>('id');
+      const tabA = { ...web, 'X-Wallet-Id': own.id };
+      const tabB = { ...web, 'X-Wallet-Id': second.id };
+
+      // Approved in tab A, for A's wallet; the sheet names it
+      const options = await http()
+        .post('/passkey/approve/options')
+        .set(tabA)
+        .send(sendAction())
+        .expect(200);
+      expect(options.body.wallet).toEqual({
+        id: own.id,
+        kind: 'telegram',
+        label: 'Telegram',
+      });
+      const approval = {
+        'X-Passkey-Assertion': Buffer.from(
+          JSON.stringify(key.get(options.body, ORIGIN)),
+        ).toString('base64url'),
+      };
+
+      // The same approval can't send from wallet B
+      const moved = await http()
+        .post('/p2p/send')
+        .set(tabB)
+        .set(approval)
+        .send(sendBody)
+        .expect(403);
+      expect(moved.body.code).toBe('passkey_approval_required');
+      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
+
+      // Tab B's own approval sends from B
+      const fresh = await approve(tabB, key, sendAction());
+      await http()
+        .post('/p2p/send')
+        .set(tabB)
+        .set(fresh)
+        .send(sendBody)
+        .expect(200);
+      expect(ctx.p2pBot.request.mock.calls[0][2]).toEqual({
+        kind: 'user',
+        userId: accountIdForTelegramId('100000071'),
+      });
+
+      // A sale's approval sheet names the sale's own wallet (none: unknown)
+      const sale = await http()
+        .post('/passkey/approve/options')
+        .set(web)
+        .send({ action: 'sell_pay', order_id: randomUUID() })
+        .expect(200);
+      expect(sale.body.wallet).toBeNull();
     });
 
     it('validates the approval request', async () => {

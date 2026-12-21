@@ -66,13 +66,24 @@ export function isPushServiceUrl(endpoint: string): boolean {
 /** A day: a "your sats arrived" that shows up later than that is noise */
 const TTL_SECONDS = 24 * 60 * 60;
 const SEND_TIMEOUT_MS = 5_000;
-/** Devices per member; registering one more drops the least recently updated */
+/** Devices per member; registering one more drops the least recently registered */
 export const MAX_DEVICES_PER_MEMBER = 10;
+/** A device whose every push has failed for this long is dropped */
+export const DROP_FAILING_AFTER_DAYS = 7;
+/**
+ * Refusals that end a subscription: 404/410 the browser dropped it; 403 it
+ * was made with another VAPID key (after a key change) or the push service
+ * no longer accepts it. The app subscribes again on its next start.
+ */
+const GONE_STATUSES = new Set([403, 404, 410]);
 
 /**
  * Web Push delivery (like CeyFi's CeyfiPushService). One row per browser /
- * installed PWA; delivery is best effort: a dead subscription (404/410 from
- * the push service) is deleted, anything else is logged and kept. Without
+ * installed PWA, tied to the session that registered it: only devices whose
+ * session is live get pushes, so a logout (one device or all), a revoked or
+ * an expired session stops them. Delivery is best effort: a dead
+ * subscription (403/404/410 from the push service) is deleted, anything else
+ * is logged and kept for up to DROP_FAILING_AFTER_DAYS of failures. Without
  * VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY nothing is sent and `GET /push/key`
  * answers null, so the app hides the switch.
  */
@@ -128,6 +139,7 @@ export class PushService {
    */
   async subscribe(
     userId: string,
+    sessionId: string,
     input: PushDeviceInput,
   ): Promise<PushDeviceResponse> {
     if (!this.vapid()) {
@@ -140,12 +152,14 @@ export class PushService {
     }
     const fields = {
       user_id: userId,
+      session_id: sessionId,
       p256dh: input.p256dh,
       auth: input.auth,
       platform: input.platform,
       user_agent: input.userAgent?.slice(0, 500) ?? null,
       failed_at: null,
-      updated_at: this.knex.fn.now(),
+      failing_since: null,
+      registered_at: this.knex.fn.now(),
     };
     const row = await this.knex.transaction(async (trx) => {
       const existing = await trx<PushSubscriptionRow>('push_subscription')
@@ -174,7 +188,7 @@ export class PushService {
       // Keep the newest devices only
       const stale = await trx('push_subscription')
         .where({ user_id: userId })
-        .orderBy('updated_at', 'desc')
+        .orderBy('registered_at', 'desc')
         .offset(MAX_DEVICES_PER_MEMBER)
         .pluck('id');
       if (stale.length)
@@ -209,10 +223,7 @@ export class PushService {
     }
     const [row] = await this.knex('push_subscription')
       .where({ id: existing.id })
-      .update({
-        categories: JSON.stringify(next),
-        updated_at: this.knex.fn.now(),
-      })
+      .update({ categories: JSON.stringify(next) })
       .returning<PushSubscriptionRow[]>('*');
     return this.toResponse(row);
   }
@@ -235,19 +246,29 @@ export class PushService {
     return { delivered };
   }
 
-  /** Every device of the member that has the category on. Returns how many were reached. */
+  /**
+   * Every device of the member that has the category on and whose session is
+   * still live. Returns how many were reached.
+   */
   async sendToUser(userId: string, payload: PushPayload): Promise<number> {
     if (!this.vapid()) return 0;
-    const subs = await this.knex<PushSubscriptionRow>(
-      'push_subscription',
-    ).where({
-      user_id: userId,
-    });
+    const subs = await this.liveDevices().where('p.user_id', userId);
     const targets = subs.filter((s) => this.wants(s, payload.category));
     const results = await Promise.all(
       targets.map((s) => this.deliver(s, payload)),
     );
     return results.filter(Boolean).length;
+  }
+
+  /** Devices whose registering session is still live (not revoked or expired) */
+  private liveDevices() {
+    const now = new Date();
+    return this.knex<PushSubscriptionRow>('push_subscription as p')
+      .join('user_session as s', 's.id', 'p.session_id')
+      .whereNull('s.revoked_at')
+      .where('s.idle_expires_at', '>', now)
+      .where('s.absolute_expires_at', '>', now)
+      .select<PushSubscriptionRow[]>('p.*');
   }
 
   private wants(
@@ -289,9 +310,11 @@ export class PushService {
       );
       ({ status } = await this.post(request));
       if (status >= 200 && status < 300) {
-        await this.knex('push_subscription')
-          .where({ id: sub.id })
-          .update({ last_sent_at: this.knex.fn.now(), failed_at: null });
+        await this.knex('push_subscription').where({ id: sub.id }).update({
+          last_sent_at: this.knex.fn.now(),
+          failed_at: null,
+          failing_since: null,
+        });
         return true;
       }
     } catch (error) {
@@ -300,8 +323,9 @@ export class PushService {
       );
     }
     try {
-      if (status === 404 || status === 410) {
-        // The browser dropped the subscription (uninstalled, permission revoked, expired)
+      if (status !== null && GONE_STATUSES.has(status)) {
+        // The browser dropped the subscription (uninstalled, permission
+        // revoked, expired), or it was made with another VAPID key
         await this.knex('push_subscription').where({ id: sub.id }).delete();
       } else {
         if (status !== null) {
@@ -311,7 +335,21 @@ export class PushService {
         }
         await this.knex('push_subscription')
           .where({ id: sub.id })
-          .update({ failed_at: this.knex.fn.now() });
+          .update({
+            failed_at: this.knex.fn.now(),
+            failing_since: this.knex.raw('coalesce(failing_since, now())'),
+          });
+        // Nothing has got through for a week: stop retrying it on every event
+        await this.knex('push_subscription')
+          .where({ id: sub.id })
+          .where(
+            'failing_since',
+            '<',
+            new Date(
+              Date.now() - DROP_FAILING_AFTER_DAYS * 24 * 60 * 60 * 1000,
+            ),
+          )
+          .delete();
       }
     } catch (error) {
       this.logger.error(

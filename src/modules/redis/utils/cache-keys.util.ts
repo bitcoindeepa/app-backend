@@ -10,6 +10,16 @@ export class CacheKeys {
     byId: (id: string): string => `${CacheKeys.PREFIX}:packages:id:${id}`,
   };
 
+  // A member's wallets
+  static wallet = {
+    /** The Telegram accounts their CeyPass shares that could be added (TelegramOffersService) */
+    telegramOffers: (userId: string): string =>
+      `${CacheKeys.PREFIX}:wallet:telegram-offers:user:${userId}`,
+    /** A Mini App launch asked CeyPass about this Telegram account lately (TelegramUnlinkService) */
+    telegramChecked: (telegramId: string): string =>
+      `${CacheKeys.PREFIX}:wallet:ceypass-telegram-checked:${telegramId}`,
+  };
+
   // User-related cache keys
   static user = {
     subscription: (userId: string): string =>
@@ -21,18 +31,30 @@ export class CacheKeys {
     // /transaction/list. `history` (was `transactions`) since pages hold
     // BUY and SELL items: a new build never serves a page cached in the
     // old shape, and an old build never serves one in the new shape.
-    // `pending`: with the member's unpaid checkouts (`include_pending`)
+    // `pending`: with the member's unpaid checkouts (`include_pending`).
+    // `wallet`: one wallet's history (member_wallet.id); cleared with the
+    // member's (userTransactionLists)
     list: (
       userId: string,
       page: number,
       limit: number,
       includePending = false,
+      walletId?: string,
     ): string =>
-      `${CacheKeys.PREFIX}:history:user:${userId}:page:${page}:limit:${limit}${includePending ? ':pending' : ''}`,
-    latest: (userId: string): string =>
-      `${CacheKeys.PREFIX}:transaction:latest:user:${userId}`,
-    dcaSummary: (userId: string): string =>
-      `${CacheKeys.PREFIX}:dca:summary:user:${userId}`,
+      `${CacheKeys.PREFIX}:history:user:${userId}:page:${page}:limit:${limit}${includePending ? ':pending' : ''}${walletId ? `:wallet:${walletId}` : ''}`,
+    /** Per member, and per wallet once a request picks one (latestWallets) */
+    latest: (userId: string, walletId?: string): string =>
+      `${CacheKeys.PREFIX}:transaction:latest:user:${userId}${walletId ? `:wallet:${walletId}` : ''}`,
+    latestWallets: (userId: string): string =>
+      `${CacheKeys.PREFIX}:transaction:latest:user:${userId}:wallet:*`,
+    /**
+     * Per member, and per wallet (as the bot names it) once a request picks
+     * one: clearing the member's key clears theirs too (dcaSummaryWallets)
+     */
+    dcaSummary: (userId: string, botUserId?: string): string =>
+      `${CacheKeys.PREFIX}:dca:summary:user:${userId}${botUserId ? `:wallet:${botUserId}` : ''}`,
+    dcaSummaryWallets: (userId: string): string =>
+      `${CacheKeys.PREFIX}:dca:summary:user:${userId}:wallet:*`,
   };
 
   // Bitcoin price cache keys

@@ -80,7 +80,12 @@ describe('Admin analytics (e2e)', () => {
   it('summarises users, subscriptions and successful payments', async () => {
     const { body } = await get('/admin/analytics/summary').expect(200);
     expect(body).toEqual({
-      users: { total: 2, kycApproved: 1, newLast30Days: 2 },
+      users: {
+        total: 2,
+        kycApproved: 1,
+        ceypassConnected: 0,
+        newLast30Days: 2,
+      },
       subscriptions: { active: 1, total: 2 },
       payments: {
         successful: 2,
@@ -115,7 +120,12 @@ describe('Admin analytics (e2e)', () => {
       retired_into: USER,
     });
     const { body } = await get('/admin/analytics/summary').expect(200);
-    expect(body.users).toEqual({ total: 2, kycApproved: 1, newLast30Days: 2 });
+    expect(body.users).toEqual({
+      total: 2,
+      kycApproved: 1,
+      ceypassConnected: 0,
+      newLast30Days: 2,
+    });
     const daily = await get('/admin/analytics/daily?days=7').expect(200);
     expect(
       (daily.body as { newUsers: number }[]).reduce(
@@ -129,6 +139,30 @@ describe('Admin analytics (e2e)', () => {
       count: number;
     }[];
     expect(kyc.reduce((sum, k) => sum + k.count, 0)).toBe(2);
+  });
+
+  it('counts members per CeyPass status, as the members list shows it', async () => {
+    const live = await ctx.knex('user').whereNull('retired_at').select('id');
+    await ctx
+      .knex('user')
+      .where({ id: live[0].id })
+      .update({ ceypass_link_id: 'link-a', ceypass_state: null });
+    await ctx
+      .knex('user')
+      .where({ id: live[1].id })
+      .update({ ceypass_link_id: 'link-b', ceypass_state: 'on_hold' });
+    const { body } = await get('/admin/analytics/breakdowns').expect(200);
+    const counts = Object.fromEntries(
+      (body.ceypass as { status: string; count: number }[]).map((c) => [
+        c.status,
+        c.count,
+      ]),
+    );
+    expect(counts).toEqual({ connected: 1, on_hold: 1 });
+    expect(
+      (await get('/admin/analytics/summary').expect(200)).body.users
+        .ceypassConnected,
+    ).toBe(1);
   });
 
   it('returns a zero-filled daily series', async () => {

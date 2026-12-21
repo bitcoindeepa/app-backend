@@ -36,12 +36,20 @@ export interface SessionUser extends JwtPayload {
    */
   locked: boolean;
   /**
-   * The member has connected CeyPass (`user.ceypass_link_id`) and the link
-   * still works (not `needs_reconnect`): the Mini App CeyPass gate
+   * The member has connected CeyPass (`user.ceypass_link_id`), the link
+   * still works (not `needs_reconnect`), and the session's Telegram account
+   * wasn't removed from it (`member_wallet.ceypass_telegram` unlinked): the
+   * Mini App CeyPass gate
    */
   ceypassLinked: boolean;
   /** CeyPass suspended their account (`ceypass_state` on_hold): 403 `account_on_hold` */
   ceypassOnHold: boolean;
+  /**
+   * The Mini App's fixed wallet (`user_session.wallet_id`, the Telegram
+   * account it was opened from). Unused on the web: each tab names its own
+   * (X-Wallet-Id). WalletGuard turns it into `user.wallet`.
+   */
+  walletId: string | null;
 }
 
 /** How long an unlocked web session may move money before unlocking again */
@@ -81,8 +89,10 @@ interface SessionRow {
   tg_username: string | null;
   unlocked_at: Date | null;
   has_passkey: boolean;
+  wallet_unlinked: boolean;
   ceypass_link_id: string | null;
   ceypass_state: string | null;
+  wallet_id: string | null;
 }
 
 export const hashToken = (token: string): Buffer =>
@@ -112,6 +122,8 @@ export class SessionService {
     userId: string,
     kind: SessionKind,
     meta: { userAgent?: string; ip?: string } = {},
+    /** The Mini App's wallet (the Telegram account it was opened from) */
+    walletId: string | null = null,
   ): Promise<CreatedSession> {
     const policy = SESSION_POLICY[kind];
     const token = randomBytes(32).toString('base64url');
@@ -129,6 +141,7 @@ export class SessionService {
         absolute_expires_at: absoluteExpiresAt,
         user_agent: meta.userAgent?.slice(0, 512) ?? null,
         ip: meta.ip?.slice(0, 64) ?? null,
+        wallet_id: walletId,
       })
       .returning<{ id: string }[]>('id');
     return { token, sessionId: row.id, idleExpiresAt, absoluteExpiresAt };
@@ -161,8 +174,13 @@ export class SessionService {
         'u.ceypass_link_id',
         'u.ceypass_state',
         's.unlocked_at',
+        's.wallet_id',
         this.knex.raw(
           'exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey',
+        ),
+        // Removed from their CeyPass: its Mini App must connect again
+        this.knex.raw(
+          "exists (select 1 from member_wallet w where w.id = s.wallet_id and w.ceypass_telegram = 'unlinked') as wallet_unlinked",
         ),
       );
     if (!row) return null;
@@ -200,8 +218,11 @@ export class SessionService {
         now.getTime(),
       ),
       ceypassLinked:
-        !!row.ceypass_link_id && row.ceypass_state !== 'needs_reconnect',
+        !!row.ceypass_link_id &&
+        row.ceypass_state !== 'needs_reconnect' &&
+        !row.wallet_unlinked,
       ceypassOnHold: row.ceypass_state === 'on_hold',
+      walletId: row.wallet_id ?? null,
     };
   }
 

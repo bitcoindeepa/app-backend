@@ -3,6 +3,8 @@ import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const DEFAULT_CEYPASS_URL = 'https://pass.ceylon.cash';
 const TIMEOUT_MS = 8_000;
+/** An import carries a statement (up to 8 MB) */
+const IMPORT_TIMEOUT_MS = 30_000;
 /** At Mini App launch: login must not wait long on CeyPass */
 export const SIGN_IN_TIMEOUT_MS = 4_000;
 /** Before a Mini App connect: the member is waiting on the Connect button */
@@ -65,6 +67,43 @@ export interface CeyPassKyc {
   document?: { type: string | null; number: string | null };
 }
 
+/**
+ * CeyPass's answer to a KYC import. `in_progress`: their own CeyPass
+ * verification is under way (ask again); `in_review`: CeyPass holds it for an
+ * admin (no ID number read, or an open review); `declined`: Didit declined
+ * them on CeyPass; `expired`: too old to attach.
+ */
+export const KYC_IMPORT_ANSWERS = [
+  'attached',
+  'already_verified',
+  'conflict',
+  'expired',
+  'in_progress',
+  'in_review',
+  'declined',
+] as const;
+export type KycImport = (typeof KYC_IMPORT_ANSWERS)[number];
+
+/** CeyPass's answer to a bank account import */
+export type BankImportStatus =
+  | 'attached'
+  | 'duplicate'
+  | 'limit'
+  | 'name_mismatch';
+const BANK_IMPORT_STATUSES: BankImportStatus[] = [
+  'attached',
+  'duplicate',
+  'limit',
+  'name_mismatch',
+];
+
+const unexpected = (what: string) =>
+  new CeyPassApiError(
+    502,
+    'unexpected_response',
+    `CeyPass answered ${what} with something unexpected`,
+  );
+
 /** GET /v1/user: what the member allowed us to read */
 export interface CeyPassUser {
   linkId: string;
@@ -72,6 +111,11 @@ export interface CeyPassUser {
   email: string | null;
   /** The name they asked to be called (scope profile) */
   name: string | null;
+  /**
+   * Scope telegram: the Telegram accounts they verified on CeyPass, oldest
+   * first (username may be out of date). Undefined without the scope.
+   */
+  telegram?: { id: string; username: string | null }[];
 }
 
 export type CeyPassBankStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
@@ -99,6 +143,8 @@ export interface CeyPassWebhookEvent {
   id: string;
   type: string;
   linkId: string;
+  /** Ids or names only (`{ changed: "telegram" }` on `user.updated`), never values */
+  data: Record<string, string>;
 }
 
 const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
@@ -190,6 +236,9 @@ export class CeyPassApiService {
       linkId: String(body.link_id),
       email: textOrNull(body.email),
       name: textOrNull(body.name),
+      ...(Array.isArray(body.telegram)
+        ? { telegram: telegramAccounts(body.telegram) }
+        : {}),
     };
   }
 
@@ -290,7 +339,13 @@ export class CeyPassApiService {
       ) {
         return null;
       }
-      return { id: event.id, type: event.type, linkId: event.link_id };
+      const data: Record<string, string> = {};
+      if (event.data && typeof event.data === 'object') {
+        for (const [key, value] of Object.entries(event.data as Json)) {
+          if (typeof value === 'string') data[key] = value;
+        }
+      }
+      return { id: event.id, type: event.type, linkId: event.link_id, data };
     } catch {
       return null;
     }
@@ -371,6 +426,71 @@ export class CeyPassApiService {
   }
 
   /**
+   * Hand CeyPass the member's Didit verification: a Didit share token it
+   * redeems with its own key (`POST /v1/import/kyc`, product permission
+   * `can_import_verification`). Idempotent. Never log the token.
+   */
+  async importKyc(linkId: string, shareToken: string): Promise<KycImport> {
+    const body = await this.linkRequest(
+      linkId,
+      'POST',
+      '/v1/import/kyc',
+      { link_id: linkId, share_token: shareToken },
+      IMPORT_TIMEOUT_MS,
+    );
+    const kyc = body.kyc;
+    if (!KYC_IMPORT_ANSWERS.includes(kyc as KycImport)) {
+      throw unexpected('the KYC import');
+    }
+    return kyc as KycImport;
+  }
+
+  /**
+   * Hand CeyPass a bank account we verified ourselves, with its statement
+   * (`POST /v1/import/bank-account`; idempotent per `externalId`, our
+   * `user_bank_account.id`). Never log the number or the statement.
+   */
+  async importBankAccount(account: {
+    linkId: string;
+    externalId: string;
+    bankCode: number;
+    accountNumber: string;
+    accountName: string;
+    verifiedAt: Date;
+    statement: { contentType: string; data: Buffer };
+  }): Promise<{ status: BankImportStatus; bankAccountId: string | null }> {
+    const body = await this.linkRequest(
+      account.linkId,
+      'POST',
+      '/v1/import/bank-account',
+      {
+        link_id: account.linkId,
+        external_id: account.externalId,
+        bank_code: account.bankCode,
+        account_number: account.accountNumber,
+        account_name: account.accountName,
+        verified_at: account.verifiedAt.toISOString(),
+        statement: {
+          content_type: account.statement.contentType,
+          data_base64: account.statement.data.toString('base64'),
+        },
+      },
+      IMPORT_TIMEOUT_MS,
+    );
+    const status = body.status as BankImportStatus;
+    if (!BANK_IMPORT_STATUSES.includes(status)) {
+      throw unexpected('the bank account import');
+    }
+    return {
+      status,
+      bankAccountId:
+        typeof body.bank_account_id === 'string' && body.bank_account_id
+          ? body.bank_account_id
+          : null,
+    };
+  }
+
+  /**
    * GET /v1/user/status: whether CeyPass still lets us serve the member
    * (404 `link_not_found` for a link CeyPass doesn't know for us)
    */
@@ -405,9 +525,10 @@ export class CeyPassApiService {
     method: 'GET' | 'POST',
     path: string,
     payload?: Json,
+    timeoutMs = TIMEOUT_MS,
   ): Promise<Json> {
     try {
-      return await this.request(method, path, payload);
+      return await this.request(method, path, payload, timeoutMs);
     } catch (error) {
       if (isLinkError(error) && this.linkErrorListener) {
         // Never in the way of the answer: the listener logs its own failures
@@ -539,4 +660,25 @@ function signInResult(body: Json): CeyPassSignIn {
       : [],
     consentToken: String(body.consent_token),
   };
+}
+
+/** `telegram` of GET /v1/user: well-formed Telegram IDs only */
+function telegramAccounts(
+  list: unknown[],
+): { id: string; username: string | null }[] {
+  const out: { id: string; username: string | null }[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const { id, username } = item as Record<string, unknown>;
+    const tg = typeof id === 'number' ? String(id) : id;
+    if (typeof tg !== 'string' || !/^[1-9][0-9]{0,15}$/.test(tg)) continue;
+    out.push({
+      id: tg,
+      username:
+        typeof username === 'string' && username.trim()
+          ? username.trim()
+          : null,
+    });
+  }
+  return out;
 }

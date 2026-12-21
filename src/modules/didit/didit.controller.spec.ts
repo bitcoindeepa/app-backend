@@ -30,6 +30,7 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
     userConfig as never,
     {} as never,
     {} as never,
+    {} as never,
     inbox as never,
   );
   jest.spyOn(realUserService, 'getUserById').mockResolvedValue({

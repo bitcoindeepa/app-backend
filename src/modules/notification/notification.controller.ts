@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpException,
@@ -61,7 +62,14 @@ export class NotificationController {
   @UseGuards(SessionRequiredGuard)
   @HttpCode(HttpStatus.OK)
   register(@CurrentUser() user: RequestUser, @Body() dto: RegisterPushDto) {
-    return this.push.subscribe(user.id, dto);
+    // The device follows this session: pushes stop when it ends
+    if (!user.sessionId) {
+      throw new ForbiddenException({
+        code: 'relogin_required',
+        message: 'Log in again to turn on notifications',
+      });
+    }
+    return this.push.subscribe(user.id, user.sessionId, dto);
   }
 
   /** Turn categories on or off for this device */

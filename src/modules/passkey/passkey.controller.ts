@@ -31,6 +31,14 @@ import {
 } from './dto/passkey.dto';
 import { approvalKey } from './approval-action';
 import { PasskeyService } from './passkey.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import {
+  requestWallet,
+  walletLabel,
+  walletView,
+  type WalletView,
+} from '../member-wallet/member-wallet';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 
 type RequestUser = RequestWithUser['user'];
 
@@ -51,6 +59,7 @@ export class PasskeyController {
   constructor(
     private readonly passkeys: PasskeyService,
     private readonly telegramLogger: TelegramLoggerService,
+    private readonly wallets: MemberWalletService,
   ) {}
 
   @Get()
@@ -114,25 +123,45 @@ export class PasskeyController {
   }
 
   /**
-   * Options to approve one send or sale payment (web). The approval goes
-   * with that request in X-Passkey-Assertion and works for it only.
+   * Options to approve one send, invoice payment or sale payment (web). The approval goes
+   * with that request in X-Passkey-Assertion and works for it only. A send
+   * is approved for the wallet it leaves from: this request's (the tab's
+   * X-Wallet-Id), which the send must name too. `wallet`: the wallet the
+   * money leaves from (a sale's own), for the approval sheet; null when
+   * unknown.
    */
   @Post('approve/options')
-  @UseGuards(ConditionalAuthGuard, SessionRequiredGuard)
+  @UseGuards(ConditionalAuthGuard, SessionRequiredGuard, WalletGuard)
   @HttpCode(HttpStatus.OK)
-  approvalOptions(
+  async approvalOptions(
     @CurrentUser() user: RequestUser,
     @Body() body: ApprovalOptionsDto,
   ) {
-    const action = approvalKey(body.action, body);
+    const own = requestWallet(user);
+    const action = approvalKey(body.action, {
+      ...body,
+      wallet_id: own?.id,
+    });
     if (!action) {
       throw new BadRequestException(
         body.action === 'p2p_send'
           ? 'to_telegram_id, amount and idempotency_key are required'
-          : 'order_id is required',
+          : body.action === 'p2p_invoice'
+            ? 'invoice and idempotency_key are required'
+            : 'order_id is required',
       );
     }
-    return this.passkeys.approvalOptions(user, action);
+    let wallet: WalletView | null = null;
+    if (body.action === 'p2p_send' || body.action === 'p2p_invoice') {
+      wallet = own ? walletView(own) : null;
+    } else if (body.order_id) {
+      const sale = await this.wallets.walletOfSale(user.id, body.order_id);
+      wallet = sale
+        ? { id: sale.id, kind: sale.kind, label: walletLabel(sale) }
+        : null;
+    }
+    const options = await this.passkeys.approvalOptions(user, action);
+    return { ...options, wallet };
   }
 
   /** Remove one (needs an unlocked web session); removing the last turns the lock off */

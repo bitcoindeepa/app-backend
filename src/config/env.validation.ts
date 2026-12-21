@@ -7,6 +7,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   Min,
   MinLength,
@@ -302,6 +303,13 @@ class EnvironmentVariables {
   @Matches(/(^| )openid( |$)/)
   CEYPASS_SCOPE?: string;
 
+  // 'true' = the browser sign-in also asks for wallet.transfer (payments
+  // from the member's CeyPass wallet). CeyPass must allow our client the
+  // scope first, or it refuses every sign-in
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  CEYPASS_WALLET_PAYMENTS?: string;
+
   // CeyPass server API key (ak_live_<id>.sk_live_<secret>). With
   // CEYPASS_CLIENT_ID it turns on the Mini App's CeyPass check at launch
   @ValidateIf(whenSet('CEYPASS_API_KEY'))
@@ -309,6 +317,12 @@ class EnvironmentVariables {
     message: 'CEYPASS_API_KEY must look like ak_live_<id>.sk_live_<secret>',
   })
   CEYPASS_API_KEY?: string;
+
+  // CeyPass's Didit application ID: members' Didit KYC is handed to CeyPass
+  // as a Didit share token for it (ceypass-import.ts). Unset, KYC isn't pushed
+  @ValidateIf(whenSet('CEYPASS_DIDIT_APP_ID'))
+  @IsUUID()
+  CEYPASS_DIDIT_APP_ID?: string;
 
   // CeyPass webhook signing secret (the app's webhook in CeyPass, URL
   // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current.

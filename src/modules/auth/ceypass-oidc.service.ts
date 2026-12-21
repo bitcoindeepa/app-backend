@@ -31,6 +31,34 @@ export function ceypassScopes(): string[] {
     .split(/\s+/)
     .filter(Boolean);
 }
+
+/** Lets a member set a limit for payments from their CeyPass wallet */
+const WALLET_TRANSFER_SCOPE = 'wallet.transfer';
+
+/**
+ * The browser sign-in's scopes: ceypassScopes plus `telegram`, the person's
+ * linked Telegram accounts, so a web sign-up can take over a Telegram wallet
+ * they already have (offered to them: GET /wallets/telegram-offers). Only
+ * the browser sign-in asks: CeyPass doesn't offer it on the Mini App's
+ * consent. CeyPass must allow the scope for our client first, or it refuses
+ * the sign-in (invalid_scope).
+ *
+ * With CEYPASS_WALLET_PAYMENTS=true it also asks for `wallet.transfer`
+ * ("Send payments from your wallet"): only then does CeyPass show the
+ * member "Payments without asking" for Bitcoin Deepa on its Apps page.
+ * Browser only, like `telegram`: the Mini App's own Allow screen can't
+ * grant it, so the launch check (ceypassScopes) never waits for it. Off by
+ * default, because a CeyPass that doesn't allow our client the scope (and
+ * "Move funds") refuses every sign-in.
+ */
+export function ceypassWebScopes(): string[] {
+  const scopes = ceypassScopes();
+  const extra = ['telegram'];
+  if (process.env.CEYPASS_WALLET_PAYMENTS === 'true') {
+    extra.push(WALLET_TRANSFER_SCOPE);
+  }
+  return [...scopes, ...extra.filter((s) => !scopes.includes(s))];
+}
 const TOKEN_TIMEOUT_MS = 10_000;
 const JWKS_TTL_MS = 10 * 60 * 1000;
 /** CeyPass's per-app id for a person (`lnk_` + base64url) */
@@ -65,6 +93,11 @@ export class CeyPassConnectError extends LoginError {
   }
 }
 
+/** CeyPass's origin (CEYPASS_URL, default https://pass.ceylon.cash) */
+export function ceypassOrigin(): string {
+  return (process.env.CEYPASS_URL || DEFAULT_CEYPASS_URL).replace(/\/$/, '');
+}
+
 /** `path` with one query parameter set (a same-app path from safeReturnTo) */
 export function withQueryParam(
   path: string,
@@ -89,6 +122,8 @@ export interface CeyPassLoginResult {
   linkUserId: string | null;
   /** Set when that connect started in the Mini App: its session (no cookie to check) */
   linkSessionId: string | null;
+  /** That Mini App launch's Telegram account (null on the web) */
+  linkTelegramId: string | null;
 }
 
 /** A sign-in in progress, kept only in the browser's attempt cookie */
@@ -99,6 +134,8 @@ interface Attempt {
   linkUserId: string | null;
   /** The Mini App session a connect started from (null on the web) */
   linkSessionId?: string | null;
+  /** That launch's Telegram account (null on the web) */
+  linkTelegramId?: string | null;
   /** ms since the epoch */
   expiresAt: number;
 }
@@ -187,7 +224,10 @@ export class CeyPassOidcService {
         typeof value.returnTo !== 'string' ||
         typeof value.expiresAt !== 'number' ||
         (value.linkUserId !== null && typeof value.linkUserId !== 'string') ||
-        (value.linkSessionId != null && typeof value.linkSessionId !== 'string')
+        (value.linkSessionId != null &&
+          typeof value.linkSessionId !== 'string') ||
+        (value.linkTelegramId != null &&
+          typeof value.linkTelegramId !== 'string')
       ) {
         return null;
       }
@@ -204,7 +244,7 @@ export class CeyPassOidcService {
 
   /** CeyPass's origin (CEYPASS_URL, default https://pass.ceylon.cash) */
   baseUrl(): string {
-    return (process.env.CEYPASS_URL || DEFAULT_CEYPASS_URL).replace(/\/$/, '');
+    return ceypassOrigin();
   }
 
   /** `<CEYPASS_URL>/api/auth`, the `iss` of its tokens */
@@ -241,6 +281,7 @@ export class CeyPassOidcService {
     returnTo: unknown;
     linkUserId?: string | null;
     linkSessionId?: string | null;
+    linkTelegramId?: string | null;
     codeVerifier?: string;
     forceConsent?: boolean;
     switchAccount?: boolean;
@@ -256,6 +297,7 @@ export class CeyPassOidcService {
       returnTo: safeReturnTo(params.returnTo),
       linkUserId: params.linkUserId ?? null,
       linkSessionId: params.linkSessionId ?? null,
+      linkTelegramId: params.linkTelegramId ?? null,
       expiresAt: Date.now() + LOGIN_ATTEMPT_TTL_MS,
     });
 
@@ -263,7 +305,7 @@ export class CeyPassOidcService {
     url.searchParams.set('client_id', this.clientId as string);
     url.searchParams.set('redirect_uri', this.redirectUri() as string);
     url.searchParams.set('response_type', 'code');
-    url.searchParams.set('scope', ceypassScopes().join(' '));
+    url.searchParams.set('scope', ceypassWebScopes().join(' '));
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
@@ -329,6 +371,7 @@ export class CeyPassOidcService {
       returnTo: attempt.returnTo,
       linkUserId: attempt.linkUserId,
       linkSessionId: attempt.linkSessionId ?? null,
+      linkTelegramId: attempt.linkTelegramId ?? null,
     };
   }
 

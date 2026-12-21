@@ -27,14 +27,18 @@ export type PushPlatform = (typeof PUSH_PLATFORMS)[number];
 export interface PushSubscriptionRow {
   id: string;
   user_id: string;
+  /** The session that last registered the device; pushes need it live */
+  session_id: string;
   endpoint: string;
   p256dh: string;
   auth: string;
   platform: PushPlatform;
   user_agent: string | null;
   categories: Partial<PushCategories> | null;
+  registered_at: Date;
   last_sent_at: Date | null;
   failed_at: Date | null;
+  failing_since: Date | null;
   created_at: Date;
   updated_at: Date;
 }

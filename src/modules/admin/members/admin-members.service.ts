@@ -16,7 +16,10 @@ import {
   type Page,
   toPage,
 } from '../common/pagination';
-import type { ListMembersQueryDto } from './dto/list-members.dto';
+import type {
+  CeyPassStatus,
+  ListMembersQueryDto,
+} from './dto/list-members.dto';
 
 export interface AdminMember {
   /** Member id (account ID; a Telegram ID on rows not re-keyed yet) */
@@ -40,6 +43,10 @@ export interface AdminMember {
   kycStatus: KycStatus | null;
   /** CeyPass didn't answer for this member: email, city, country and KYC are null */
   liveUnavailable: boolean;
+  /** Their CeyPass link: why a member is stuck (see CEYPASS_STATUSES) */
+  ceypass: CeyPassStatus;
+  /** What CeyPass last told us; null = fine or not connected (see `ceypass`) */
+  ceypassState: CeyPassState | null;
   joinedAt: string;
   /** Plan of the newest active subscription, if any */
   activePlan: string | null;
@@ -74,6 +81,13 @@ type Row = {
   unsettled: string;
 };
 
+/** The member's CeyPass link as the admin list shows it */
+const ceypassStatus = (row: {
+  ceypass_link_id: string | null;
+  ceypass_state: CeyPassState | null;
+}): CeyPassStatus =>
+  row.ceypass_state ?? (row.ceypass_link_id ? 'connected' : 'not_connected');
+
 const hasActiveSubscription = (knex: Knex) =>
   knex('subscription as s')
     .select(knex.raw('1'))
@@ -91,12 +105,17 @@ export class AdminMembersService {
   ) {}
 
   async list(query: ListMembersQueryDto): Promise<Page<AdminMember>> {
-    const { page, pageSize, kyc, subscription, q } = query;
+    const { page, pageSize, ceypass, subscription, q } = query;
     const knex = this.knexService.knex;
 
     const filtered = knex('user as u').modify((qb: Knex.QueryBuilder) => {
-      // The stored status (Didit era): KYC itself is read live per row below
-      if (kyc) qb.where('u.kyc_status', kyc);
+      // As ceypassStatus shows it: a hold outlasts a disconnect (only CeyPass
+      // ends it), so on_hold wins over not_connected
+      if (ceypass === 'not_connected') {
+        qb.whereNull('u.ceypass_link_id').whereNull('u.ceypass_state');
+      } else if (ceypass === 'connected') {
+        qb.whereNotNull('u.ceypass_link_id').whereNull('u.ceypass_state');
+      } else if (ceypass) qb.where('u.ceypass_state', ceypass);
       if (subscription === 'active') {
         qb.whereExists(hasActiveSubscription(knex));
       } else if (subscription === 'none') {
@@ -211,6 +230,7 @@ export class AdminMembersService {
       country: contacts[index]?.country ?? null,
       kycStatus: live[index]?.kyc.status ?? null,
       liveUnavailable: live[index] === null,
+      ceypass: ceypassStatus(row),
       ceypassState: row.ceypass_state,
       joinedAt: new Date(row.created_at).toISOString(),
       activePlan: row.active_plan,

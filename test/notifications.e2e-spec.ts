@@ -12,7 +12,10 @@ import {
   generateVapidKeys,
   type PushRequest,
 } from '../src/modules/notification/web-push';
-import { PushService } from '../src/modules/notification/push.service';
+import {
+  MAX_DEVICES_PER_MEMBER,
+  PushService,
+} from '../src/modules/notification/push.service';
 import { InboxService } from '../src/modules/notification/inbox.service';
 
 // Push is on for this file: PushService reads the keys on first use
@@ -272,6 +275,90 @@ describe('Push notifications (e2e)', () => {
       }),
     ]);
     expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  describe('dead devices and ended sessions', () => {
+    const notice = {
+      kind: 'SELL_COMPLETED',
+      category: 'MONEY' as const,
+      sourceId: 'S1',
+      title: 'Rupees sent to your bank',
+      body: 'x',
+      url: '/dashboard/sell/S1',
+    };
+
+    it('ties the device to the session that registered it', async () => {
+      await register(device('tied')).expect(200);
+      const [row] = await subs();
+      const session = await ctx
+        .knex('user_session')
+        .where({ user_id: USER })
+        .first('id');
+      expect(row.session_id).toBe(session.id);
+    });
+
+    it('stops pushing once the member logs out of all devices', async () => {
+      await register(device('lost-phone')).expect(200);
+      await http().post('/auth/logout-all').set(auth()).expect(200);
+      await inbox.notify(USER, notice);
+      expect(post).not.toHaveBeenCalled();
+      // Still in the inbox for when they sign in again
+      expect(await inbox.unreadCount(USER)).toBe(1);
+    });
+
+    it('stops pushing to a device whose session expired', async () => {
+      await register(device('expired')).expect(200);
+      await ctx
+        .knex('user_session')
+        .where({ user_id: USER })
+        .update({ idle_expires_at: new Date(Date.now() - 1000) });
+      await inbox.notify(USER, notice);
+      expect(post).not.toHaveBeenCalled();
+    });
+
+    it('forgets a device made with another key (403)', async () => {
+      await register(device('old-key')).expect(200);
+      post.mockResolvedValue({ status: 403 });
+      await inbox.notify(USER, notice);
+      expect(await subs()).toHaveLength(0);
+    });
+
+    it('drops a device after a week of failures, not before', async () => {
+      await register(device('failing')).expect(200);
+      post.mockResolvedValue({ status: 500 });
+      await inbox.notify(USER, notice);
+      const [first] = await subs();
+      expect(first.failing_since).toEqual(expect.any(Date));
+
+      // A success resets it
+      post.mockResolvedValue({ status: 201 });
+      await inbox.notify(USER, { ...notice, sourceId: 'S2' });
+      expect((await subs())[0].failing_since).toBeNull();
+
+      post.mockResolvedValue({ status: 500 });
+      await ctx
+        .knex('push_subscription')
+        .update({ failing_since: new Date(Date.now() - 8 * 86_400_000) });
+      await inbox.notify(USER, { ...notice, sourceId: 'S3' });
+      expect(await subs()).toHaveLength(0);
+    });
+
+    it('keeps the most recently registered devices', async () => {
+      for (let i = 0; i < MAX_DEVICES_PER_MEMBER; i++) {
+        await register(device(`d${i}`)).expect(200);
+      }
+      // d0 registers again (the app does on every start): it is kept
+      await ctx
+        .knex('push_subscription')
+        .update({ registered_at: new Date(Date.now() - 60_000) });
+      await register(device('d0')).expect(200);
+      await register(device('extra')).expect(200);
+      const endpoints = (await subs()).map((s: { endpoint: string }) =>
+        s.endpoint.split('/').pop(),
+      );
+      expect(endpoints).toHaveLength(MAX_DEVICES_PER_MEMBER);
+      expect(endpoints).toEqual(expect.arrayContaining(['d0', 'extra']));
+    });
   });
 
   it('stops pushing to a device the member switched off', async () => {

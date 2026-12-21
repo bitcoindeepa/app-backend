@@ -157,6 +157,96 @@ describe('P2P sends (e2e)', () => {
     expect(unknown.body.code).toBe('outcome_unknown');
   });
 
+  it('decodes and pays an invoice from the session wallet, forwarding only the documented fields', async () => {
+    ctx.p2pBot.request.mockResolvedValueOnce({
+      status: 200,
+      body: {
+        amount: 21000,
+        amount_lkr: '21,000 sats (~LKR 6,300)',
+        description: 'Coffee',
+        payment_hash: 'ab'.repeat(32),
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+        over_limit: false,
+      },
+    });
+    const decoded = await http()
+      .post('/p2p/invoice/decode')
+      .set(auth())
+      .send({ invoice: 'lnbc210u1pcoffee' })
+      .expect(200);
+    expect(decoded.body).toMatchObject({
+      amount: 21000,
+      description: 'Coffee',
+    });
+    expect(decoded.body.amount_lkr).toBeUndefined();
+    expect(ctx.p2pBot.request).toHaveBeenLastCalledWith(
+      'POST',
+      '/api/v1/p2p/invoice/decode',
+      { kind: 'user', userId: USER },
+      { invoice: 'lnbc210u1pcoffee' },
+    );
+
+    ctx.p2pBot.request.mockResolvedValueOnce({
+      status: 202,
+      body: {
+        id: 'p2p-0123abcd',
+        kind: 'invoice',
+        status: 'in_flight',
+        amount: 21000,
+        payment_hash: 'ab'.repeat(32),
+        created_at: new Date().toISOString(),
+      },
+    });
+    const paid = await http()
+      .post('/p2p/invoice/pay')
+      .set(auth())
+      .send({
+        invoice: 'lnbc210u1pcoffee',
+        idempotency_key: 'a1b2c3d4-e5f6',
+        extra: 'dropped',
+      })
+      .expect(202);
+    expect(paid.body).toMatchObject({ kind: 'invoice', status: 'in_flight' });
+    expect(ctx.p2pBot.request).toHaveBeenLastCalledWith(
+      'POST',
+      '/api/v1/p2p/invoice/pay',
+      { kind: 'user', userId: USER },
+      { invoice: 'lnbc210u1pcoffee', idempotency_key: 'a1b2c3d4-e5f6' },
+    );
+  });
+
+  it("passes the bot's invoice errors through and maps an unanswered payment to 502 outcome_unknown", async () => {
+    ctx.p2pBot.request.mockResolvedValueOnce({
+      status: 400,
+      body: {
+        code: 'amountless_invoice',
+        message: 'This invoice has no amount.',
+      },
+    });
+    const refused = await http()
+      .post('/p2p/invoice/pay')
+      .set(auth())
+      .send({ invoice: 'lnbc1pnoamount', idempotency_key: 'a1b2c3d4-e5f6' })
+      .expect(400);
+    expect(refused.body.code).toBe('amountless_invoice');
+
+    ctx.p2pBot.request.mockRejectedValueOnce(new Error('timeout'));
+    const unknown = await http()
+      .post('/p2p/invoice/pay')
+      .set(auth())
+      .send({ invoice: 'lnbc210u1pcoffee', idempotency_key: 'a1b2c3d4-e5f6' })
+      .expect(502);
+    expect(unknown.body.code).toBe('outcome_unknown');
+
+    await http()
+      .post('/p2p/invoice/pay')
+      .set(auth())
+      .send({ invoice: 'lnbc210u1pcoffee' })
+      .expect(400);
+    await http().post('/p2p/invoice/decode').set(auth()).send({}).expect(400);
+    expect(ctx.p2pBot.request).toHaveBeenCalledTimes(2);
+  });
+
   it('validates bodies and ids before calling the bot', async () => {
     const h = auth();
     await http()

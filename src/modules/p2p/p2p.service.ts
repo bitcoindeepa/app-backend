@@ -16,7 +16,13 @@ import {
   type P2pBotResponse,
   type P2pCaller,
 } from './p2p-bot.client';
-import type { P2pInitDto, P2pResolveDto, P2pSendDto } from './dto/p2p.dto';
+import type {
+  P2pInitDto,
+  P2pInvoiceDecodeDto,
+  P2pInvoicePayDto,
+  P2pResolveDto,
+  P2pSendDto,
+} from './dto/p2p.dto';
 import { RedisService } from '../redis/redis.service';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
@@ -30,6 +36,7 @@ import {
 } from '../../common/money';
 import { BitcoinPriceService } from '../bitcoin-price/bitcoin-price.service';
 import { UserService } from '../user/user.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import {
   maskDisplayName,
   normalizeUsername,
@@ -100,10 +107,22 @@ export class P2pService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly users: UserService,
     private readonly prices: BitcoinPriceService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
-  async me(userId: string): Promise<P2pResult> {
-    return this.call('GET', `${P2P_PATH}/me`, user(userId), 'read');
+  /** `botUserId`: the request's wallet as the bot names it (requestBotUser) */
+  async me(botUserId: string): Promise<P2pResult> {
+    const result = await this.call(
+      'GET',
+      `${P2P_PATH}/me`,
+      user(botUserId),
+      'read',
+    );
+    // The bot answers 0 for a wallet with no Telegram account (a web wallet)
+    if (result.body.telegram_id === 0) {
+      return { ...result, body: { ...result.body, telegram_id: null } };
+    }
+    return result;
   }
 
   /**
@@ -159,6 +178,8 @@ export class P2pService {
   }
 
   /**
+   * Not called since wallets are kept apart (multi-wallet: a Telegram
+   * account is a wallet of its own); kept for support tooling.
    * Joins the member's Telegram account to their app wallet (a member who
    * joined without Telegram and now uses the Mini App): POST
    * /api/v1/wallet/telegram, signed like /init (V1, the initData in
@@ -242,11 +263,16 @@ export class P2pService {
     };
   }
 
-  async send(userId: string, dto: P2pSendDto): Promise<P2pResult> {
+  /** From the wallet the bot names `botUserId` (the member's, by default) */
+  async send(
+    userId: string,
+    dto: P2pSendDto,
+    botUserId = userId,
+  ): Promise<P2pResult> {
     const result = await this.call(
       'POST',
       `${P2P_PATH}/send`,
-      user(userId),
+      user(botUserId),
       'spend',
       {
         to_telegram_id: dto.to_telegram_id,
@@ -257,30 +283,85 @@ export class P2pService {
     );
     if (result.body.status === 'completed') {
       await this.clearWalletCaches(userId, dto.to_telegram_id);
+      await this.redis.del(CacheKeys.transaction.dcaSummary(userId, botUserId));
     }
     return this.withValueAtSend(result);
   }
 
   /**
-   * The user pays a collect request (a sale's debit) from the app. Repeats
-   * return the same transfer.
+   * What a bolt11 invoice asks for (amount, description, expiry,
+   * `over_limit`), for the review screen. Read only: nothing is paid.
    */
-  async approveCollect(userId: string, collectId: string): Promise<P2pResult> {
+  async decodeInvoice(
+    botUserId: string,
+    dto: P2pInvoiceDecodeDto,
+  ): Promise<P2pResult> {
+    const result = await this.call(
+      'POST',
+      `${P2P_PATH}/invoice/decode`,
+      user(botUserId),
+      'read',
+      { invoice: dto.invoice },
+    );
+    // The bot's amount_lkr is a display string from another price feed
+    const body = { ...result.body };
+    delete body.amount_lkr;
+    return { status: result.status, body };
+  }
+
+  /**
+   * Pays a bolt11 invoice from the wallet the bot names `botUserId`. The bot
+   * waits up to 15 s, then answers 202 in_flight (poll the transfer). It
+   * never pays an invoice twice, and the same idempotency key always
+   * returns the same transfer.
+   */
+  async payInvoice(
+    userId: string,
+    dto: P2pInvoicePayDto,
+    botUserId = userId,
+  ): Promise<P2pResult> {
+    const result = await this.call(
+      'POST',
+      `${P2P_PATH}/invoice/pay`,
+      user(botUserId),
+      'spend',
+      {
+        invoice: dto.invoice,
+        ...(dto.memo ? { memo: dto.memo } : {}),
+        idempotency_key: dto.idempotency_key,
+      },
+    );
+    if (result.body.status === 'completed') {
+      await this.redis.del(CacheKeys.transaction.dcaSummary(userId));
+      await this.redis.del(CacheKeys.transaction.dcaSummary(userId, botUserId));
+    }
+    return this.withValueAtSend(result);
+  }
+
+  /**
+   * The user pays a collect request (a sale's debit) from the app, from the
+   * wallet it collects from (`botUserId`, the order's). Repeats return the
+   * same transfer.
+   */
+  async approveCollect(
+    botUserId: string,
+    collectId: string,
+  ): Promise<P2pResult> {
     return this.call(
       'POST',
       `${P2P_PATH}/collect/${encodeURIComponent(collectId)}/approve`,
-      user(userId),
+      user(botUserId),
       'spend',
       {},
     );
   }
 
-  async transfer(userId: string, id: string): Promise<P2pResult> {
+  async transfer(botUserId: string, id: string): Promise<P2pResult> {
     return this.withValueAtSend(
       await this.call(
         'GET',
         `${P2P_PATH}/transfers/${encodeURIComponent(id)}`,
-        user(userId),
+        user(botUserId),
         'read',
       ),
     );
@@ -364,11 +445,12 @@ export class P2pService {
 
   /**
    * The bot has no wallet for this member (403 sender_not_found; nothing
-   * moved). A member without Telegram gets theirs from POST /api/v1/wallet:
-   * the CeyPass sign-in makes it, but best effort, so make it now and try
-   * the call once more (sends carry their idempotency key, collect approvals
-   * are idempotent). A Telegram member's comes from /init, which every
-   * Telegram login calls: 403 relogin_required, as for login_required.
+   * moved). A web wallet we have a row for (made with POST /wallets/web)
+   * is made again on the bot (POST /api/v1/wallet; a repair, never a new
+   * wallet: those are only made when the member asks) and the call goes once
+   * more (sends carry their idempotency key, collect approvals are
+   * idempotent). A Telegram wallet comes from /init, which every Telegram
+   * login calls: 403 relogin_required, as for login_required.
    */
   private async walletMissing(
     method: 'GET' | 'POST',
@@ -378,7 +460,11 @@ export class P2pService {
     body?: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<P2pResult> {
-    if (isAppAccountId(userId) && path !== WALLET_PATH) {
+    if (
+      isAppAccountId(userId) &&
+      path !== WALLET_PATH &&
+      (await this.memberWallets.isWebWallet(userId))
+    ) {
       try {
         await this.createAppWallet(userId);
       } catch (error) {

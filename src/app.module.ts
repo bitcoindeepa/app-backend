@@ -7,6 +7,7 @@ import { AuthModule } from './modules/auth/auth.module';
 import { LoginModule } from './modules/auth/login.module';
 import { UserModule } from './modules/user/user.module';
 import { TransactionModule } from './modules/transaction/transaction.module';
+import { MemberWalletModule } from './modules/member-wallet/member-wallet.module';
 import { RedisModule } from './modules/redis/redis.module';
 import { HealthModule } from './modules/health/health.module';
 import { BrandModule } from './modules/brand/brand.module';
@@ -32,6 +33,7 @@ import { validateEnv } from './config/env.validation';
     ConfigModule.forRoot({ isGlobal: true, validate: validateEnv }),
     ScheduleModule.forRoot(),
     RedisModule,
+    MemberWalletModule,
     NotificationModule,
     NotificationApiModule,
     SubscriptionModule,
