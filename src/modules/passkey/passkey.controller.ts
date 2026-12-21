@@ -123,7 +123,7 @@ export class PasskeyController {
   }
 
   /**
-   * Options to approve one send or sale payment (web). The approval goes
+   * Options to approve one send, invoice payment or sale payment (web). The approval goes
    * with that request in X-Passkey-Assertion and works for it only. A send
    * is approved for the wallet it leaves from: this request's (the tab's
    * X-Wallet-Id), which the send must name too. `wallet`: the wallet the
@@ -146,11 +146,13 @@ export class PasskeyController {
       throw new BadRequestException(
         body.action === 'p2p_send'
           ? 'to_telegram_id, amount and idempotency_key are required'
-          : 'order_id is required',
+          : body.action === 'p2p_invoice'
+            ? 'invoice and idempotency_key are required'
+            : 'order_id is required',
       );
     }
     let wallet: WalletView | null = null;
-    if (body.action === 'p2p_send') {
+    if (body.action === 'p2p_send' || body.action === 'p2p_invoice') {
       wallet = own ? walletView(own) : null;
     } else if (body.order_id) {
       const sale = await this.wallets.walletOfSale(user.id, body.order_id);

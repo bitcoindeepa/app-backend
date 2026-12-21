@@ -21,7 +21,12 @@ import type { RequestWithUser } from '../auth/conditional-auth.guard';
 import { requestBotUser } from '../member-wallet/member-wallet';
 import { WalletGuard } from '../member-wallet/wallet.guard';
 import { P2pEnabledGuard } from '../../common/p2p-enabled';
-import { P2pResolveDto, P2pSendDto } from './dto/p2p.dto';
+import {
+  P2pInvoiceDecodeDto,
+  P2pInvoicePayDto,
+  P2pResolveDto,
+  P2pSendDto,
+} from './dto/p2p.dto';
 import { P2pService, type P2pResult } from './p2p.service';
 import { TransferIdPipe } from './transfer-id.pipe';
 import { AllowWithoutCeyPass } from '../auth/ceypass-required';
@@ -76,6 +81,36 @@ export class P2pController {
     @Res({ passthrough: true }) res: Response,
   ) {
     return reply(res, await this.p2p.send(user.id, dto, requestBotUser(user)));
+  }
+
+  /** What an invoice asks for, for the review screen (nothing is paid) */
+  @Post('invoice/decode')
+  @UseGuards(WalletGuard)
+  async decodeInvoice(
+    @CurrentUser() user: RequestUser,
+    @Body() dto: P2pInvoiceDecodeDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return reply(res, await this.p2p.decodeInvoice(requestBotUser(user), dto));
+  }
+
+  /**
+   * Pay a bolt11 invoice from the request's wallet. 200 when final
+   * (completed/failed), 202 while it's still going (poll the transfer).
+   * Web: each payment needs a passkey approval for that invoice and wallet.
+   */
+  @Post('invoice/pay')
+  @UseGuards(WalletGuard, PasskeyApprovalGuard)
+  @RequirePasskeyApproval('p2p_invoice')
+  async payInvoice(
+    @CurrentUser() user: RequestUser,
+    @Body() dto: P2pInvoicePayDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return reply(
+      res,
+      await this.p2p.payInvoice(user.id, dto, requestBotUser(user)),
+    );
   }
 
   @Get('transfers/:id')

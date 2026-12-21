@@ -43,12 +43,13 @@ export class UnlockDto {
 }
 
 /**
- * The action an approval is for: a send (same fields as POST /p2p/send) or
- * a sale payment (POST /sell/orders/:id/pay)
+ * The action an approval is for: a send (same fields as POST /p2p/send), an
+ * invoice payment (same fields as POST /p2p/invoice/pay) or a sale payment
+ * (POST /sell/orders/:id/pay)
  */
 export class ApprovalOptionsDto {
-  @IsIn(['p2p_send', 'sell_pay'])
-  action!: 'p2p_send' | 'sell_pay';
+  @IsIn(['p2p_send', 'p2p_invoice', 'sell_pay'])
+  action!: 'p2p_send' | 'p2p_invoice' | 'sell_pay';
 
   @IsOptional()
   @Type(() => Number)
@@ -70,4 +71,9 @@ export class ApprovalOptionsDto {
   @IsOptional()
   @IsUUID('4')
   order_id?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(1, 4096)
+  invoice?: string;
 }

@@ -642,6 +642,70 @@ describe('Passkeys (e2e)', () => {
       expect(ctx.p2pBot.request).toHaveBeenCalledTimes(1);
     });
 
+    it('pays an invoice with an approval for exactly that invoice, once', async () => {
+      const web = await webSession();
+      const { key } = await register(web);
+      const invoiceBody = {
+        invoice: 'lnbc210u1pcoffee',
+        idempotency_key: 'a1b2c3d4-e5f6',
+      };
+      const missing = await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .send(invoiceBody)
+        .expect(403);
+      expect(missing.body.code).toBe('passkey_approval_required');
+
+      // Approved for another invoice: refused
+      const other = await approve(web, key, {
+        action: 'p2p_invoice',
+        ...invoiceBody,
+        invoice: 'lnbc990u1pother',
+      });
+      await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .set(other)
+        .send(invoiceBody)
+        .expect(403);
+      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
+
+      // A send's approval can't pay an invoice
+      const send = await approve(web, key, sendAction());
+      await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .set(send)
+        .send(invoiceBody)
+        .expect(403);
+
+      const approval = await approve(web, key, {
+        action: 'p2p_invoice',
+        ...invoiceBody,
+      });
+      await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .set(approval)
+        .send({ ...invoiceBody, invoice: 'lightning:LNBC210U1PCOFFEE' })
+        .expect(200);
+      expect(ctx.p2pBot.request).toHaveBeenCalledTimes(1);
+
+      await http()
+        .post('/p2p/invoice/pay')
+        .set(web)
+        .set(approval)
+        .send(invoiceBody)
+        .expect(403);
+      expect(ctx.p2pBot.request).toHaveBeenCalledTimes(1);
+
+      await http()
+        .post('/passkey/approve/options')
+        .set(web)
+        .send({ action: 'p2p_invoice', idempotency_key: 'k1234567' })
+        .expect(400);
+    });
+
     it('matches the send however its numbers are written', async () => {
       const web = await webSession();
       const { key } = await register(web);

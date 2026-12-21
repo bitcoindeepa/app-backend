@@ -52,6 +52,37 @@ describe('isSessionLocked', () => {
 });
 
 describe('approvalKey', () => {
+  it('binds an invoice payment to the invoice, its payment key and wallet', () => {
+    const body = { invoice: 'lnbc10u1pinvoice', idempotency_key: 'k1' };
+    const key = approvalKey('p2p_invoice', body);
+    expect(key).toMatch(/^p2p_invoice:[0-9a-f]{64}:k1$/);
+    // The same invoice as the bot reads it
+    expect(
+      approvalKey('p2p_invoice', {
+        ...body,
+        invoice: ' LIGHTNING:LNBC10U1PINVOICE ',
+      }),
+    ).toBe(key);
+    expect(
+      approvalKey('p2p_invoice', { ...body, invoice: 'lnbc20u1pother' }),
+    ).not.toBe(key);
+    expect(
+      approvalKey('p2p_invoice', { ...body, idempotency_key: 'k2' }),
+    ).not.toBe(key);
+    expect(approvalKey('p2p_invoice', { ...body, wallet_id: 'W1' })).toMatch(
+      /^p2p_invoice@w1:/,
+    );
+    // Never the same key as a send
+    expect(key).not.toBe(
+      approvalKey('p2p_send', { ...body, to_telegram_id: 1, amount: 1 }),
+    );
+    expect(approvalKey('p2p_invoice', { idempotency_key: 'k' })).toBeNull();
+    expect(
+      approvalKey('p2p_invoice', { invoice: '  ', idempotency_key: 'k' }),
+    ).toBeNull();
+    expect(approvalKey('p2p_invoice', { invoice: 'lnbc1' })).toBeNull();
+  });
+
   it('binds a send to its recipient, amount and payment key', () => {
     const body = {
       to_telegram_id: 100000002,
