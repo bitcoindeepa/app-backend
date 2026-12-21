@@ -16,7 +16,13 @@ import {
   type P2pBotResponse,
   type P2pCaller,
 } from './p2p-bot.client';
-import type { P2pInitDto, P2pResolveDto, P2pSendDto } from './dto/p2p.dto';
+import type {
+  P2pInitDto,
+  P2pInvoiceDecodeDto,
+  P2pInvoicePayDto,
+  P2pResolveDto,
+  P2pSendDto,
+} from './dto/p2p.dto';
 import { RedisService } from '../redis/redis.service';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
@@ -277,6 +283,56 @@ export class P2pService {
     );
     if (result.body.status === 'completed') {
       await this.clearWalletCaches(userId, dto.to_telegram_id);
+      await this.redis.del(CacheKeys.transaction.dcaSummary(userId, botUserId));
+    }
+    return this.withValueAtSend(result);
+  }
+
+  /**
+   * What a bolt11 invoice asks for (amount, description, expiry,
+   * `over_limit`), for the review screen. Read only: nothing is paid.
+   */
+  async decodeInvoice(
+    botUserId: string,
+    dto: P2pInvoiceDecodeDto,
+  ): Promise<P2pResult> {
+    const result = await this.call(
+      'POST',
+      `${P2P_PATH}/invoice/decode`,
+      user(botUserId),
+      'read',
+      { invoice: dto.invoice },
+    );
+    // The bot's amount_lkr is a display string from another price feed
+    const body = { ...result.body };
+    delete body.amount_lkr;
+    return { status: result.status, body };
+  }
+
+  /**
+   * Pays a bolt11 invoice from the wallet the bot names `botUserId`. The bot
+   * waits up to 15 s, then answers 202 in_flight (poll the transfer). It
+   * never pays an invoice twice, and the same idempotency key always
+   * returns the same transfer.
+   */
+  async payInvoice(
+    userId: string,
+    dto: P2pInvoicePayDto,
+    botUserId = userId,
+  ): Promise<P2pResult> {
+    const result = await this.call(
+      'POST',
+      `${P2P_PATH}/invoice/pay`,
+      user(botUserId),
+      'spend',
+      {
+        invoice: dto.invoice,
+        ...(dto.memo ? { memo: dto.memo } : {}),
+        idempotency_key: dto.idempotency_key,
+      },
+    );
+    if (result.body.status === 'completed') {
+      await this.redis.del(CacheKeys.transaction.dcaSummary(userId));
       await this.redis.del(CacheKeys.transaction.dcaSummary(userId, botUserId));
     }
     return this.withValueAtSend(result);

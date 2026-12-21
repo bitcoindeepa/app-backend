@@ -29,8 +29,12 @@ export interface P2pBotResponse {
 
 /** The bot rejects P2P bodies over 16 KiB */
 const MAX_BODY_BYTES = 16 * 1024;
-/** Internal sends run synchronously in the request */
+/**
+ * Internal sends run synchronously in the request, and an invoice payment
+ * waits up to 15 s for the payment to settle
+ */
 const SEND_TIMEOUT_MS = 60_000;
+const SLOW_PATHS = ['/send', '/invoice/pay'];
 
 export const P2P_KEY_ENV = 'BITCOINDEEPA_PRIVATE_KEY_PEM';
 
@@ -127,7 +131,10 @@ export class P2pBotClient {
       validateStatus: () => true,
       headers: { 'Content-Type': 'application/json', ...who, ...signed },
       timeout:
-        timeoutMs ?? (path.endsWith('/send') ? SEND_TIMEOUT_MS : this.timeout),
+        timeoutMs ??
+        (SLOW_PATHS.some((slow) => path.endsWith(slow))
+          ? SEND_TIMEOUT_MS
+          : this.timeout),
     });
     return { status: response.status, body: response.data };
   }
