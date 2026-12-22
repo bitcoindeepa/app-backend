@@ -473,6 +473,31 @@ class EnvironmentVariables {
   @IsString()
   LARK_KYC_WEBHOOK_SECRET?: string;
 
+  // Web Push (the web/PWA app's notifications, like CeyFi): a VAPID key pair,
+  // base64url (`bun run push:vapid-keys`). Both unset = push off: nothing is
+  // sent and GET /push/key answers null, so the app hides the switch.
+  // Changing the pair makes every device subscribe again (the app does it on
+  // its next start). VAPID_SUBJECT: a mailto: or https: contact for the push
+  // services (default mailto:support@bitcoindeepa.com)
+  @ValidateIf(whenSet('VAPID_PUBLIC_KEY'))
+  @Matches(/^B[A-Za-z0-9_-]{86}$/, {
+    message: 'VAPID_PUBLIC_KEY must be a base64url P-256 public key (87 chars)',
+  })
+  VAPID_PUBLIC_KEY?: string;
+
+  @ValidateIf(whenSet('VAPID_PRIVATE_KEY'))
+  @Matches(/^[A-Za-z0-9_-]{43}$/, {
+    message:
+      'VAPID_PRIVATE_KEY must be a base64url P-256 private key (43 chars)',
+  })
+  VAPID_PRIVATE_KEY?: string;
+
+  @ValidateIf(whenSet('VAPID_SUBJECT'))
+  @Matches(/^(mailto:\S+@\S+|https:\/\/\S+)$/, {
+    message: 'VAPID_SUBJECT must be a mailto: or https: URL',
+  })
+  VAPID_SUBJECT?: string;
+
   // Bitcoin / fees
   @IsOptional()
   @IsIn(['true', 'false'])

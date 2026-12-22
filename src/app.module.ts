@@ -22,6 +22,8 @@ import { PasskeyModule } from './modules/passkey/passkey.module';
 import { AuditModule } from './modules/audit/audit.module';
 import { EmailModule } from './modules/email/email.module';
 import { McpModule } from './modules/mcp/mcp.module';
+import { NotificationModule } from './modules/notification/notification.module';
+import { NotificationApiModule } from './modules/notification/notification-api.module';
 import { isMcpEnabled } from './modules/mcp/mcp-config.util';
 import { StatsModule } from './modules/stats/stats.module';
 import { validateEnv } from './config/env.validation';
@@ -32,6 +34,8 @@ import { validateEnv } from './config/env.validation';
     ScheduleModule.forRoot(),
     RedisModule,
     MemberWalletModule,
+    NotificationModule,
+    NotificationApiModule,
     SubscriptionModule,
     PackageModule,
     AuthModule,
