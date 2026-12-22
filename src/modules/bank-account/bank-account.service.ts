@@ -165,6 +165,9 @@ export interface PayoutPickerItem extends UserBankAccountView {
 /** How often a list of the member's accounts may ask CeyPass (its webhook keeps us current between) */
 const CEYPASS_SYNC_EVERY_SECONDS = 10;
 
+/** A CeyPass bank decision older than this is not news to the member */
+const DECISION_NEWS_DAYS = 3;
+
 const lastFour = (masked: string) => masked.replace(/\D/g, '').slice(-4);
 
 const ceypassRequired = (message: string) =>
@@ -216,8 +219,36 @@ export class BankAccountService implements OnModuleInit {
   onModuleInit(): void {
     // CeyPass decided (or the member removed) an account: read them again
     this.ceypassEvents.on('bank_account.updated', (userId, linkId) =>
-      this.syncFromCeyPass(userId, linkId),
+      this.onCeyPassUpdate(userId, linkId),
     );
+  }
+
+  /**
+   * `bank_account.updated`: keep the payout account usable, then tell the
+   * member about accounts CeyPass verified or rejected in the last
+   * DECISION_NEWS_DAYS (older decisions are not news, e.g. after this
+   * shipped). One notice per account, and per rejection.
+   */
+  private async onCeyPassUpdate(userId: string, linkId: string): Promise<void> {
+    const accounts = await this.ceypass.listBankAccounts(linkId);
+    await this.ensureChosen(userId, linkId, accounts);
+    const since = Date.now() - DECISION_NEWS_DAYS * 24 * 60 * 60 * 1000;
+    for (const account of accounts) {
+      if (!account.reviewedAt) continue;
+      if (new Date(account.reviewedAt).getTime() < since) continue;
+      const notice = {
+        id: `ceypass:${account.id}`,
+        user_id: userId,
+        bank_name: account.bankName,
+        account_number: account.accountNumberMasked,
+        reviewed_at: account.reviewedAt,
+      };
+      if (account.status === 'VERIFIED') {
+        await this.inbox.bankAccountVerified(notice);
+      } else if (account.status === 'REJECTED') {
+        await this.inbox.bankAccountRejected(notice);
+      }
+    }
   }
 
   /**

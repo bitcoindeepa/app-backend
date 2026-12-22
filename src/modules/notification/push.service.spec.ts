@@ -1,4 +1,4 @@
-import { isPushServiceUrl } from './push.service';
+import { isGone, isPushServiceUrl, refusalReason } from './push.service';
 
 describe('isPushServiceUrl', () => {
   it.each([
@@ -23,5 +23,35 @@ describe('isPushServiceUrl', () => {
     'not a url',
   ])('refuses %s', (url) => {
     expect(isPushServiceUrl(url)).toBe(false);
+  });
+});
+
+describe('refusals', () => {
+  it("reads Apple's JSON reason, else the text", () => {
+    expect(refusalReason('{"reason":"BadJwtToken"}')).toBe('BadJwtToken');
+    expect(
+      refusalReason('push subscription has unsubscribed or expired.\n'),
+    ).toBe('push subscription has unsubscribed or expired.');
+    expect(refusalReason('')).toBeNull();
+    expect(refusalReason('x'.repeat(5000))).toHaveLength(1000);
+  });
+
+  it('ends a subscription the browser dropped', () => {
+    expect(isGone(404, null)).toBe(true);
+    expect(isGone(410, 'Gone')).toBe(true);
+    expect(isGone(403, null)).toBe(true);
+    expect(isGone(403, 'the key does not match the subscription')).toBe(true);
+  });
+
+  it('keeps it when the 403 blames our own VAPID token', () => {
+    expect(isGone(403, 'BadJwtToken')).toBe(false);
+    expect(isGone(403, 'ExpiredJwtToken')).toBe(false);
+    expect(isGone(403, 'InvalidProviderToken')).toBe(false);
+  });
+
+  it('keeps it on anything else', () => {
+    expect(isGone(400, null)).toBe(false);
+    expect(isGone(401, null)).toBe(false);
+    expect(isGone(500, null)).toBe(false);
   });
 });

@@ -306,6 +306,39 @@ export class InboxService {
     });
   }
 
+  /**
+   * KYC reached a result on CeyPass (kyc.updated). CeyPass gives no session
+   * or decision id, so a result is told when it differs from the last KYC
+   * notice the member got, keyed on that notice: a repeated event finds it
+   * already told, and two at once write one row. A second failure straight
+   * after a first (no review between) is not told again.
+   */
+  async kycChanged(
+    userId: string,
+    status: KycStatus.APPROVED | KycStatus.DECLINED | KycStatus.IN_REVIEW,
+  ): Promise<void> {
+    await this.safe('KYC', async () => {
+      const last = await this.knex<NotificationRow>('notification')
+        .where({ user_id: userId })
+        .whereIn('kind', [
+          `KYC_${KycStatus.APPROVED}`,
+          `KYC_${KycStatus.DECLINED}`,
+          `KYC_${KycStatus.IN_REVIEW}`,
+        ])
+        .orderBy([
+          { column: 'created_at', order: 'desc' },
+          { column: 'id', order: 'desc' },
+        ])
+        .first('id', 'kind');
+      if (last?.kind === `KYC_${status}`) return;
+      await this.kycResult(
+        userId,
+        status,
+        `ceypass:after:${last?.id ?? 'none'}`,
+      );
+    });
+  }
+
   async bankAccountVerified(account: {
     id: string;
     user_id: string;

@@ -39,7 +39,10 @@ describe('Push notifications (e2e)', () => {
   let ctx: TestContext;
   let inbox: InboxService;
   /** The push service's answers; records each request */
-  let post: jest.SpyInstance<Promise<{ status: number }>, [PushRequest]>;
+  let post: jest.SpyInstance<
+    Promise<{ status: number; reason?: string | null }>,
+    [PushRequest]
+  >;
   const http = () => request(ctx.app.getHttpServer());
   const auth = (userId = USER) => ({
     Authorization: `Bearer ${ctx.tokenFor(userId)}`,
@@ -59,7 +62,9 @@ describe('Push notifications (e2e)', () => {
     post = jest
       .spyOn(
         ctx.app.get(PushService) as unknown as {
-          post: (r: PushRequest) => Promise<{ status: number }>;
+          post: (
+            r: PushRequest,
+          ) => Promise<{ status: number; reason?: string | null }>;
         },
         'post',
       )
@@ -321,6 +326,15 @@ describe('Push notifications (e2e)', () => {
       post.mockResolvedValue({ status: 403 });
       await inbox.notify(USER, notice);
       expect(await subs()).toHaveLength(0);
+    });
+
+    it('keeps the device when a 403 blames our own VAPID token (Apple BadJwtToken)', async () => {
+      await register(device('iphone')).expect(200);
+      post.mockResolvedValue({ status: 403, reason: 'BadJwtToken' });
+      await inbox.notify(USER, notice);
+      expect(await subs()).toEqual([
+        expect.objectContaining({ failing_since: expect.any(Date) }),
+      ]);
     });
 
     it('drops a device after a week of failures, not before', async () => {

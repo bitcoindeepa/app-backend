@@ -76,13 +76,48 @@ export const DROP_FAILING_AFTER_DAYS = 7;
  * no longer accepts it. The app subscribes again on its next start.
  */
 const GONE_STATUSES = new Set([403, 404, 410]);
+/**
+ * A 403 that blames our own credentials, not the device: Apple answers
+ * `{"reason":"BadJwtToken"}` (or ExpiredJwtToken, InvalidProviderToken...)
+ * when our VAPID token is wrong. Deleting on that would drop every iOS
+ * device after a bad key or subject, so it counts as a failure instead.
+ */
+const OUR_CREDENTIALS_REASON = /jwt|providertoken/i;
+/** The most of a refusal's body we read for its reason */
+const MAX_REASON_CHARS = 1_000;
+
+/** The reason in a push service's refusal: Apple's JSON `reason`, else the text */
+export function refusalReason(body: string): string | null {
+  const text = body.trim().slice(0, MAX_REASON_CHARS);
+  if (!text) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof (parsed as { reason?: unknown }).reason === 'string'
+    ) {
+      return (parsed as { reason: string }).reason;
+    }
+  } catch {
+    // Not JSON: the text is the reason
+  }
+  return text;
+}
+
+/** True when a refusal ends the subscription (see GONE_STATUSES) */
+export function isGone(status: number, reason: string | null): boolean {
+  if (!GONE_STATUSES.has(status)) return false;
+  return !(status === 403 && reason && OUR_CREDENTIALS_REASON.test(reason));
+}
 
 /**
  * Web Push delivery (like CeyFi's CeyfiPushService). One row per browser /
  * installed PWA, tied to the session that registered it: only devices whose
  * session is live get pushes, so a logout (one device or all), a revoked or
  * an expired session stops them. Delivery is best effort: a dead
- * subscription (403/404/410 from the push service) is deleted, anything else
+ * subscription (403/404/410 from the push service, but not a 403 that
+ * blames our own VAPID token) is deleted, anything else
  * is logged and kept for up to DROP_FAILING_AFTER_DAYS of failures. Without
  * VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY nothing is sent and `GET /push/key`
  * answers null, so the app hides the switch.
@@ -280,7 +315,9 @@ export class PushService {
   }
 
   /** The HTTP call to the push service; a seam for tests */
-  protected async post(request: PushRequest): Promise<{ status: number }> {
+  protected async post(
+    request: PushRequest,
+  ): Promise<{ status: number; reason?: string | null }> {
     const response = await fetch(request.url, {
       method: 'POST',
       headers: request.headers,
@@ -288,7 +325,9 @@ export class PushService {
       redirect: 'error',
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
-    return { status: response.status };
+    if (response.ok) return { status: response.status };
+    const body = await response.text().catch(() => '');
+    return { status: response.status, reason: refusalReason(body) };
   }
 
   private async deliver(
@@ -298,6 +337,7 @@ export class PushService {
     const keys = this.vapid();
     if (!keys) return false;
     let status: number | null = null;
+    let reason: string | null = null;
     try {
       const request = buildPushRequest(
         { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth },
@@ -308,7 +348,9 @@ export class PushService {
           urgency: payload.category === 'MONEY' ? 'high' : 'normal',
         },
       );
-      ({ status } = await this.post(request));
+      const answer = await this.post(request);
+      status = answer.status;
+      reason = answer.reason ?? null;
       if (status >= 200 && status < 300) {
         await this.knex('push_subscription').where({ id: sub.id }).update({
           last_sent_at: this.knex.fn.now(),
@@ -323,14 +365,14 @@ export class PushService {
       );
     }
     try {
-      if (status !== null && GONE_STATUSES.has(status)) {
+      if (status !== null && isGone(status, reason)) {
         // The browser dropped the subscription (uninstalled, permission
         // revoked, expired), or it was made with another VAPID key
         await this.knex('push_subscription').where({ id: sub.id }).delete();
       } else {
         if (status !== null) {
           this.logger.warn(
-            `Push to ${sub.platform} device ${sub.id} refused (HTTP ${status})`,
+            `Push to ${sub.platform} device ${sub.id} refused (HTTP ${status}${reason ? `: ${reason.slice(0, 200)}` : ''})`,
           );
         }
         await this.knex('push_subscription')
