@@ -9,6 +9,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   RawBodyRequest,
   Req,
   UnauthorizedException,
@@ -85,11 +86,11 @@ export class SellController {
   )
   @HttpCode(HttpStatus.OK)
   confirm(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
   ) {
     return this.telegramLogger.trackAction('💸 Sell sats', user, () =>
-      this.sellService.confirm(user.id, id),
+      this.sellService.confirm(user.id, id, user),
     );
   }
 
@@ -108,10 +109,10 @@ export class SellController {
   @RequirePasskeyApproval('sell_pay')
   @HttpCode(HttpStatus.OK)
   pay(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
   ) {
-    return this.sellService.payInApp(user.id, id);
+    return this.sellService.payInApp(user.id, id, user);
   }
 
   /** Withdraw a sale the user hasn't paid yet */
@@ -129,8 +130,13 @@ export class SellController {
   @Get('orders')
   @UseGuards(ConditionalAuthGuard)
   @AllowWithoutCeyPass()
-  listOrders(@CurrentUser() user: JwtPayload) {
-    return this.sellService.listOrders(user.id);
+  listOrders(
+    @CurrentUser() user: JwtPayload,
+    /** Only the sales of this wallet of theirs (none of another member's) */
+    @Query('wallet_id', new ParseUUIDPipe({ optional: true }))
+    walletId?: string,
+  ) {
+    return this.sellService.listOrders(user.id, walletId);
   }
 
   @Get('orders/:id')

@@ -1,4 +1,4 @@
-import { isAccountId } from '../user/member-id';
+import { accountIdOf, isAccountId } from '../user/member-id';
 import {
   BadRequestException,
   Injectable,
@@ -28,7 +28,13 @@ import {
 import { RedisService } from '../redis/redis.service';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
-import type { SelectedWallet } from '../member-wallet/member-wallet';
+import {
+  botUserOf,
+  walletLabel,
+  type MemberWallet,
+  type MemberWalletKind,
+  type SelectedWallet,
+} from '../member-wallet/member-wallet';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
   BitcoinDeepaService,
@@ -896,6 +902,7 @@ export class TransactionService {
 
     const trx = await this.knexService.knex.transaction();
     try {
+      await this.lockOwner(trx, order_id, subscription_id);
       let link: PaymentLink;
       let subscription: Subscription | null = null;
       let order: BuyOrderRow | null = null;
@@ -1389,6 +1396,33 @@ export class TransactionService {
       `Created subscription ${subscription_id} for user ${user_id}, package ${package_id} (first status: ${status})`,
     );
     return { subscription, created: true };
+  }
+
+  /**
+   * Holds off a switchover joining this payment's member into another one
+   * (it locks the member, then moves these records) until this commits; or
+   * waits for it, so the records read next name the member who was kept.
+   * Always the member first: the two can't deadlock. NO KEY UPDATE, as
+   * activateIfFirstSuccess: no waiting on inserts' FK share locks.
+   */
+  private async lockOwner(
+    trx: Knex.Transaction,
+    order_id: string,
+    subscription_id: string | undefined,
+  ): Promise<void> {
+    type Owner = { user_id: string | null } | undefined;
+    const owner =
+      (subscription_id
+        ? await trx('subscription')
+            .where('payhere_sub_id', subscription_id)
+            .first<Owner>('user_id')
+        : undefined) ??
+      (await trx('buy_order')
+        .where('order_id', order_id)
+        .first<Owner>('user_id'));
+    if (owner?.user_id) {
+      await trx('user').where('id', owner.user_id).forNoKeyUpdate().first('id');
+    }
   }
 
   private async assertOrderIdUnused(
@@ -2067,10 +2101,13 @@ export class TransactionService {
     },
   >(
     rows: T[],
+    /** Whose history it is: the other side may be another of their wallets */
+    userId?: string,
   ): Promise<
     (T & {
       counterparty_username: string | null;
       counterparty_avatar_seed: string | null;
+      counterparty_wallet: { kind: MemberWalletKind; label: string } | null;
     })[]
   > {
     // The other side: their account ID when the bot gives one (a wallet
@@ -2127,6 +2164,17 @@ export class TransactionService {
               'username',
               'avatar_seed',
             );
+    // Also one closed since: it was theirs when the sats moved
+    const own = new Map<string, MemberWallet>();
+    if (userId && rows.length > 0) {
+      const wallets = await this.knexService
+        .knex<MemberWallet>('member_wallet')
+        .where('user_id', userId);
+      for (const w of wallets) {
+        own.set(accountIdOf(botUserOf(w)), w);
+        if (w.telegram_id) own.set(String(w.telegram_id), w);
+      }
+    }
     const byAccount = new Map<string, Member>();
     const byTelegram = new Map<string, Member>();
     for (const m of members) {
@@ -2140,8 +2188,14 @@ export class TransactionService {
       const m =
         (account ? byAccount.get(account) : undefined) ??
         (telegram ? byTelegram.get(telegram) : undefined);
+      const wallet =
+        (account ? own.get(account) : undefined) ??
+        (telegram ? own.get(telegram) : undefined);
       return {
         ...row,
+        counterparty_wallet: wallet
+          ? { kind: wallet.kind, label: walletLabel(wallet) }
+          : null,
         counterparty_username: m?.username ?? null,
         counterparty_avatar_seed: m?.avatar_seed ?? null,
       };

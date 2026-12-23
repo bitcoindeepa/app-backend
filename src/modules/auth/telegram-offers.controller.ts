@@ -18,7 +18,7 @@ import { CurrentUser } from './user.decorator';
 import { webOnly } from '../member-wallet/member-wallet';
 import {
   TelegramOffersService,
-  type TelegramOffer,
+  type TelegramOffers,
 } from './telegram-offers.service';
 
 type RequestUser = RequestWithUser['user'];
@@ -36,11 +36,9 @@ export class TelegramOffersController {
   constructor(private readonly offers: TelegramOffersService) {}
 
   @Get()
-  async list(
-    @CurrentUser() user: RequestUser,
-  ): Promise<{ offers: TelegramOffer[] }> {
+  async list(@CurrentUser() user: RequestUser): Promise<TelegramOffers> {
     if (user.sessionKind !== 'web') throw webOnly();
-    return { offers: await this.offers.offersFor(user.id) };
+    return this.offers.offersFor(user.id);
   }
 
   /**

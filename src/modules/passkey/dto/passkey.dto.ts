@@ -43,19 +43,24 @@ export class UnlockDto {
 }
 
 /**
- * The action an approval is for: a send (same fields as POST /p2p/send), an
- * invoice payment (same fields as POST /p2p/invoice/pay) or a sale payment
- * (POST /sell/orders/:id/pay)
+ * The action an approval is for: a send (same fields as POST /p2p/send), a
+ * move between own wallets (as POST /wallets/move), an invoice payment (same
+ * fields as POST /p2p/invoice/pay) or a sale payment (POST
+ * /sell/orders/:id/pay)
  */
 export class ApprovalOptionsDto {
-  @IsIn(['p2p_send', 'p2p_invoice', 'sell_pay'])
-  action!: 'p2p_send' | 'p2p_invoice' | 'sell_pay';
+  @IsIn(['p2p_send', 'wallet_move', 'p2p_invoice', 'sell_pay'])
+  action!: 'p2p_send' | 'wallet_move' | 'p2p_invoice' | 'sell_pay';
 
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
   to_telegram_id?: number;
+
+  @IsOptional()
+  @IsUUID()
+  to_wallet_id?: string;
 
   @IsOptional()
   @Type(() => Number)

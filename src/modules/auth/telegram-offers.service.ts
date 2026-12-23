@@ -28,6 +28,18 @@ export interface TelegramOffer {
 }
 
 /**
+ * `offers`: can be added from the web now. `open_in_telegram`: linked to
+ * their CeyPass but holding sats in the bot (or the bot didn't say), so the
+ * web only links to the Mini App: that account's own launch adds it.
+ */
+export interface TelegramOffers {
+  offers: TelegramOffer[];
+  open_in_telegram: TelegramOffer[];
+}
+
+const NONE: TelegramOffers = { offers: [], open_in_telegram: [] };
+
+/**
  * Telegram accounts the member's CeyPass account shares (scope `telegram`)
  * that could become their wallets, worked out live (nothing is stored but a
  * short cache): the web asks "Add @name as a wallet?" and only adds one they
@@ -57,33 +69,42 @@ export class TelegramOffersService implements OnModuleInit {
   }
 
   /** None when CeyPass is off, their link is dead, or CeyPass doesn't answer */
-  async offersFor(userId: string): Promise<TelegramOffer[]> {
+  async offersFor(userId: string): Promise<TelegramOffers> {
     const linkId = await this.linkOf(userId);
-    if (!linkId) return [];
+    if (!linkId) return NONE;
     try {
       const key = CacheKeys.wallet.telegramOffers(userId);
-      let offers = await this.redis.get<TelegramOffer[]>(key);
-      if (!offers) {
+      let found = await this.redis.get<TelegramOffers>(key);
+      // A list cached by the previous version: read again
+      if (!found || !Array.isArray(found.open_in_telegram)) {
         const accounts = await this.linkedTelegram(linkId);
-        const found = await this.switchover.offersFor(userId, accounts);
-        offers = found.offers.map(toOffer);
+        const live = await this.switchover.offersFor(userId, accounts);
+        found = {
+          offers: live.offers.map(toOffer),
+          open_in_telegram: live.inTelegram.map(toOffer),
+        };
         // The bot didn't answer about one: ask again next time, not in 10 min
-        if (found.complete) {
-          await this.redis.set(key, offers, { ttl: OFFERS_TTL_SECONDS });
+        if (live.complete) {
+          await this.redis.set(key, found, { ttl: OFFERS_TTL_SECONDS });
         }
       }
-      if (!offers.length) return [];
+      if (!found.offers.length && !found.open_in_telegram.length) return NONE;
       // Kept up to 10 min: one may have become their wallet meanwhile (a
       // Mini App launch from that account)
       const theirs = new Set(
         (await this.wallets.walletsOf(userId)).map((w) => w.telegram_id),
       );
-      return offers.filter((offer) => !theirs.has(offer.telegram_id));
+      const notTheirs = (offer: TelegramOffer) =>
+        !theirs.has(offer.telegram_id);
+      return {
+        offers: found.offers.filter(notTheirs),
+        open_in_telegram: found.open_in_telegram.filter(notTheirs),
+      };
     } catch (error) {
       this.logger.warn(
         `Telegram offers for ${userId} not read: ${errorMessage(error)}`,
       );
-      return [];
+      return NONE;
     }
   }
 

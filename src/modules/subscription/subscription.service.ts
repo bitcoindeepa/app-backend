@@ -1,5 +1,10 @@
 import { toApiNumber } from '../../common/money';
-import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { KnexService } from '../knex/knex.service';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { PayHereService } from '../payhere/payhere.service';
@@ -54,13 +59,22 @@ export class SubscriptionService {
     /** The wallet the plan pays into (the request's; undefined: the primary) */
     wallet_id?: string,
   ): Promise<void> {
-    await this.knexService.knex('buy_order').insert({
-      order_id,
-      user_id,
-      wallet_id:
-        wallet_id ?? (await this.memberWallets.primaryWalletIdFor(user_id)),
-      package_id,
-      replaces_payhere_sub_id: replaces_payhere_sub_id ?? null,
+    await this.knexService.knex.transaction(async (trx) => {
+      const member = await trx('user')
+        .where('id', user_id)
+        .forNoKeyUpdate()
+        .first<{ retired_at: Date | null } | undefined>('retired_at');
+      // Joined into another member a moment ago: signed out, sign in again
+      if (member?.retired_at) throw new UnauthorizedException();
+      await trx('buy_order').insert({
+        order_id,
+        user_id,
+        wallet_id:
+          wallet_id ??
+          (await this.memberWallets.primaryWalletIdFor(user_id, trx)),
+        package_id,
+        replaces_payhere_sub_id: replaces_payhere_sub_id ?? null,
+      });
     });
   }
 

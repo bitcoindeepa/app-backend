@@ -561,12 +561,8 @@ describe('Bank account verification (e2e)', () => {
         accountNumber: string;
         accountName: string;
       };
-      // supertest closes a server it started itself once a request ends, and
-      // that close waits for B, which is still open: listen here instead
-      const server = ctx.app.getHttpServer();
       let releaseB!: () => void;
       const bGate = new Promise<void>((r) => (releaseB = r));
-      await new Promise<void>((r) => server.listen(0, r));
       try {
         const id = await submitBankAccount(ctx, USER);
         let enteredB!: () => void;
@@ -607,7 +603,6 @@ describe('Bank account verification (e2e)', () => {
         expect(b.body).toEqual({ id, status: 'VERIFIED' });
       } finally {
         releaseB(); // so a failed assertion doesn't leave B open
-        await new Promise((r) => server.close(r));
       }
     });
 

@@ -124,6 +124,8 @@ export interface CeyPassLoginResult {
   linkSessionId: string | null;
   /** That Mini App launch's Telegram account (null on the web) */
   linkTelegramId: string | null;
+  /** That connect may only renew the link they have (connectCeyPass) */
+  linkSameOnly: boolean;
 }
 
 /** A sign-in in progress, kept only in the browser's attempt cookie */
@@ -136,6 +138,7 @@ interface Attempt {
   linkSessionId?: string | null;
   /** That launch's Telegram account (null on the web) */
   linkTelegramId?: string | null;
+  linkSameOnly?: boolean;
   /** ms since the epoch */
   expiresAt: number;
 }
@@ -282,6 +285,7 @@ export class CeyPassOidcService {
     linkUserId?: string | null;
     linkSessionId?: string | null;
     linkTelegramId?: string | null;
+    linkSameOnly?: boolean;
     codeVerifier?: string;
     forceConsent?: boolean;
     switchAccount?: boolean;
@@ -298,6 +302,7 @@ export class CeyPassOidcService {
       linkUserId: params.linkUserId ?? null,
       linkSessionId: params.linkSessionId ?? null,
       linkTelegramId: params.linkTelegramId ?? null,
+      linkSameOnly: params.linkSameOnly === true,
       expiresAt: Date.now() + LOGIN_ATTEMPT_TTL_MS,
     });
 
@@ -372,6 +377,7 @@ export class CeyPassOidcService {
       linkUserId: attempt.linkUserId,
       linkSessionId: attempt.linkSessionId ?? null,
       linkTelegramId: attempt.linkTelegramId ?? null,
+      linkSameOnly: attempt.linkSameOnly === true,
     };
   }
 

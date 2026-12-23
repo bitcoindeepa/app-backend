@@ -108,6 +108,13 @@ export const looksLikeSessionToken = (token: string): boolean =>
  * to the client once (cookie on the web, response body in the Mini App); only
  * its SHA-256 is stored, so a DB leak doesn't leak usable tokens.
  */
+/** The member's columns a sign-in is checked against (createIf) */
+export interface SessionBasis {
+  id: string;
+  telegram_id: string | null;
+  ceypass_link_id: string | null;
+}
+
 @Injectable()
 export class SessionService {
   private readonly logger = new Logger(SessionService.name);
@@ -124,6 +131,7 @@ export class SessionService {
     meta: { userAgent?: string; ip?: string } = {},
     /** The Mini App's wallet (the Telegram account it was opened from) */
     walletId: string | null = null,
+    db: Knex = this.knex,
   ): Promise<CreatedSession> {
     const policy = SESSION_POLICY[kind];
     const token = randomBytes(32).toString('base64url');
@@ -132,7 +140,7 @@ export class SessionService {
     const idleExpiresAt = new Date(
       Math.min(now + policy.idleMs, absoluteExpiresAt.getTime()),
     );
-    const [row] = await this.knex('user_session')
+    const [row] = await db('user_session')
       .insert({
         user_id: userId,
         token_hash: hashToken(token),
@@ -145,6 +153,32 @@ export class SessionService {
       })
       .returning<{ id: string }[]>('id');
     return { token, sessionId: row.id, idleExpiresAt, absoluteExpiresAt };
+  }
+
+  /**
+   * The same, only while what the sign-in was based on still holds (`still`,
+   * read under the member's row lock); null otherwise. A sign-in waits on
+   * CeyPass and the bot, and support may take the link off and end every
+   * session meanwhile: either that sees this session, or this sees that.
+   */
+  async createIf(
+    still: (member: SessionBasis, trx: Knex.Transaction) => Promise<boolean>,
+    ...[userId, kind, meta, walletId]: [
+      userId: string,
+      kind: SessionKind,
+      meta?: { userAgent?: string; ip?: string },
+      walletId?: string | null,
+    ]
+  ): Promise<CreatedSession | null> {
+    return this.knex.transaction(async (trx) => {
+      const member = await trx<SessionBasis>('user')
+        .where('id', userId)
+        .whereNull('retired_at')
+        .forShare()
+        .first('id', 'telegram_id', 'ceypass_link_id');
+      if (!member || !(await still(member, trx))) return null;
+      return this.create(userId, kind, meta, walletId, trx);
+    });
   }
 
   /**
@@ -236,13 +270,21 @@ export class SessionService {
    */
   async legacyMember(
     id: string,
-  ): Promise<{ id: string; ceypassOnHold: boolean }> {
-    const row = await this.knex('user')
-      .where(isTelegramId(id) ? 'telegram_id' : 'id', id)
-      .first<{ id: string; ceypass_state: string | null } | undefined>(
-        'id',
-        'ceypass_state',
-      );
+  ): Promise<{ id: string; ceypassOnHold: boolean } | null> {
+    type Row =
+      | { id: string; ceypass_state: string | null; retired_at: Date | null }
+      | undefined;
+    const by = (column: 'telegram_id' | 'id') =>
+      this.knex('user')
+        .where(column, id)
+        .first<Row>('id', 'ceypass_state', 'retired_at');
+    // A member with the Telegram ID as `id` may have none in `telegram_id`:
+    // never set, or cleared when they were joined into another one
+    const row =
+      (isTelegramId(id) ? await by('telegram_id') : undefined) ??
+      (await by('id'));
+    // Joined into another member: signed out, like their sessions
+    if (row?.retired_at) return null;
     return {
       id: row?.id ?? id,
       ceypassOnHold: row?.ceypass_state === 'on_hold',

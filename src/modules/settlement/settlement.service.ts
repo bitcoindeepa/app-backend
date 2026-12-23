@@ -9,6 +9,7 @@ import {
 import { KnexService } from '../knex/knex.service';
 import {
   BitcoinDeepaService,
+  SEND_NOT_SENT,
   type FundTransferResponse,
 } from '../bitcoindeepa/bitcoindeepa.service';
 import {
@@ -74,6 +75,7 @@ interface UnsettledTransaction {
   satoshis_purchased: number | string; // bigint: pg returns a string
   retry_count: number;
   user_id: string;
+  wallet_id: string | null;
   /** The payment's wallet (member_wallet), null = the member's own */
   wallet_kind: MemberWalletKind | null;
   wallet_telegram_id: string | null;
@@ -132,6 +134,7 @@ export class SettlementService {
             't.created_at',
             't.settlement_failure',
             't.transfer_memo',
+            't.wallet_id',
             'u.id as user_id',
             'w.kind as wallet_kind',
             'w.telegram_id as wallet_telegram_id',
@@ -214,6 +217,12 @@ export class SettlementService {
         .where('settled', false)
         .where('status', 'SUCCESS')
         .where('retry_count', retry_count)
+        // Still for the wallet and member the snapshot read: support may have
+        // just taken that Telegram account off them
+        .where('user_id', user_id)
+        .whereRaw('wallet_id IS NOT DISTINCT FROM ?::uuid', [
+          transaction.wallet_id,
+        ])
         .whereNull('bot_send_id')
         .whereNull('hold_reason')
         // Put on hold since the snapshot was read: leave it for later
@@ -774,7 +783,7 @@ export class SettlementService {
         );
         continue;
       }
-      if (status.status === 'rejected' || status.status === 'expired') {
+      if (SEND_NOT_SENT.includes(status.status)) {
         await this.stopAwaitingApproval(
           row,
           'APPROVAL_REJECTED',

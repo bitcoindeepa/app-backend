@@ -24,11 +24,15 @@ import {
 } from '../../common/money';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
-import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import {
+  MemberWalletService,
+  type WalletSession,
+} from '../member-wallet/member-wallet.service';
 import { botUserOf, walletRequired } from '../member-wallet/member-wallet';
 import { RedisService } from '../redis/redis.service';
 import {
   BitcoinDeepaService,
+  SEND_NOT_SENT,
   type CollectRequest,
   type CollectResult,
   potSats,
@@ -543,9 +547,22 @@ export class SellService {
     return toSellOrderView(row);
   }
 
-  async listOrders(userId: string, limit = 50): Promise<SellOrderView[]> {
+  async listOrders(
+    userId: string,
+    walletId?: string,
+    limit = 50,
+  ): Promise<SellOrderView[]> {
+    // A sale without a wallet (from before wallets) is the primary wallet's
+    const primary = walletId
+      ? await this.memberWallets.primaryWalletIdFor(userId)
+      : null;
     const rows = await this.knex<SellOrderRow>('sell_order')
       .where('user_id', userId)
+      .where((q) => {
+        if (!walletId) return;
+        void q.where('wallet_id', walletId.toLowerCase());
+        if (primary === walletId.toLowerCase()) void q.orWhereNull('wallet_id');
+      })
       .whereNot('status', SellStatus.EXPIRED)
       .orderBy('created_at', 'desc')
       .limit(limit);
@@ -588,7 +605,16 @@ export class SellService {
    * asking again (syncCollect). Nothing moves until the user approves, in the
    * bot chat or in the app (payInApp).
    */
-  async confirm(userId: string, id: string): Promise<SellOrderView> {
+  async confirm(
+    userId: string,
+    id: string,
+    session: WalletSession = { id: userId },
+  ): Promise<SellOrderView> {
+    // Asks the order's wallet to pay: only a session that may spend from it
+    await this.memberWallets.assertMaySpendFrom(
+      session,
+      await this.memberWallets.walletOfSale(userId, id),
+    );
     type Claim =
       | { kind: 'claimed'; order: SellOrderRow }
       | { kind: 'expired' }
@@ -761,8 +787,19 @@ export class SellService {
    * /p2p/collect/{id}/approve as the signed-in user. Bot errors come back as
    * the P2P relay's (relogin_required, ...).
    */
-  async payInApp(userId: string, id: string): Promise<SellOrderView> {
+  async payInApp(
+    userId: string,
+    id: string,
+    session: WalletSession = { id: userId },
+  ): Promise<SellOrderView> {
     const order = await this.findOrder(userId, id);
+    // The Mini App has no passkey approval: it can't pay from the web
+    // wallet (400 web_only) or another Telegram account's (404), as on
+    // the routes WalletGuard picks a wallet for
+    await this.memberWallets.assertMaySpendFrom(
+      session,
+      await this.memberWallets.walletOfSale(userId, id),
+    );
     if (order.status !== SellStatus.COLLECTING || !order.bot_collect_id) {
       throw new ConflictException('This sale is not waiting for a payment.');
     }
@@ -1329,14 +1366,14 @@ export class SellService {
         }
         return;
       }
-      if (status.status !== 'rejected' && status.status !== 'expired') {
+      if (!SEND_NOT_SENT.includes(status.status)) {
         return this.alertIfRefundOverdue(row); // pending / approved / in_flight
       }
     } else if (status === null) {
       return this.alertIfRefundOverdue(row); // unreadable now: next minute
     }
 
-    // rejected, expired, or the bot doesn't know it: nothing was returned
+    // rejected, expired, failed, or the bot doesn't know it: nothing was returned
     const outcome =
       status === 'NOT_FOUND' ? 'unknown to the bot' : status.status;
     const parked = await this.setStatus(
