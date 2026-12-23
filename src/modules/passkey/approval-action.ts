@@ -1,3 +1,5 @@
+import { createHash } from 'crypto';
+
 /**
  * What a passkey approval approves. The key is stored with the challenge
  * when the app asks for one (POST /passkey/approve/options) and rebuilt from
@@ -7,9 +9,15 @@
  * sides (the tab's X-Wallet-Id, WalletGuard; never the body's): approved
  * from wallet A, a send from wallet B doesn't match its approval. A move
  * between the member's own wallets names both the same way. A sale
- * pays from its own wallet, which the order already names.
+ * pays from its own wallet, which the order already names. An invoice
+ * payment is approved for that invoice (its hash, so any spelling the bot
+ * reads as the same invoice matches), its idempotency key and its wallet.
  */
-export type ApprovalKind = 'p2p_send' | 'wallet_move' | 'sell_pay';
+export type ApprovalKind =
+  | 'p2p_send'
+  | 'wallet_move'
+  | 'p2p_invoice'
+  | 'sell_pay';
 
 export interface ApprovalInput {
   to_telegram_id?: unknown;
@@ -18,6 +26,8 @@ export interface ApprovalInput {
   amount?: unknown;
   idempotency_key?: unknown;
   order_id?: unknown;
+  /** A bolt11 invoice (p2p_invoice) */
+  invoice?: unknown;
   /** The request's wallet (WalletGuard); absent when unresolved */
   wallet_id?: unknown;
 }
@@ -37,6 +47,19 @@ const whole = (value: unknown): number | null => {
   const n = Number(value);
   return Number.isSafeInteger(n) && n >= 1 ? n : null;
 };
+
+/**
+ * The invoice as the bot reads it (trimmed, lower case, without
+ * "lightning:"), hashed so the key stays short. Null when not a string.
+ */
+export function invoiceDigest(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const invoice = value
+    .trim()
+    .toLowerCase()
+    .replace(/^lightning:/, '');
+  return invoice ? createHash('sha256').update(invoice).digest('hex') : null;
+}
 
 /** The action's key, or null when the fields it needs are missing */
 export function approvalKey(
@@ -59,6 +82,13 @@ export function approvalKey(
     const key = part(input.idempotency_key);
     if (!from || !to || amount === null || !key) return null;
     return `wallet_move@${from}:${to}:${amount}:${key}`;
+  }
+  if (kind === 'p2p_invoice') {
+    const invoice = invoiceDigest(input.invoice);
+    const key = part(input.idempotency_key);
+    if (!invoice || !key) return null;
+    const wallet = part(input.wallet_id).toLowerCase();
+    return `p2p_invoice${wallet ? `@${wallet}` : ''}:${invoice}:${key}`;
   }
   const order = part(input.order_id).toLowerCase();
   return order ? `sell_pay:${order}` : null;

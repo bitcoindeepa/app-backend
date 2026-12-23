@@ -64,6 +64,25 @@ export class WalletMoveDto {
   idempotency_key!: string;
 }
 
+export class P2pInvoiceDecodeDto {
+  /** A bolt11 invoice ("lightning:" prefix allowed); the bot checks it */
+  @IsString()
+  @Length(1, 4096)
+  invoice!: string;
+}
+
+export class P2pInvoicePayDto extends P2pInvoiceDecodeDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(280)
+  memo?: string;
+
+  /** A new UUID per payment, reused on every retry of that payment */
+  @IsString()
+  @Length(8, 128)
+  idempotency_key!: string;
+}
+
 export class P2pInitDto {
   /** Recorded like a /start payload, for new bot users only */
   @IsOptional()

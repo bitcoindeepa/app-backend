@@ -367,7 +367,7 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 **P2P** (`/p2p`, needs a full session)
 
-- `GET /p2p/me`, `POST /p2p/resolve`, `POST /p2p/send`, `GET /p2p/transfers/:id`
+- `GET /p2p/me`, `POST /p2p/resolve`, `POST /p2p/send`, `POST /p2p/invoice/decode`, `POST /p2p/invoice/pay` (Lightning invoices), `GET /p2p/transfers/:id`
 
 **Admin** (admin session cookie; each route needs its RBAC feature, read for GET and write otherwise)
 
