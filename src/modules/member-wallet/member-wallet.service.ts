@@ -179,6 +179,35 @@ export class MemberWalletService {
   }
 
   /**
+   * Refuses spending from `wallet` (a route's own wallet, such as a sale's,
+   * that WalletGuard didn't pick) where forRequest would refuse it: the web
+   * passes (its passkey approval covers it), and so does the session's own
+   * wallet. From the Mini App, the member's web wallet is web-only (400
+   * web_only) and any other wallet is 404; a legacy JWT spends from its
+   * primary wallet only (400 web_only). An unknown wallet or member changes
+   * nothing, as there.
+   */
+  async assertMaySpendFrom(
+    session: WalletSession,
+    wallet: MemberWallet | undefined,
+  ): Promise<void> {
+    if (session.sessionKind === 'web' || !wallet) return;
+    const member = await this.knexService
+      .knex<MemberIds>('user')
+      .where('id', session.id)
+      .whereNull('retired_at')
+      .first('id', 'telegram_id');
+    if (!member) return;
+    const own = await this.sessionWalletOf(member, session);
+    if (own?.id === wallet.id) return;
+    if (session.sessionKind !== 'miniapp') throw webOnly();
+    if (wallet.kind === 'web' && isOwnTelegram(member, own)) {
+      throw spendOnTheWeb();
+    }
+    throw walletNotFound();
+  }
+
+  /**
    * The wallet of a Mini App session (or a legacy JWT). A session without
    * one: from before wallets, or the bot didn't answer at launch. It is then
    * the member's primary wallet, unless that would pass their web wallet off

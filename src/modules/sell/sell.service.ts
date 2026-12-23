@@ -24,7 +24,10 @@ import {
 } from '../../common/money';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
-import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import {
+  MemberWalletService,
+  type WalletSession,
+} from '../member-wallet/member-wallet.service';
 import { botUserOf, walletRequired } from '../member-wallet/member-wallet';
 import { RedisService } from '../redis/redis.service';
 import {
@@ -602,7 +605,16 @@ export class SellService {
    * asking again (syncCollect). Nothing moves until the user approves, in the
    * bot chat or in the app (payInApp).
    */
-  async confirm(userId: string, id: string): Promise<SellOrderView> {
+  async confirm(
+    userId: string,
+    id: string,
+    session: WalletSession = { id: userId },
+  ): Promise<SellOrderView> {
+    // Asks the order's wallet to pay: only a session that may spend from it
+    await this.memberWallets.assertMaySpendFrom(
+      session,
+      await this.memberWallets.walletOfSale(userId, id),
+    );
     type Claim =
       | { kind: 'claimed'; order: SellOrderRow }
       | { kind: 'expired' }
@@ -775,8 +787,19 @@ export class SellService {
    * /p2p/collect/{id}/approve as the signed-in user. Bot errors come back as
    * the P2P relay's (relogin_required, ...).
    */
-  async payInApp(userId: string, id: string): Promise<SellOrderView> {
+  async payInApp(
+    userId: string,
+    id: string,
+    session: WalletSession = { id: userId },
+  ): Promise<SellOrderView> {
     const order = await this.findOrder(userId, id);
+    // The Mini App has no passkey approval: it can't pay from the web
+    // wallet (400 web_only) or another Telegram account's (404), as on
+    // the routes WalletGuard picks a wallet for
+    await this.memberWallets.assertMaySpendFrom(
+      session,
+      await this.memberWallets.walletOfSale(userId, id),
+    );
     if (order.status !== SellStatus.COLLECTING || !order.bot_collect_id) {
       throw new ConflictException('This sale is not waiting for a payment.');
     }

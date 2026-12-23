@@ -1251,6 +1251,86 @@ describe('Two wallets kept apart (e2e)', () => {
       ]);
     });
 
+    it("a sale can't be paid or confirmed from the Mini App on the web wallet or another Telegram account's; on its own wallet it can", async () => {
+      // Joined on the web; their Telegram came in through CeyPass
+      const id = randomUUID();
+      const TG = '100000889';
+      await ctx.knex('user').insert({
+        id,
+        account_id: id,
+        ceypass_link_id: LINK,
+        first_name: 'Web',
+        telegram_id: TG,
+        kyc_status: 'APPROVED',
+      });
+      const web = await addWallet(id, { web: randomUUID() });
+      const tg = await addWallet(id, { telegram: TG });
+      const second = await addWallet(id, { telegram: SECOND_TG });
+      const [bank] = await ctx
+        .knex('user_bank_account')
+        .insert({
+          user_id: id,
+          bank_code: 7010,
+          bank_name: 'Bank of Ceylon',
+          account_number: '0012345678',
+          account_name: 'Web Member',
+          status: 'VERIFIED',
+          statement_key: `statements/${id}/s.pdf`,
+        })
+        .returning('id');
+      const later = new Date(Date.now() + 5 * 60_000);
+      const sale = async (wallet: Wallet, status: string) => {
+        const saleId = randomUUID();
+        await ctx.knex('sell_order').insert({
+          id: saleId,
+          user_id: id,
+          user_bank_account_id: bank.id,
+          wallet_id: wallet.id,
+          status,
+          sats: 5000,
+          fee_basis_points: 100,
+          btc_lkr_buying_rate: 21450000,
+          gross_lkr: 1072,
+          fee_lkr: 11,
+          bank_charge_lkr: 30,
+          amount_lkr: 1031,
+          expires_at: later,
+          ...(status === 'COLLECTING'
+            ? { bot_collect_id: `col-${saleId}`, collect_expires_at: later }
+            : {}),
+        });
+        return saleId;
+      };
+      const auth = await session(id, 'miniapp', tg.id);
+      const answer = async (path: string): Promise<[number, unknown]> => {
+        const res = await http().post(path).set(auth);
+        return [res.status, (res.body as { code?: unknown }).code];
+      };
+
+      expect(
+        await answer(`/sell/orders/${await sale(web, 'COLLECTING')}/pay`),
+      ).toEqual([400, 'web_only']);
+      expect(
+        await answer(`/sell/orders/${await sale(second, 'COLLECTING')}/pay`),
+      ).toEqual([404, 'wallet_not_found']);
+      expect(
+        await answer(`/sell/orders/${await sale(web, 'QUOTED')}/confirm`),
+      ).toEqual([400, 'web_only']);
+      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
+      expect(ctx.bitcoinDeepa.createCollect).not.toHaveBeenCalled();
+
+      // Its own wallet's sale is paid as before
+      const own = await sale(tg, 'COLLECTING');
+      ctx.p2pBot.request.mockResolvedValue({
+        status: 200,
+        body: { id: 'p2p-own', status: 'completed' },
+      });
+      await answer(`/sell/orders/${own}/pay`);
+      expect(
+        (ctx.p2pBot.request.mock.calls as BotCall[]).map((c) => c[1]),
+      ).toEqual([`/api/v1/p2p/collect/col-${own}/approve`]);
+    });
+
     it('a paid buy not delivered yet never goes to a Telegram account support removed', async () => {
       await ctx
         .knex('user')
@@ -1343,12 +1423,31 @@ describe('Two wallets kept apart (e2e)', () => {
         ['S-STRAY', OTHER_USER, true],
         ['S-ENDED', OTHER_USER, false],
       ] as const) {
+        const wallet = userId === id ? null : stray.id;
+        // Each plan with its checkout and a payment
+        await ctx.knex('buy_order').insert({
+          order_id: `O-${sub}`,
+          user_id: userId,
+          kind: 'RECURRING',
+          package_id: PACKAGE_WEEKLY,
+          wallet_id: wallet,
+        });
         await ctx.knex('subscription').insert({
           payhere_sub_id: sub,
+          payhere_order_id: `O-${sub}`,
           user_id: userId,
           package_id: PACKAGE_WEEKLY,
           is_active: active,
-          wallet_id: userId === id ? null : stray.id,
+          wallet_id: wallet,
+        });
+        await ctx.knex('transaction').insert({
+          payhere_pay_id: `P-${sub}`,
+          payhere_sub_id: sub,
+          user_id: userId,
+          wallet_id: wallet,
+          status: 'SUCCESS',
+          kind: 'RECURRING',
+          settled: true,
         });
       }
       await ctx.knex('user').where({ id: OTHER_USER }).update({
@@ -1367,7 +1466,32 @@ describe('Two wallets kept apart (e2e)', () => {
         { payhere_sub_id: 'S-KEPT', user_id: id },
         { payhere_sub_id: 'S-STRAY', user_id: OTHER_USER },
       ]);
+      // The plan left behind keeps its checkout and payments; the ended
+      // plan's move with it
+      const owners = async () => ({
+        orders: await ctx
+          .knex('buy_order')
+          .whereIn('order_id', ['O-S-STRAY', 'O-S-ENDED'])
+          .select('order_id', 'user_id')
+          .orderBy('order_id'),
+        payments: await ctx
+          .knex('transaction')
+          .whereIn('payhere_pay_id', ['P-S-STRAY', 'P-S-ENDED'])
+          .select('payhere_pay_id', 'user_id')
+          .orderBy('payhere_pay_id'),
+      });
+      expect(await owners()).toEqual({
+        orders: [
+          { order_id: 'O-S-ENDED', user_id: id },
+          { order_id: 'O-S-STRAY', user_id: OTHER_USER },
+        ],
+        payments: [
+          { payhere_pay_id: 'P-S-ENDED', user_id: id },
+          { payhere_pay_id: 'P-S-STRAY', user_id: OTHER_USER },
+        ],
+      });
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('S-STRAY'));
+      await ctx.knex('transaction').where({ payhere_sub_id: 'S-KEPT' }).del();
       await ctx.knex('subscription').where({ payhere_sub_id: 'S-KEPT' }).del();
       await ctx.knex.transaction((trx) => repairWallets(trx));
       expect(
@@ -1378,6 +1502,16 @@ describe('Two wallets kept apart (e2e)', () => {
             .first()
         ).user_id,
       ).toBe(id);
+      expect(await owners()).toEqual({
+        orders: [
+          { order_id: 'O-S-ENDED', user_id: id },
+          { order_id: 'O-S-STRAY', user_id: id },
+        ],
+        payments: [
+          { payhere_pay_id: 'P-S-ENDED', user_id: id },
+          { payhere_pay_id: 'P-S-STRAY', user_id: id },
+        ],
+      });
     });
 
     it('an old token names nobody once its member (id = Telegram ID) was joined', async () => {

@@ -86,11 +86,11 @@ export class SellController {
   )
   @HttpCode(HttpStatus.OK)
   confirm(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
   ) {
     return this.telegramLogger.trackAction('💸 Sell sats', user, () =>
-      this.sellService.confirm(user.id, id),
+      this.sellService.confirm(user.id, id, user),
     );
   }
 
@@ -109,10 +109,10 @@ export class SellController {
   @RequirePasskeyApproval('sell_pay')
   @HttpCode(HttpStatus.OK)
   pay(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
   ) {
-    return this.sellService.payInApp(user.id, id);
+    return this.sellService.payInApp(user.id, id, user);
   }
 
   /** Withdraw a sale the user hasn't paid yet */
