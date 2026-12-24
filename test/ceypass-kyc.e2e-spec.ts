@@ -8,6 +8,7 @@ import {
   USER,
 } from './support/test-app';
 import { CeyPayOriginatorService } from '../src/modules/ceypay/ceypay-originator.service';
+import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 
 const CEYPASS = 'https://pass.example.test';
 const KEY_ID = 'ak_live_0123456789abcdef';
@@ -255,6 +256,46 @@ describe('KYC through CeyPass (e2e)', () => {
     ];
     const res = await http().post('/user/kyc/initiate').set(auth()).expect(409);
     expect(res.body.code).toBe('ceypass_consent_required');
+  });
+
+  it('says verification is paused, and alerts support once, when our KYC credit on CeyPass ran out', async () => {
+    await link();
+    const alert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined);
+    const outOfCredit = {
+      status: 402,
+      body: {
+        error: { code: 'insufficient_credit', message: 'Not enough credit' },
+      },
+    };
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'NOT_STARTED' } },
+    ];
+    answers['POST /v1/kyc/session'] = [outOfCredit, outOfCredit];
+    for (let i = 0; i < 2; i++) {
+      const res = await http()
+        .post('/user/kyc/initiate')
+        .set(auth())
+        .expect(503);
+      expect(res.body.code).toBe('kyc_paused');
+    }
+    const credit = alert.mock.calls.filter(
+      (c) =>
+        (c[2] as { title?: string } | undefined)?.title === 'Out of KYC credit',
+    );
+    expect(credit).toHaveLength(1);
+    expect(credit[0][2]).toMatchObject({ level: 'config' });
+
+    // Any other refusal is still "not available right now"
+    answers['POST /v1/kyc/session'] = [
+      { status: 500, body: { error: { code: 'server_error' } } },
+    ];
+    const other = await http()
+      .post('/user/kyc/initiate')
+      .set(auth())
+      .expect(503);
+    expect(other.body.code).toBe('ceypass_unavailable');
   });
 
   it('no longer counts a Didit approval: not in CeyPass means unverified', async () => {
