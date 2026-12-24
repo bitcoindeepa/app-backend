@@ -14,6 +14,7 @@ import {
   type CeyPassKycStatus,
 } from './ceypass-api.service';
 import { liveCeyPassLink } from './ceypass-state';
+import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 
 /**
  * How long a member's CeyPass KYC read is reused (a request reads it a few
@@ -77,6 +78,7 @@ export class CeyPassKycService {
     private readonly api: CeyPassApiService,
     private readonly knexService: KnexService,
     private readonly redis: RedisService,
+    private readonly telegramLogger: TelegramLoggerService,
   ) {}
 
   isEnabled(): boolean {
@@ -133,12 +135,41 @@ export class CeyPassKycService {
     linkId: string,
     returnTo?: string,
   ): Promise<{ session_id: string; url: string }> {
-    const session = await this.api.createKycSession(
-      linkId,
-      this.callbackUrl(returnTo),
-    );
+    let session: Awaited<ReturnType<CeyPassApiService['createKycSession']>>;
+    try {
+      session = await this.api.createKycSession(
+        linkId,
+        this.callbackUrl(returnTo),
+      );
+    } catch (error) {
+      if (isOutOfKycCredit(error)) await this.alertOutOfCredit();
+      throw error;
+    }
     await this.forget(linkId);
     return { session_id: session.sessionId, url: session.url };
+  }
+
+  /**
+   * CeyPass refused a new verification because Bitcoin Deepa's KYC credit on
+   * CeyPass ran out: every member's KYC start fails until someone tops it up.
+   * One alert an hour (best effort).
+   */
+  private async alertOutOfCredit(): Promise<void> {
+    try {
+      if (
+        await this.redis.setIfAbsent('dca:alert:ceypass-kyc-credit', 60 * 60)
+      ) {
+        await this.telegramLogger.logAlert(
+          'CeyPass',
+          "CeyPass refused to start a verification: Bitcoin Deepa's KYC credit on CeyPass has run out. No member can start KYC until it is topped up on the app's CeyPass page. (Reported at most hourly.)",
+          { level: 'config', title: 'Out of KYC credit' },
+        );
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Could not alert about KYC credit: ${errorMessage(error)}`,
+      );
+    }
   }
 
   /** Where Didit sends the member when they finish; none without APP_URL */
@@ -212,4 +243,13 @@ function storedKyc(member: StoredKyc): MemberKyc {
     full_name:
       status === KycStatus.APPROVED ? (member.kyc_full_name ?? null) : null,
   };
+}
+
+/** CeyPass's 402: the app's KYC credit doesn't cover a new verification */
+export function isOutOfKycCredit(error: unknown): boolean {
+  return (
+    error instanceof CeyPassApiError &&
+    error.status === 402 &&
+    error.code === 'insufficient_credit'
+  );
 }
