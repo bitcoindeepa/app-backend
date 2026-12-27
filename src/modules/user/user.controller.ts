@@ -18,7 +18,10 @@ import {
   Logger,
 } from '@nestjs/common';
 import { UserService, type User } from './user.service';
-import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
+import {
+  CeyPassKycService,
+  isOutOfKycCredit,
+} from '../ceypass/ceypass-kyc.service';
 import { CeyPassApiError } from '../ceypass/ceypass-api.service';
 import { liveCeyPassLink } from '../ceypass/ceypass-state';
 import { telegramIdOfMember } from './member-id';
@@ -304,6 +307,14 @@ export class UserController {
               code: 'ceypass_consent_required',
               message:
                 'Allow Bitcoin Deepa on CeyPass to verify your identity.',
+            });
+          }
+          if (isOutOfKycCredit(error)) {
+            // Ours to fix (support was alerted), not the member's
+            throw new ServiceUnavailableException({
+              code: 'kyc_paused',
+              message:
+                'Identity verification is paused for a short while. Please try again later.',
             });
           }
           throw new ServiceUnavailableException({
