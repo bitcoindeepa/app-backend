@@ -20,6 +20,7 @@
     "migrate:rollback": "npx knex migrate:rollback",
     "migration:make": "ts-node src/scripts/make-migration.ts",
     "migrations:check-order": "ts-node src/scripts/check-migration-order.ts",
+    "push:vapid-keys": "ts-node src/scripts/generate-vapid-keys.ts",
     "seed": "npx knex seed:run",
     "backfill:payhere-orders": "ts-node src/scripts/backfill-payhere-order-id.ts",
     "backfill:kyc-names": "ts-node src/scripts/backfill-kyc-names.ts",
