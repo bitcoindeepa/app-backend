@@ -4,7 +4,6 @@ import {
   Body,
   UseGuards,
   Get,
-  Param,
   Patch,
   Query,
   Put,
@@ -222,12 +221,6 @@ export class UserController {
   ) {
     await this.userService.claimUsername(user.id, body.username);
     return this.getMe(user);
-  }
-
-  @Get('exists/:telegramId')
-  async checkUserExists(@Param('telegramId') telegramId: string) {
-    const exists = await this.userService.telegramMemberExists(telegramId);
-    return { registered: exists };
   }
 
   /**

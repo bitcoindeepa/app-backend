@@ -16,6 +16,7 @@ import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-l
 import { PayHereService } from '../src/modules/payhere/payhere.service';
 import { accountIdForTelegramId } from '../src/modules/user/member-id';
 import * as backfillQuestion from '../src/migrations/20261214000006_backfill_telegram_question';
+import { UserService } from '../src/modules/user/user.service';
 
 const APP = 'https://app.example.test';
 const CEYPASS = 'https://pass.example.test';
@@ -982,7 +983,7 @@ describe('CeyPass identity: find by link, switchover, gate, popup (e2e)', () => 
       .set('Authorization', `Bearer ${ctx.tokenFor(OTHER_USER)}`)
       .expect(401);
     expect(
-      (await http().get(`/user/exists/${OTHER_USER}`).expect(200)).body,
-    ).toEqual({ registered: false });
+      await ctx.app.get(UserService).telegramMemberExists(OTHER_USER),
+    ).toBe(false);
   });
 });

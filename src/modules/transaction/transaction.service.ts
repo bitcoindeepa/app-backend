@@ -363,12 +363,13 @@ export class TransactionService {
   private lastDepositResetAt = 0;
 
   /**
-   * True when the request carries the bot's callback secret, or no secret is
-   * configured (the bot can't send one yet). Constant-time compare.
+   * True when the request carries the bot's callback secret. With none
+   * configured: refused in production (anyone could call it), allowed
+   * elsewhere for local setups. Constant-time compare.
    */
   static isBotCallbackAuthorized(header: string | undefined): boolean {
     const secret = process.env.BITCOINDEEPA_CALLBACK_SECRET;
-    if (!secret) return true;
+    if (!secret) return process.env.NODE_ENV !== 'production';
     if (!header) return false;
     const digest = (v: string) => createHash('sha256').update(v).digest();
     return timingSafeEqual(digest(header), digest(secret));

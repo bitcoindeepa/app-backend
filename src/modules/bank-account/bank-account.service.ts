@@ -453,9 +453,9 @@ export class BankAccountService implements OnModuleInit {
     await this.telegramLogger.logAlert(
       'Bank review',
       // plain text: logAlert escapes it
+      // No names: the ops group isn't the place for personal data (#96).
+      // The reviewer sees them on the review page.
       `New bank account to review\n` +
-        `Name on ID: ${kycName}\n` +
-        `Account name: ${dto.accountName}\n` +
         `Bank: ${bank.name}\n` +
         `Name match: ${Math.round(score * 100)}%` +
         (reviewLink ? `\n${reviewLink}` : ''),
