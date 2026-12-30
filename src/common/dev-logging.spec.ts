@@ -46,6 +46,61 @@ describe('redaction', () => {
     });
   });
 
+  it("masks members' bank details, leaving enough to debug with", () => {
+    expect(
+      bodyForLog(
+        JSON.stringify({
+          bank_code: 7010,
+          account_number: '1234567890',
+          account_name: 'Test Member',
+          statement: { content_type: 'application/pdf', data_base64: 'JVBE' },
+        }),
+      ),
+    ).toEqual({
+      bank_code: 7010,
+      account_number: '***7890',
+      account_name: 'T*** M***',
+      statement: {
+        content_type: 'application/pdf',
+        data_base64: '[file, 3 bytes]',
+      },
+    });
+    expect(
+      redactValue({ accountNumber: '1234', holderName: 'T', accountId: 'a1' }),
+    ).toEqual({ accountNumber: '***', holderName: 'T***', accountId: 'a1' });
+  });
+
+  it("masks members' ID details; empty ones and wallet addresses stay", () => {
+    expect(
+      redactValue({
+        status: 'VERIFIED',
+        profile: {
+          full_name: 'Test Member',
+          date_of_birth: '1990-04-12',
+          nationality_code: 'LKA',
+        },
+        address: '1 Test Road, Colombo',
+        document: { type: 'PASSPORT', number: 'N1234567' },
+      }),
+    ).toEqual({
+      status: 'VERIFIED',
+      profile: {
+        full_name: 'T*** M***',
+        date_of_birth: '1990-**-**',
+        nationality_code: 'LKA',
+      },
+      address: '***, Colombo',
+      document: { type: 'PASSPORT', number: '***4567' },
+    });
+    expect(redactValue({ address: null, full_name: null })).toEqual({
+      address: null,
+      full_name: null,
+    });
+    expect(redactValue({ address: 'bc1qtest' })).toEqual({
+      address: 'bc1qtest',
+    });
+  });
+
   it('parses JSON and form bodies before redacting; cuts long text', () => {
     expect(bodyForLog('{"password":"p","to":"42"}')).toEqual({
       password: '***',
