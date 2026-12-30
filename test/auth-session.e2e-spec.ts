@@ -197,6 +197,10 @@ describe('User sessions (e2e)', () => {
     });
 
     it(`rate-limits each Telegram user (${AUTH_RATE_LIMITS.miniappUser}/min), not a shared IP, and never /auth/me`, async () => {
+      // The limiter counts per clock minute: hold the clock, or a run that
+      // crosses into the next minute starts counting again
+      const now = Date.now();
+      jest.spyOn(Date, 'now').mockReturnValue(now);
       let token = '';
       for (let i = 0; i < AUTH_RATE_LIMITS.miniappUser; i++) {
         token = (await miniAppLogin()).token;
