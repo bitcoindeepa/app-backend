@@ -264,7 +264,7 @@ describe('Contact details from CeyPass (e2e)', () => {
     });
     // Renamed on CeyPass: shows once the minute's cache is gone
     answers['/v1/user'] = ceyPassUser({ name: 'Kamal' });
-    await ctx.app.get(RedisService).delByPattern('dca:ceypass-name:*');
+    await ctx.app.get(RedisService).delByPattern('dca:ceypass-profile:*');
     expect((await me()).body).toMatchObject({
       first_name: 'Kamal',
       last_name: '',
@@ -290,5 +290,39 @@ describe('Contact details from CeyPass (e2e)', () => {
     const res = await http().get('/user/me').set(auth()).expect(200);
     expect(res.body.first_name).toBe('Old');
     expect(calls).not.toContain('GET /v1/user');
+  });
+
+  it('shows their verified email on CeyPass, a change too, never our old copy', async () => {
+    const email = async () => {
+      const res = await http().get('/user/me').set(auth()).expect(200);
+      return (res.body as { email: string | null }).email;
+    };
+    const uncache = () =>
+      ctx.app.get(RedisService).delByPattern('dca:ceypass-profile:*');
+
+    expect(await email()).toBe('nimal@example.com');
+    answers['/v1/user'] = ceyPassUser({ email: 'new@example.com' });
+    await uncache();
+    expect(await email()).toBe('new@example.com');
+    // Not verified on CeyPass yet
+    answers['/v1/user'] = ceyPassUser({ email: null });
+    await uncache();
+    expect(await email()).toBeNull();
+    // CeyPass can't be read
+    await uncache();
+    failLink = LINK;
+    expect(await email()).toBeNull();
+    // The link died
+    await ctx
+      .knex('user')
+      .where('id', USER)
+      .update({ ceypass_state: 'needs_reconnect' });
+    expect(await email()).toBeNull();
+  });
+
+  it('shows our own email while CeyPass is off', async () => {
+    delete process.env.CEYPASS_API_KEY;
+    const res = await http().get('/user/me').set(auth()).expect(200);
+    expect(res.body.email).toBe('old@example.com');
   });
 });
