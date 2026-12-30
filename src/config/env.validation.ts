@@ -577,9 +577,12 @@ class EnvironmentVariables {
   @IsIn(['true', 'false'])
   P2P_ENABLED?: string;
 
-  // Shared secret the bot sends as X-Callback-Secret on its deposit callback.
-  // Optional until the bot supports it; when set, the callback requires it.
-  @IsOptional()
+  // Shared secret the bot sends as X-Callback-Secret on its deposit callback
+  // (the bot's dca.callback_secret, the same value). Required in production:
+  // without it every callback is refused and low-balance payments that ran
+  // out of attempts wait for someone to press Retry. When set elsewhere, the
+  // callback requires it too.
+  @ValidateIf(presentOrProduction('BITCOINDEEPA_CALLBACK_SECRET'))
   @IsString()
   @MinLength(16)
   BITCOINDEEPA_CALLBACK_SECRET?: string;

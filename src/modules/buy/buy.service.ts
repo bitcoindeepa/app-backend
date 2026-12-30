@@ -26,6 +26,7 @@ import {
 } from './buy-order-view';
 import { computeBuyFees } from '../../common/buy-fees';
 import {
+  assertLinkRate,
   buyLimits,
   paidOneTimeLkr,
   reservedOneTimeLkr,
@@ -109,7 +110,7 @@ export class BuyService {
       // Two checkouts at the same moment are limit-checked one after the
       // other (each sees the other's reservation)
       await trx('user').where('id', userId).forNoKeyUpdate().first();
-      await this.assertLinkRate(trx, userId);
+      await assertLinkRate(trx, userId, 'ONE_TIME');
       await this.assertWithinDailyLimit(trx, userId, amountLkr);
       await trx('buy_order').insert({
         order_id: orderId,
@@ -152,28 +153,6 @@ export class BuyService {
       `One-time buy link generated for user ${userId}: ${amountLkr} ${CURRENCY}, order ${orderId}`,
     );
     return { link, order_id: orderId };
-  }
-
-  /**
-   * At most BUY_LINKS_PER_HOUR checkouts per user per hour. Counted from
-   * buy_order (every link stores one), so it holds across instances.
-   */
-  private async assertLinkRate(
-    db: Knex.Transaction,
-    userId: string,
-  ): Promise<void> {
-    const row = await db('buy_order')
-      .where('user_id', userId)
-      .where('kind', 'ONE_TIME')
-      .where('created_at', '>', db.raw("now() - interval '1 hour'"))
-      .count<{ count: string }[]>('* as count')
-      .first();
-    if (Number(row?.count ?? 0) >= buyLimits.linksPerHour()) {
-      throw new HttpException(
-        'Too many checkouts started. Please try again in a while.',
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
   }
 
   /**

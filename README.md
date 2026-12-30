@@ -176,7 +176,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `BUY_MIN_LKR`, `BUY_MAX_LKR` | One-time buy limits per buy (100 and 100,000) |
 | `BUY_DAILY_MAX_LKR` | One-time buys per member in a rolling 24 hours (250,000) |
 | `BUY_ORDER_TTL_MINUTES` | Minutes a one-time checkout can be paid (30) |
-| `BUY_LINKS_PER_HOUR` | One-time checkouts per member per hour (10) |
+| `BUY_LINKS_PER_HOUR` | Checkouts per member per hour, for one-time buys and for plans, each with its own budget (10) |
 
 **Prices:**
 
@@ -194,7 +194,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `BITCOINDEEPA_API_URL`, `BITCOINDEEPA_WALLET_ID` | Bot wallet API and our DCA wallet id (production) |
 | `BITCOINDEEPA_PRIVATE_KEY_PEM` | Ed25519 key that signs every bot call; can move funds, keep it secret (production) |
 | `BITCOINDEEPA_TIMEOUT`, `BITCOINDEEPA_SEND_TIMEOUT` | Bot call timeouts in ms (10,000; 95,000 for sends) |
-| `BITCOINDEEPA_CALLBACK_SECRET` | The bot's deposit callback must send it (`dca.callback_secret` on the bot); required in production, or the callback is refused |
+| `BITCOINDEEPA_CALLBACK_SECRET` | The bot's deposit callback must send it (`dca.callback_secret` on the bot); required in production: the app won't boot without it |
 | `BITCOINDEEPA_COLLECT_MOCK` | Removed; only logs a warning if still set |
 | `P2P_ENABLED` | `false` turns P2P sends off; also off without the bot key |
 

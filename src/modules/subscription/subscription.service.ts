@@ -1,13 +1,6 @@
 import { toApiNumber } from '../../common/money';
-import {
-  Injectable,
-  BadRequestException,
-  HttpException,
-  HttpStatus,
-  Logger,
-} from '@nestjs/common';
-import type { Knex } from 'knex';
-import { buyLimits } from '../../common/buy-limits';
+import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import { assertLinkRate } from '../../common/buy-limits';
 import { KnexService } from '../knex/knex.service';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { PayHereService } from '../payhere/payhere.service';
@@ -67,7 +60,7 @@ export class SubscriptionService {
     await this.knexService.knex.transaction(async (trx) => {
       // Two checkouts at the same moment are counted one after the other
       await trx('user').where('id', user_id).forNoKeyUpdate().first();
-      await this.assertLinkRate(trx, user_id);
+      await assertLinkRate(trx, user_id, 'RECURRING');
       await trx('buy_order').insert({
         order_id,
         user_id,
@@ -76,29 +69,6 @@ export class SubscriptionService {
         replaces_payhere_sub_id: replaces_payhere_sub_id ?? null,
       });
     });
-  }
-
-  /**
-   * At most BUY_LINKS_PER_HOUR plan checkouts per member per hour, counted
-   * from buy_order like one-time buys (each kind has its own budget). Every
-   * link stores a row, so without this a member could fill the table.
-   */
-  private async assertLinkRate(
-    db: Knex.Transaction,
-    userId: string,
-  ): Promise<void> {
-    const row = await db('buy_order')
-      .where('user_id', userId)
-      .where('kind', 'RECURRING')
-      .where('created_at', '>', db.raw("now() - interval '1 hour'"))
-      .count<{ count: string }[]>('* as count')
-      .first();
-    if (Number(row?.count ?? 0) >= buyLimits.linksPerHour()) {
-      throw new HttpException(
-        'Too many checkouts started. Please try again in a while.',
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
   }
 
   async getCurrentSubscriptionDetailsForUser(
