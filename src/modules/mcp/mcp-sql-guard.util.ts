@@ -33,11 +33,14 @@ const SENSITIVE_COLUMN_RE =
 /**
  * Tables nobody can read through MCP, whatever their columns are called.
  * admin_verification holds pending OAuth authorization codes and Better
- * Auth's verification values; admin_jwks the token signing keys.
+ * Auth's verification values; admin_jwks the token signing keys;
+ * push_subscription each device's Web Push endpoint and keys (anyone holding
+ * them can push to that device).
  */
 export const EXTRA_SENSITIVE_TABLES: readonly string[] = [
   'admin_verification',
   'admin_jwks',
+  'push_subscription',
 ];
 
 export function isSensitiveColumn(name: string): boolean {

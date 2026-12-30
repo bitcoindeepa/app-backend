@@ -400,6 +400,57 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     expect(sell.body.message).toContain('Add a bank account');
   });
 
+  it('tells the member about accounts CeyPass just decided, once each', async () => {
+    await link();
+    const now = new Date().toISOString();
+    const decided = () =>
+      list(
+        verified('bac_1', {
+          is_default: true,
+          account_number_masked: '••••7890',
+          reviewed_at: now,
+        }),
+        ceypassAccount({
+          id: 'bac_2',
+          is_default: false,
+          status: 'REJECTED',
+          account_number_masked: '••••4321',
+          rejection_reason: 'Name does not match',
+          reviewed_at: now,
+        }),
+        // Decided long ago: not news
+        verified('bac_3', {
+          account_number_masked: '••••5555',
+          reviewed_at: '2026-01-01T00:00:00.000Z',
+        }),
+      );
+    answers['GET /v1/bank-account/list'] = [decided(), decided()];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    await webhook().expect(200);
+    await webhook().expect(200);
+    const notices = await ctx
+      .knex('notification')
+      .where({ user_id: USER })
+      .orderBy('kind', 'asc')
+      .select<{ kind: string; body: string }[]>('kind', 'body');
+    expect(notices).toEqual([
+      {
+        kind: 'BANK_REJECTED',
+        body: expect.stringContaining('Bank of Ceylon ••4321'),
+      },
+      {
+        kind: 'BANK_VERIFIED',
+        body: expect.stringContaining('Bank of Ceylon ••7890'),
+      },
+    ]);
+    // The payout account is still kept in step
+    expect((await rows()).map((r) => r.ceypass_bank_account_id)).toEqual([
+      'bac_1',
+    ]);
+  });
+
   it('leaves an account reviewed here in the table but never pays to it', async () => {
     await link();
     await ctx.knex('user_bank_account').insert({

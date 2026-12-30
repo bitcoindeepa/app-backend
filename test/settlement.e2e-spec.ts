@@ -99,6 +99,21 @@ describe('Settlement (e2e)', () => {
 
     await settlement.retryUnsettledTransactions();
     expect(ctx.bitcoinDeepa.transferFunds).toHaveBeenCalledTimes(1); // never twice
+
+    // The member's inbox (and push): once, however often settlement runs
+    expect(await ctx.knex('notification').where({ user_id: USER })).toEqual([
+      expect.objectContaining({
+        kind: 'DCA_SETTLED',
+        category: 'MONEY',
+        source_id: 'P1',
+        title: 'Your weekly sats are in',
+        body: expect.stringContaining(
+          `${sats(980).toLocaleString('en-US')} sats`,
+        ),
+        url: '/dashboard/activity',
+        read_at: null,
+      }),
+    ]);
   });
 
   it("waits while the member's CeyPass account is on hold, then settles once it's lifted", async () => {

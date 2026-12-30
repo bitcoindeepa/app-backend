@@ -564,7 +564,7 @@ export class CeyPassApiService {
       );
     }
     const body = payload === undefined ? '' : JSON.stringify(payload);
-    const timestamp = String(Date.now());
+    const timestamp = String(nextSignatureTimestamp());
     const signature = createHmac(
       'sha256',
       createHash('sha256').update(secret).digest('hex'),
@@ -621,6 +621,20 @@ export class CeyPassApiService {
     }
     return json;
   }
+}
+
+let lastSignatureTimestamp = 0;
+
+/**
+ * The x-timestamp of a signed CeyPass request: now, or 1 ms past the last one
+ * this process used. CeyPass accepts a signature once (409
+ * `replayed_request`), so two identical requests in the same millisecond
+ * (e.g. two status reads for one member) would otherwise sign the same bytes
+ * and all but one be refused.
+ */
+export function nextSignatureTimestamp(now = Date.now()): number {
+  lastSignatureTimestamp = Math.max(now, lastSignatureTimestamp + 1);
+  return lastSignatureTimestamp;
 }
 
 /** CeyPass's per-app link id (as the ID token's `link_id`) */

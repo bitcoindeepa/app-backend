@@ -15,7 +15,7 @@ import { CeyPassSwitchoverService } from '../src/modules/auth/ceypass-switchover
 import { MemberWalletService } from '../src/modules/member-wallet/member-wallet.service';
 import { UserService } from '../src/modules/user/user.service';
 import { accountIdForTelegramId } from '../src/modules/user/member-id';
-import { up as repairWallets } from '../src/migrations/20261218000003_move_wallets_of_retired_members';
+import { up as repairWallets } from '../src/migrations/20261230045146_move_wallets_of_retired_members';
 import { SettlementService } from '../src/modules/settlement/settlement.service';
 
 const ORIGIN = 'https://app.example.test';

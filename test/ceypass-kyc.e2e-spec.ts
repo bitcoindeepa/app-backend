@@ -8,6 +8,7 @@ import {
   USER,
 } from './support/test-app';
 import { CeyPayOriginatorService } from '../src/modules/ceypay/ceypay-originator.service';
+import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 
 const CEYPASS = 'https://pass.example.test';
 const KEY_ID = 'ak_live_0123456789abcdef';
@@ -62,6 +63,16 @@ describe('KYC through CeyPass (e2e)', () => {
       .knex('user')
       .where('id', USER)
       .update({ ceypass_link_id: LINK, kyc_status: 'NOT_STARTED' });
+  /** The member's inbox kinds, oldest first */
+  const notices = async () =>
+    (
+      await ctx
+        .knex('notification')
+        .where({ user_id: USER })
+        .orderBy('created_at', 'asc')
+        .orderBy('id', 'asc')
+        .select<{ kind: string }[]>('kind')
+    ).map((n) => n.kind);
   /** A webhook signed the way CeyPass signs it */
   const webhook = (body: Record<string, unknown>, secret = WEBHOOK_SECRET) => {
     const raw = JSON.stringify(body);
@@ -257,6 +268,46 @@ describe('KYC through CeyPass (e2e)', () => {
     expect(res.body.code).toBe('ceypass_consent_required');
   });
 
+  it('says verification is paused, and alerts support once, when our KYC credit on CeyPass ran out', async () => {
+    await link();
+    const alert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined);
+    const outOfCredit = {
+      status: 402,
+      body: {
+        error: { code: 'insufficient_credit', message: 'Not enough credit' },
+      },
+    };
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'NOT_STARTED' } },
+    ];
+    answers['POST /v1/kyc/session'] = [outOfCredit, outOfCredit];
+    for (let i = 0; i < 2; i++) {
+      const res = await http()
+        .post('/user/kyc/initiate')
+        .set(auth())
+        .expect(503);
+      expect(res.body.code).toBe('kyc_paused');
+    }
+    const credit = alert.mock.calls.filter(
+      (c) =>
+        (c[2] as { title?: string } | undefined)?.title === 'Out of KYC credit',
+    );
+    expect(credit).toHaveLength(1);
+    expect(credit[0][2]).toMatchObject({ level: 'config' });
+
+    // Any other refusal is still "not available right now"
+    answers['POST /v1/kyc/session'] = [
+      { status: 500, body: { error: { code: 'server_error' } } },
+    ];
+    const other = await http()
+      .post('/user/kyc/initiate')
+      .set(auth())
+      .expect(503);
+    expect(other.body.code).toBe('ceypass_unavailable');
+  });
+
   it('no longer counts a Didit approval: not in CeyPass means unverified', async () => {
     await link();
     await ctx.knex('user').where('id', USER).update({
@@ -352,10 +403,10 @@ describe('KYC through CeyPass (e2e)', () => {
 
   it('follows kyc.updated: verified, then failed', async () => {
     await link();
-    answers['GET /v1/kyc'] = [
-      verified(),
-      { body: { link_id: LINK, status: 'FAILED', verified_at: null } },
-    ];
+    const failed = {
+      body: { link_id: LINK, status: 'FAILED', verified_at: null },
+    };
+    answers['GET /v1/kyc'] = [verified(), failed, failed];
     const event = {
       id: 'evt_1',
       type: 'kyc.updated',
@@ -373,11 +424,43 @@ describe('KYC through CeyPass (e2e)', () => {
     expect(calls).toHaveLength(1);
 
     await webhook(event).expect(200);
-    const failed = await status();
-    expect(failed.status).toBe('DECLINED');
-    expect(failed.rejection_reason).toContain('Verification failed');
+    const now = await status();
+    expect(now.status).toBe('DECLINED');
+    expect(now.rejection_reason).toContain('Verification failed');
     // Still nothing copied
     expect((await member())?.kyc_status).toBe('NOT_STARTED');
+    // The member is told, once
+    await webhook(event).expect(200);
+    expect(await notices()).toEqual(['KYC_DECLINED']);
+  });
+
+  it('tells the member a fresh result once, and not an old approval', async () => {
+    await link();
+    const event = { id: 'evt_2', type: 'kyc.updated', link_id: LINK };
+    const now = new Date().toISOString();
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'IN_REVIEW', verified_at: null } },
+      verified({ verified_at: now }),
+      verified({ verified_at: now }),
+    ];
+    await webhook(event).expect(200);
+    await webhook(event).expect(200);
+    await webhook(event).expect(200);
+    expect(await notices()).toEqual(['KYC_IN_REVIEW', 'KYC_APPROVED']);
+
+    // Verified weeks ago: an event about something else tells them nothing
+    await ctx.knex('notification').delete();
+    answers['GET /v1/kyc'] = [verified()];
+    await webhook(event).expect(200);
+    expect(await notices()).toEqual([]);
+  });
+
+  it('answers 503 so CeyPass retries when the KYC read after kyc.updated fails', async () => {
+    await link();
+    answers['GET /v1/kyc'] = [{ status: 500, body: { error: 'down' } }];
+    await webhook({ id: 'evt_3', type: 'kyc.updated', link_id: LINK }).expect(
+      503,
+    );
   });
 
   it('refuses a webhook it cannot verify, and ignores what it does not handle', async () => {
@@ -394,9 +477,12 @@ describe('KYC through CeyPass (e2e)', () => {
     await webhook({ ...event, link_id: 'lnk_unknown_member' }).expect(200);
     expect(calls).toHaveLength(0);
 
-    // kyc.updated only drops the cache: CeyPass isn't called
+    // kyc.updated reads it again, once
+    answers['GET /v1/kyc'] = [verified()];
     await webhook(event).expect(200);
-    expect(calls).toHaveLength(0);
+    expect(calls.map((c) => `${c.method} ${c.path.split('?')[0]}`)).toEqual([
+      'GET /v1/kyc',
+    ]);
   });
 
   it('ignores a late Didit result once CeyPass runs their KYC', async () => {
