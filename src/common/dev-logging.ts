@@ -84,12 +84,12 @@ export function redactUrl(url: string): string {
 const PERSONAL: Array<[RegExp, (value: string) => string]> = [
   // Account and ID document numbers: the last 4 (`***7890`)
   [
-    /account_?(number|no$)|^number$/i,
+    /account_?(number|no$)|(id|document|personal)_?number|^number$/i,
     (v) => (v.length > 4 ? `${REDACTED}${v.slice(-4)}` : REDACTED),
   ],
   // Names: initials (`T*** M***`)
   [
-    /account_?(name|holder)|holder_?name|full_?name/i,
+    /account_?(name|holder)|holder_?name|(full|first|last)_?name/i,
     (v) =>
       v
         .trim()
@@ -97,13 +97,15 @@ const PERSONAL: Array<[RegExp, (value: string) => string]> = [
         .map((word) => `${[...word][0] ?? ''}${REDACTED}`)
         .join(' '),
   ],
+  // Photos and videos of the ID and face (Didit): the link opens them
+  [/_(image|video)(_url|_camera_front)?$/i, () => '[link]'],
   // Files: their size
   [/base64/i, (v) => `[file, ${Buffer.byteLength(v, 'base64')} bytes]`],
   // Date of birth: the year
   [/date_?of_?birth/i, (v) => `${v.slice(0, 4)}-**-**`],
   // Home address: its last part. No space = a wallet address, kept
   [
-    /^address$/i,
+    /^(formatted_?)?address$/i,
     (v) =>
       !/\s/.test(v)
         ? v
@@ -113,9 +115,13 @@ const PERSONAL: Array<[RegExp, (value: string) => string]> = [
   ],
 ];
 
+/** Didit's nested copies of the ID details: hidden whole */
+const PERSONAL_GROUP = /^(parsed_address|mrz|barcodes|extra_fields)$/i;
+
 /** One field as logged. Empty personal fields stay empty, so gaps show. */
 function fieldForLog(key: string, value: unknown, depth: number): unknown {
   if (SECRET_KEY.test(key)) return REDACTED;
+  if (value && PERSONAL_GROUP.test(key)) return REDACTED;
   const mask = PERSONAL.find(([pattern]) => pattern.test(key))?.[1];
   if (mask && value && (typeof value === 'string' || typeof value === 'number'))
     return mask(String(value));

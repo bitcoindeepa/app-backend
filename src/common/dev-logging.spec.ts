@@ -101,6 +101,54 @@ describe('redaction', () => {
     });
   });
 
+  it('masks the ID details sent to CeyPay and in Didit decisions', () => {
+    expect(redactValue({ idType: 'NIC', idNumber: '199012345678' })).toEqual({
+      idType: 'NIC',
+      idNumber: '***5678',
+    });
+    expect(
+      redactValue({
+        session_id: 's1',
+        session_number: 4,
+        id_verifications: [
+          {
+            status: 'Approved',
+            document_type: 'Identity Card',
+            document_number: 'CAA000000',
+            personal_number: '99999999R',
+            first_name: 'Test',
+            last_name: 'Member',
+            formatted_address: '1 Test Road, Colombo',
+            parsed_address: { street_1: '1 Test Road' },
+            mrz: { surname: 'MEMBER' },
+            portrait_image: 'https://media.test/portrait.jpg',
+            front_image_camera_front: 'https://media.test/front.jpg',
+            front_image_quality_score: { score: 90 },
+          },
+        ],
+      }),
+    ).toEqual({
+      session_id: 's1',
+      session_number: 4,
+      id_verifications: [
+        {
+          status: 'Approved',
+          document_type: 'Identity Card',
+          document_number: '***0000',
+          personal_number: '***999R',
+          first_name: 'T***',
+          last_name: 'M***',
+          formatted_address: '***, Colombo',
+          parsed_address: '***',
+          mrz: '***',
+          portrait_image: '[link]',
+          front_image_camera_front: '[link]',
+          front_image_quality_score: { score: 90 },
+        },
+      ],
+    });
+  });
+
   it('parses JSON and form bodies before redacting; cuts long text', () => {
     expect(bodyForLog('{"password":"p","to":"42"}')).toEqual({
       password: '***',
