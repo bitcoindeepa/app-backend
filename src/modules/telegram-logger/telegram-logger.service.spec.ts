@@ -228,6 +228,8 @@ describe('TelegramLoggerService routine logs', () => {
       '💳 <b>New one-time buy</b> #BUY\n' +
         'Payment: #TRX320049\n' +
         'Amount: Rs. 25,000 · SUCCESS\n' +
+        'Telegram: unknown\n' +
+        'App user: not set\n' +
         'User ID: <b>#UID42</b>',
     );
   });

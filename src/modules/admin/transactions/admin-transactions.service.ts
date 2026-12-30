@@ -2,7 +2,13 @@ import { toApiNumberOrNull } from '../../../common/money';
 import { Injectable } from '@nestjs/common';
 import type { Knex } from 'knex';
 import { KnexService } from '../../knex/knex.service';
-import { likeEscape, type Page, toPage } from '../common/pagination';
+import {
+  adminRetired,
+  adminTelegramId,
+  orWhereMemberMatches,
+  type Page,
+  toPage,
+} from '../common/pagination';
 import type {
   ListTransactionsQueryDto,
   TransactionKind,
@@ -22,7 +28,19 @@ export interface AdminTransaction {
   grossLkr: number | null;
   netLkr: number | null;
   satoshis: number | null;
-  user: { id: string; name: string } | null;
+  /** tgUsername: Telegram username at the last login; username: Bitcoin Deepa @username */
+  user: {
+    id: string;
+    /** Telegram ID; null for a member without Telegram */
+    telegramId: string | null;
+    /** Retired (folded into another member by the CeyPass switchover): when; null = active */
+    retiredAt: string | null;
+    /** The member it was folded into */
+    retiredInto: string | null;
+    name: string;
+    tgUsername: string | null;
+    username: string | null;
+  } | null;
   packageName: string | null;
 }
 
@@ -37,8 +55,13 @@ type Row = {
   net_amount: string | null;
   satoshis_purchased: string | null;
   user_id: string | null;
+  telegram_id: string | null;
+  retired_at: Date | null;
+  retired_into: string | null;
   first_name: string | null;
   last_name: string | null;
+  tg_username: string | null;
+  username: string | null;
   package_name: string | null;
 };
 
@@ -74,14 +97,8 @@ export class AdminTransactionsService {
           );
         }
         if (q) {
-          const like = `%${likeEscape(q)}%`;
           qb.where((w) => {
-            void w
-              .where('t.payhere_pay_id', q)
-              .orWhere('u.id', q)
-              .orWhereRaw("concat_ws(' ', u.first_name, u.last_name) ilike ?", [
-                like,
-              ]);
+            void orWhereMemberMatches(w.where('t.payhere_pay_id', q), q);
           });
         }
       });
@@ -101,8 +118,13 @@ export class AdminTransactionsService {
           't.net_amount',
           't.satoshis_purchased',
           'u.id as user_id',
+          'u.telegram_id',
+          'u.retired_at',
+          'u.retired_into',
           'u.first_name',
           'u.last_name',
+          'u.tg_username',
+          'u.username',
           'p.name as package_name',
         )
         .orderBy([
@@ -127,7 +149,11 @@ export class AdminTransactionsService {
       user: row.user_id
         ? {
             id: row.user_id,
+            telegramId: adminTelegramId(row.user_id, row.telegram_id),
+            ...adminRetired(row),
             name: [row.first_name, row.last_name].filter(Boolean).join(' '),
+            tgUsername: row.tg_username,
+            username: row.username,
           }
         : null,
       packageName: row.package_name,

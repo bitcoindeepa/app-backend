@@ -29,10 +29,18 @@ const prodSecrets = {
   BITCOINDEEPA_API_URL: 'https://bitcoindeepa.com',
   BITCOINDEEPA_WALLET_ID: 'wallet',
   BITCOINDEEPA_PRIVATE_KEY_PEM: ED25519_PEM,
+  BITCOINDEEPA_CALLBACK_SECRET: 'callback-secret-0123456789',
   APP_URL: 'https://app.example.com',
   TELEGRAM_OIDC_CLIENT_ID: '8219648988',
-  TELEGRAM_OIDC_CLIENT_SECRET: 'oidc-secret',
   TRUST_PROXY: '1',
+  DATABASE_URL: 'postgresql://u:p@db.internal:5432/bitcoindeepa',
+  REDIS_URL: 'redis://default:pw@redis.railway.internal:6379',
+  LOG_GROUP_ID: '-1001234567890',
+  ADMIN_API_KEY: 'k'.repeat(32),
+  PAYHERE_RETURN_URL: 'https://app.example.com/dashboard',
+  PAYHERE_CANCEL_URL: 'https://app.example.com/plans',
+  DIDIT_API_KEY: 'didit-key',
+  DIDIT_WORKFLOW_ID: 'workflow-1',
 };
 
 describe('validateEnv', () => {
@@ -111,6 +119,18 @@ describe('validateEnv', () => {
     ).not.toThrow();
   });
 
+  it('requires the bot callback secret in production, not only when set', () => {
+    const prod = { ...base, NODE_ENV: 'production', ...prodSecrets };
+    const { BITCOINDEEPA_CALLBACK_SECRET: _unset, ...missing } = prod;
+    expect(() => validateEnv(missing)).toThrow(/BITCOINDEEPA_CALLBACK_SECRET/);
+    // Outside production it stays optional
+    const { BITCOINDEEPA_CALLBACK_SECRET: _alsoUnset, ...dev } = {
+      ...base,
+      ...prodSecrets,
+    };
+    expect(() => validateEnv(dev)).not.toThrow();
+  });
+
   it('requires the BitcoinDeepa bot settings in production (no HMAC fallback)', () => {
     const prod = { ...base, NODE_ENV: 'production', ...prodSecrets };
     expect(() => validateEnv(prod)).not.toThrow();
@@ -118,6 +138,8 @@ describe('validateEnv', () => {
       'BITCOINDEEPA_API_URL',
       'BITCOINDEEPA_WALLET_ID',
       'BITCOINDEEPA_PRIVATE_KEY_PEM',
+      // Without it every deposit callback is refused (#234)
+      'BITCOINDEEPA_CALLBACK_SECRET',
     ]) {
       expect(() => validateEnv({ ...prod, [name]: '' })).toThrow(
         new RegExp(name),
@@ -125,13 +147,8 @@ describe('validateEnv', () => {
     }
   });
 
-  it('requires the app URL, Log In with Telegram and TRUST_PROXY in production', () => {
-    for (const name of [
-      'APP_URL',
-      'TELEGRAM_OIDC_CLIENT_ID',
-      'TELEGRAM_OIDC_CLIENT_SECRET',
-      'TRUST_PROXY',
-    ]) {
+  it('requires the app URL and TRUST_PROXY in production', () => {
+    for (const name of ['APP_URL', 'TRUST_PROXY']) {
       expect(() =>
         validateEnv({
           ...base,
@@ -144,6 +161,15 @@ describe('validateEnv', () => {
     expect(() =>
       validateEnv({ ...base, TELEGRAM_OIDC_CLIENT_ID: 'not-a-bot-id' }),
     ).toThrow(/TELEGRAM_OIDC_CLIENT_ID/);
+    // The web Telegram login is gone: production no longer needs its client
+    expect(() =>
+      validateEnv({
+        ...base,
+        NODE_ENV: 'production',
+        ...prodSecrets,
+        TELEGRAM_OIDC_CLIENT_ID: '',
+      }),
+    ).not.toThrow();
   });
 
   it('allows a cross-site (SameSite=None) user-app cookie outside production only', () => {
@@ -310,6 +336,102 @@ describe('validateEnv', () => {
       expect(() => validateEnv({ ...base, ...mcp, ...overrides })).toThrow(
         message,
       );
+    });
+  });
+
+  describe('variables the app cannot work without (#88)', () => {
+    const prod = { ...base, NODE_ENV: 'production', ...prodSecrets };
+
+    it.each([
+      'PAYHERE_RETURN_URL',
+      'PAYHERE_CANCEL_URL',
+      'ADMIN_API_KEY',
+      'LOG_GROUP_ID',
+      'DIDIT_API_KEY',
+      'DIDIT_WORKFLOW_ID',
+    ])('requires %s in production (empty counts as missing)', (name) => {
+      expect(() => validateEnv({ ...prod, [name]: undefined })).toThrow(
+        new RegExp(name),
+      );
+      expect(() => validateEnv({ ...prod, [name]: '' })).toThrow(
+        new RegExp(name),
+      );
+    });
+
+    it('needs a database and Redis in production, by URL or by host', () => {
+      expect(() => validateEnv({ ...prod, DATABASE_URL: undefined })).toThrow(
+        /DATABASE_URL/,
+      );
+      expect(() =>
+        validateEnv({ ...prod, DATABASE_URL: '', PG_HOST: 'db.internal' }),
+      ).not.toThrow();
+      expect(() => validateEnv({ ...prod, REDIS_URL: '' })).toThrow(
+        /REDIS_URL/,
+      );
+      expect(() =>
+        validateEnv({ ...prod, REDIS_URL: '', REDIS_HOST: 'redis.internal' }),
+      ).not.toThrow();
+    });
+
+    it('checks formats wherever they are set', () => {
+      const dev = { ...base, NODE_ENV: 'development' };
+      for (const [name, bad] of [
+        ['PAYHERE_RETURN_URL', 'not a url'],
+        ['PAYHERE_NOTIFY_URL', '/transaction/payhere-webhook'],
+        ['DATABASE_URL', 'mysql://db/x'],
+        ['REDIS_URL', 'localhost:6379'],
+        ['LOG_GROUP_ID', 'ops-group'],
+        ['LOG_TOPIC_ID', '-12'],
+        ['LOG_FORMAT', 'xml'],
+        ['RUN_MIGRATIONS_ON_STARTUP', 'no'],
+        ['ADMIN_API_KEY', 'short'],
+        ['PG_PORT', 'abc'],
+      ]) {
+        expect(() => validateEnv({ ...dev, [name]: bad })).toThrow(
+          new RegExp(name),
+        );
+      }
+      expect(() =>
+        validateEnv({ ...dev, DATABASE_URL: 'mysql://db/x' }),
+      ).toThrow('DATABASE_URL must be a postgres:// or postgresql:// URL');
+      expect(() =>
+        validateEnv({
+          ...dev,
+          DATABASE_URL: 'postgres://localhost/x',
+          REDIS_URL: 'rediss://:pw@cache.example.com:6380/1',
+          LOG_TOPIC_ID: '42',
+          RUN_MIGRATIONS_ON_STARTUP: 'FALSE',
+          LOG_FORMAT: 'json',
+        }),
+      ).not.toThrow();
+    });
+
+    it('accepts the empty values .env.template ships outside production', () => {
+      const empty = Object.fromEntries(
+        [
+          'PAYHERE_RETURN_URL',
+          'PAYHERE_CANCEL_URL',
+          'PAYHERE_NOTIFY_URL',
+          'ADMIN_API_KEY',
+          'LOG_GROUP_ID',
+          'LOG_TOPIC_ID',
+          'ALERT_TOPIC_ID',
+          'DIDIT_API_KEY',
+          'DIDIT_WORKFLOW_ID',
+          'DIDIT_REDIRECT_URL',
+          'COINMARKETCAP_API_KEY',
+          'MOCK_TG_ID',
+        ].map((name) => [name, '']),
+      );
+      expect(() =>
+        validateEnv({ ...base, NODE_ENV: 'development', ...empty }),
+      ).not.toThrow();
+    });
+
+    it('leaves PAYHERE_NOTIFY_URL optional (it defaults from BASE_URL)', () => {
+      expect(() =>
+        validateEnv({ ...prod, PAYHERE_NOTIFY_URL: undefined }),
+      ).not.toThrow();
     });
   });
 });

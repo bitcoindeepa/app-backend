@@ -1,3 +1,4 @@
+import { HttpException, HttpStatus } from '@nestjs/common';
 import type { Knex } from 'knex';
 
 import { type Money, toMoney } from './money';
@@ -68,4 +69,29 @@ export async function reservedOneTimeLkr(
     .sum<{ total: string | null }>('o.amount as total')
     .first();
   return toMoney(row?.total);
+}
+
+/**
+ * At most BUY_LINKS_PER_HOUR checkouts of one kind per member per hour
+ * (one-time buys and plans each have their own budget of that size), else
+ * 429. Counted from buy_order, which every link stores, so it holds across
+ * instances; call it under the member's row lock, before the insert.
+ */
+export async function assertLinkRate(
+  db: Knex | Knex.Transaction,
+  userId: string,
+  kind: 'ONE_TIME' | 'RECURRING',
+): Promise<void> {
+  const row = await db('buy_order')
+    .where('user_id', userId)
+    .where('kind', kind)
+    .where('created_at', '>', db.raw("now() - interval '1 hour'"))
+    .count<{ count: string }[]>('* as count')
+    .first();
+  if (Number(row?.count ?? 0) >= buyLimits.linksPerHour()) {
+    throw new HttpException(
+      'Too many checkouts started. Please try again in a while.',
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
 }

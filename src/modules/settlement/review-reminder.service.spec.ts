@@ -46,7 +46,10 @@ describe('ReviewReminderService', () => {
     const service = new ReviewReminderService(
       knexStub({ sell_order: sales, transaction: held }) as never,
       { setIfAbsent: jest.fn().mockResolvedValue(true) } as never,
-      { logAlert } as never,
+      {
+        logAlert,
+        describeUsers: jest.fn().mockResolvedValue(new Map()),
+      } as never,
     );
 
     await service.remind();
@@ -88,7 +91,10 @@ describe('ReviewReminderService', () => {
         ],
       }) as never,
       { setIfAbsent: jest.fn().mockResolvedValue(true) } as never,
-      { logAlert } as never,
+      {
+        logAlert,
+        describeUsers: jest.fn().mockResolvedValue(new Map()),
+      } as never,
     );
 
     await service.remind();

@@ -24,9 +24,15 @@ import {
 } from '../../common/money';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
+import {
+  MemberWalletService,
+  type WalletSession,
+} from '../member-wallet/member-wallet.service';
+import { botUserOf, walletRequired } from '../member-wallet/member-wallet';
 import { RedisService } from '../redis/redis.service';
 import {
   BitcoinDeepaService,
+  SEND_NOT_SENT,
   type CollectRequest,
   type CollectResult,
   potSats,
@@ -48,7 +54,11 @@ import {
 } from '../ceypay/ceypay.service';
 import { CeyPayOriginatorService } from '../ceypay/ceypay-originator.service';
 import { OriginatorUnavailableError } from '../ceypay/originator';
-import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
+import {
+  TelegramLoggerService,
+  userField,
+} from '../telegram-logger/telegram-logger.service';
+import { InboxService } from '../notification/inbox.service';
 import {
   BankAccountService,
   maskAccountNumber,
@@ -58,6 +68,7 @@ import {
   COUNTED_SELL_STATUSES,
   DEFAULT_SELL_DAILY_MAX_SATS,
   DEFAULT_SELL_MAX_SATS,
+  REFUND_APPROVAL_OVERDUE_HOURS,
   SATS_PER_BTC,
   saleCollectMemo,
   SELL_SOURCE_VASP_NAME,
@@ -115,6 +126,8 @@ export function payoutAttemptDue(qb: Knex.QueryBuilder): void {
 export interface SellOrderRow {
   id: string;
   user_id: string;
+  /** The wallet its sats come from (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   user_bank_account_id: string;
   status: SellStatus;
   sats: string;
@@ -132,6 +145,8 @@ export interface SellOrderRow {
   ceypay_payment_id: string | null;
   bot_collect_id: string | null;
   bot_payment_hash: string | null;
+  /** A refund waiting for approval in the bot (202): the send to follow */
+  refund_send_id: string | null;
   collect_expires_at: Date | null;
   collect_state: CollectState | null;
   bank_ref: string | null;
@@ -162,6 +177,12 @@ export interface SellOrderView {
   failureReason: string | null;
   createdAt: string;
   completedAt: string | null;
+  /**
+   * The wallet the sale is from (member_wallet.id); null for a sale from
+   * before wallets (the member's primary wallet). /sell/orders lists every
+   * wallet's sales: the app filters by this to show one wallet's.
+   */
+  walletId: string | null;
   /**
    * While COLLECTING: the user must approve the payment (in the bot chat, or
    * in the app when payInApp) before expiresAt. state: requesting (asking the
@@ -219,6 +240,7 @@ export const toSellOrderView = (row: SellOrderRow): SellOrderView => ({
   completedAt: row.completed_at
     ? new Date(row.completed_at).toISOString()
     : null,
+  walletId: row.wallet_id ?? null,
   collect:
     row.status === SellStatus.COLLECTING && row.collect_expires_at
       ? {
@@ -334,7 +356,22 @@ export class SellService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly p2p: P2pService,
     private readonly originator: CeyPayOriginatorService,
+    private readonly memberWallets: MemberWalletService,
+    private readonly inbox: InboxService,
   ) {}
+
+  /**
+   * How the bot names the wallet an order collects from (and refunds to):
+   * its wallet's, or the member's own for orders without one
+   */
+  private async botUserOfOrder(order: SellOrderRow): Promise<string> {
+    if (!order.wallet_id) return order.user_id;
+    const wallet = await this.memberWallets.walletById(order.wallet_id);
+    // Only ever one of the order's member
+    return wallet && wallet.user_id === order.user_id
+      ? botUserOf(wallet)
+      : order.user_id;
+  }
 
   private get knex(): Knex {
     return this.knexService.knex;
@@ -420,7 +457,15 @@ export class SellService {
     };
   }
 
-  async quote(userId: string, sats: number): Promise<SellOrderView> {
+  /**
+   * `walletId`: the wallet the sale collects from (the request's; undefined:
+   * the member's primary wallet)
+   */
+  async quote(
+    userId: string,
+    sats: number,
+    walletId?: string,
+  ): Promise<SellOrderView> {
     if (sats < SellService.minSats()) {
       throw new BadRequestException(
         `Minimum sale is ${SellService.minSats()} sats`,
@@ -436,7 +481,16 @@ export class SellService {
     const account = await this.bankAccounts.getVerifiedAccount(userId);
     if (!account) throw new BadRequestException('No verified bank account');
 
-    const balance = await this.bitcoinDeepa.getUserBalance(Number(userId));
+    // The sale collects from that wallet, only ever one of the member's
+    const wallet = walletId
+      ? await this.memberWallets.openWalletOf(userId, walletId)
+      : await this.memberWallets
+          .primaryWalletIdFor(userId)
+          .then((id) => (id ? this.memberWallets.walletById(id) : undefined));
+    if (walletId && !wallet) throw walletRequired();
+    const balance = await this.bitcoinDeepa.getUserBalance(
+      wallet ? botUserOf(wallet) : userId,
+    );
     const spendable = spendableSats(balance);
     if (!balance.success || spendable === undefined) {
       throw new ServiceUnavailableException(
@@ -473,6 +527,7 @@ export class SellService {
       const [inserted] = await trx<SellOrderRow>('sell_order')
         .insert({
           user_id: userId,
+          wallet_id: wallet?.id ?? null,
           user_bank_account_id: account.id,
           status: SellStatus.QUOTED,
           sats: String(sats),
@@ -494,9 +549,22 @@ export class SellService {
     return toSellOrderView(row);
   }
 
-  async listOrders(userId: string, limit = 50): Promise<SellOrderView[]> {
+  async listOrders(
+    userId: string,
+    walletId?: string,
+    limit = 50,
+  ): Promise<SellOrderView[]> {
+    // A sale without a wallet (from before wallets) is the primary wallet's
+    const primary = walletId
+      ? await this.memberWallets.primaryWalletIdFor(userId)
+      : null;
     const rows = await this.knex<SellOrderRow>('sell_order')
       .where('user_id', userId)
+      .where((q) => {
+        if (!walletId) return;
+        void q.where('wallet_id', walletId.toLowerCase());
+        if (primary === walletId.toLowerCase()) void q.orWhereNull('wallet_id');
+      })
       .whereNot('status', SellStatus.EXPIRED)
       .orderBy('created_at', 'desc')
       .limit(limit);
@@ -539,7 +607,16 @@ export class SellService {
    * asking again (syncCollect). Nothing moves until the user approves, in the
    * bot chat or in the app (payInApp).
    */
-  async confirm(userId: string, id: string): Promise<SellOrderView> {
+  async confirm(
+    userId: string,
+    id: string,
+    session: WalletSession = { id: userId },
+  ): Promise<SellOrderView> {
+    // Asks the order's wallet to pay: only a session that may spend from it
+    await this.memberWallets.assertMaySpendFrom(
+      session,
+      await this.memberWallets.walletOfSale(userId, id),
+    );
     type Claim =
       | { kind: 'claimed'; order: SellOrderRow }
       | { kind: 'expired' }
@@ -598,7 +675,7 @@ export class SellService {
     // No lock held while the bot works
     const order = claim.order;
     const result = await this.bitcoinDeepa.createCollect(
-      userId,
+      await this.botUserOfOrder(order),
       toApiNumber(order.sats), // whole sats: exact
       collectMemo(order),
       order.id,
@@ -636,7 +713,7 @@ export class SellService {
     const result: CollectResult = order.bot_collect_id
       ? await this.bitcoinDeepa.getCollect(order.bot_collect_id)
       : await this.bitcoinDeepa.createCollect(
-          order.user_id,
+          await this.botUserOfOrder(order),
           toApiNumber(order.sats), // whole sats: exact
           collectMemo(order),
           order.id,
@@ -680,7 +757,8 @@ export class SellService {
     if (parked) {
       await this.telegramLogger.logAlert(
         'Sell',
-        `Sell order ${order.id} (${order.sats} sats from #UID${order.user_id}): ${alert}. Check the request in the bot before doing anything.`,
+        `Sell order ${order.id} (${order.sats} sats): ${alert}. Check the request in the bot before doing anything.`,
+        { fields: [userField(order.user_id)] },
       );
     }
   }
@@ -711,8 +789,19 @@ export class SellService {
    * /p2p/collect/{id}/approve as the signed-in user. Bot errors come back as
    * the P2P relay's (relogin_required, ...).
    */
-  async payInApp(userId: string, id: string): Promise<SellOrderView> {
+  async payInApp(
+    userId: string,
+    id: string,
+    session: WalletSession = { id: userId },
+  ): Promise<SellOrderView> {
     const order = await this.findOrder(userId, id);
+    // The Mini App has no passkey approval: it can't pay from the web
+    // wallet (400 web_only) or another Telegram account's (404), as on
+    // the routes WalletGuard picks a wallet for
+    await this.memberWallets.assertMaySpendFrom(
+      session,
+      await this.memberWallets.walletOfSale(userId, id),
+    );
     if (order.status !== SellStatus.COLLECTING || !order.bot_collect_id) {
       throw new ConflictException('This sale is not waiting for a payment.');
     }
@@ -723,7 +812,11 @@ export class SellService {
       await this.syncCollect(order);
       throw new GoneException('The time to pay has passed. Nothing was sold.');
     }
-    await this.p2p.approveCollect(userId, order.bot_collect_id);
+    // From the wallet the sale collects from (the order's, not the selected)
+    await this.p2p.approveCollect(
+      await this.botUserOfOrder(order),
+      order.bot_collect_id,
+    );
     // Not getOrder: its read throttle could skip the sync the user waits for
     await this.syncCollect(await this.findOrder(userId, id));
     return toSellOrderView(await this.findOrder(userId, id));
@@ -875,6 +968,9 @@ export class SellService {
     await this.redisService.del(
       CacheKeys.transaction.dcaSummary(order.user_id),
     );
+    await this.redisService.delByPattern(
+      CacheKeys.transaction.dcaSummaryWallets(order.user_id),
+    );
     await this.sendPayout(collected);
   }
 
@@ -978,7 +1074,7 @@ export class SellService {
         await this.telegramLogger.logAlert(
           'Sell',
           `Sell order ${id}: CeyPay needs the member's originator record and their KYC can't supply it (${error.message}).`,
-          { level: 'stopped', fields: [['User', `#UID${order.user_id}`]] },
+          { level: 'stopped', fields: [userField(order.user_id)] },
         );
         await this.failPayout(
           order,
@@ -1143,7 +1239,8 @@ export class SellService {
     await this.telegramLogger.logAlert(
       'Sell',
       `Sell order ${order.id}: the payout was refused (${reason}), but an earlier attempt got no answer from CeyPay and may have created it. ` +
-        `${order.sats} sats of #UID${order.user_id} are collected and were NOT refunded: check CeyPay for externalRef ${order.id} before refunding.`,
+        `${order.sats} sats are collected and were NOT refunded: check CeyPay for externalRef ${order.id} before refunding.`,
+      { fields: [userField(order.user_id)] },
     );
   }
 
@@ -1162,48 +1259,170 @@ export class SellService {
 
     const result = await this.bitcoinDeepa.transferFunds(
       toApiNumber(order.sats), // whole sats: exact
-      order.user_id,
+      await this.botUserOfOrder(order),
       `sell-refund:${order.id}`,
     );
     if (
       result.success ||
       ('already_completed' in result && result.already_completed)
     ) {
-      await this.setStatus(this.knex, order.id, [SellStatus.REFUNDING], {
-        status: SellStatus.REFUNDED,
-        refunded: true,
-        failure_reason: reason,
-      });
-      await this.telegramLogger.notifyUser(
-        order.user_id,
-        `↩️ <b>Sale cancelled</b>\nWe couldn't pay out ${order.amount_lkr} LKR, so ${toApiNumber(order.sats).toLocaleString('en-US')} sats were returned to your wallet.`,
+      await this.markRefunded(order.id, reason);
+      return true;
+    }
+
+    // Above the bot's approval threshold: the refund waits for a human in
+    // Telegram. The order stays REFUNDING with the send's id, and
+    // syncRefundApproval follows it (#114).
+    const approvalId =
+      'awaiting_approval_id' in result
+        ? result.awaiting_approval_id
+        : undefined;
+    if (approvalId) {
+      const stored = await this.setStatus(
+        this.knex,
+        order.id,
+        [SellStatus.REFUNDING],
+        { refund_send_id: approvalId },
+      );
+      if (!stored) {
+        // The order left REFUNDING meanwhile: nothing will follow this send
+        this.logger.error(
+          `Sell ${order.id}: refund ${approvalId} awaits bot approval, but the order is no longer REFUNDING`,
+        );
+        await this.telegramLogger.logAlert(
+          'Sell',
+          `Sell order ${order.id}: the refund of ${order.sats} sats is waiting for approval in the bot ` +
+            `(transaction ${approvalId}), but the order is no longer REFUNDING, so nothing follows it. ` +
+            `Check the order and the bot ledger for memo sell-refund:${order.id} before approving.`,
+          {
+            level: 'stopped',
+            title: 'refund approval not followed',
+            fields: [userField(order.user_id)],
+          },
+        );
+        return true;
+      }
+      await this.telegramLogger.logAlert(
+        'Sell',
+        `Sell order ${order.id}: payout failed (${reason}); the refund of ${order.sats} sats ` +
+          `is waiting for approval in the bot (transaction ${approvalId}). Approve it there: the order follows it and completes the refund.`,
+        {
+          level: 'waiting',
+          title: 'refund waiting for bot approval',
+          fields: [userField(order.user_id)],
+        },
       );
       return true;
     }
 
     const unknown = 'outcome_unknown' in result && result.outcome_unknown;
-    // Above the bot's approval threshold: the refund waits for a human in
-    // Telegram. Sell has no approval polling, so a person follows it up.
-    const approvalId =
-      'awaiting_approval_id' in result
-        ? result.awaiting_approval_id
-        : undefined;
-    const outcome = approvalId
-      ? `awaiting bot approval (transaction ${approvalId})`
-      : unknown
-        ? 'outcome unknown'
-        : 'failed';
+    const outcome = unknown ? 'outcome unknown' : 'failed';
     await this.setStatus(this.knex, order.id, [SellStatus.REFUNDING], {
       status: SellStatus.NEEDS_REVIEW,
       failure_reason: `Refund ${outcome} (${result.message ?? ''}) after: ${reason}`,
     });
     await this.telegramLogger.logAlert(
       'Sell',
-      `Sell order ${order.id}: payout failed (${reason}) and refunding ${order.sats} sats to #UID${order.user_id} ` +
-        `${approvalId ? `is waiting for approval in the bot (transaction ${approvalId}) - approve it, then mark the order refunded` : unknown ? 'timed out' : `failed: ${result.message}`}. ` +
+      `Sell order ${order.id}: payout failed (${reason}) and refunding ${order.sats} sats ` +
+        `${unknown ? 'timed out' : `failed: ${result.message}`}. ` +
         `Check the bot ledger for memo sell-refund:${order.id}.`,
+      { fields: [userField(order.user_id)] },
     );
     return true;
+  }
+
+  /** REFUNDING -> REFUNDED and tell the member. Only the instance that made the change notifies. */
+  private async markRefunded(id: string, reason: string): Promise<boolean> {
+    const row = await this.setStatus(this.knex, id, [SellStatus.REFUNDING], {
+      status: SellStatus.REFUNDED,
+      refunded: true,
+      failure_reason: reason,
+    });
+    if (!row) return false;
+    await this.telegramLogger.notifyUser(
+      row.user_id,
+      `↩️ <b>Sale cancelled</b>\nWe couldn't pay out ${row.amount_lkr} LKR, so ${toApiNumber(row.sats).toLocaleString('en-US')} sats were returned to your wallet.`,
+    );
+    await this.inbox.sellRefunded(row);
+    return true;
+  }
+
+  /**
+   * Follow a refund waiting for approval in the bot (REFUNDING with a
+   * refund_send_id): executed -> REFUNDED; rejected, expired or unknown to
+   * the bot -> NEEDS_REVIEW (nothing was returned). Anything else: still
+   * waiting; reported once a day after REFUND_APPROVAL_OVERDUE_HOURS.
+   * Never touches updated_at while waiting: the overdue check counts from it.
+   */
+  async syncRefundApproval(row: SellOrderRow): Promise<void> {
+    if (row.status !== SellStatus.REFUNDING || !row.refund_send_id) return;
+    const sendId = row.refund_send_id;
+    const reason = row.failure_reason ?? 'Bank transfer failed';
+    const status = await this.bitcoinDeepa.getSendStatus(sendId);
+
+    if (status !== null && status !== 'NOT_FOUND') {
+      if (status.status === 'executed') {
+        if (await this.markRefunded(row.id, reason)) {
+          this.logger.log(
+            `Sell ${row.id}: approved refund ${sendId} executed, ${row.sats} sats returned`,
+          );
+        }
+        return;
+      }
+      if (!SEND_NOT_SENT.includes(status.status)) {
+        return this.alertIfRefundOverdue(row); // pending / approved / in_flight
+      }
+    } else if (status === null) {
+      return this.alertIfRefundOverdue(row); // unreadable now: next minute
+    }
+
+    // rejected, expired, failed, or the bot doesn't know it: nothing was returned
+    const outcome =
+      status === 'NOT_FOUND' ? 'unknown to the bot' : status.status;
+    const parked = await this.setStatus(
+      this.knex,
+      row.id,
+      [SellStatus.REFUNDING],
+      {
+        status: SellStatus.NEEDS_REVIEW,
+        failure_reason: `Refund approval ${sendId} ${outcome} after: ${reason}`,
+      },
+    );
+    if (!parked) return;
+    await this.telegramLogger.logAlert(
+      'Sell',
+      `Sell order ${row.id}: the refund of ${row.sats} sats (bot transaction ${sendId}) was ${outcome}. ` +
+        `The member's sats are still with us: check the bot ledger for memo sell-refund:${row.id}, then return them.`,
+      {
+        level: 'stopped',
+        title: `refund approval ${outcome}`,
+        fields: [userField(row.user_id)],
+      },
+    );
+  }
+
+  private async alertIfRefundOverdue(row: SellOrderRow): Promise<void> {
+    const waitedMs = Date.now() - new Date(row.updated_at).getTime();
+    if (waitedMs < REFUND_APPROVAL_OVERDUE_HOURS * 60 * 60_000) return;
+    if (
+      await this.redisService.setIfAbsent(
+        `dca:alert:sell-refund-overdue:${row.id}`,
+        24 * 60 * 60,
+      )
+    ) {
+      await this.telegramLogger
+        .logAlert(
+          'Sell',
+          `Sell order ${row.id}: the refund of ${row.sats} sats has waited over ${REFUND_APPROVAL_OVERDUE_HOURS}h ` +
+            `for approval in the bot (transaction ${row.refund_send_id}). Check it there. Reported once a day.`,
+          {
+            level: 'waiting',
+            title: 'refund approval not final',
+            fields: [userField(row.user_id)],
+          },
+        )
+        .catch(() => undefined);
+    }
   }
 
   private async notifyCompleted(order: SellOrderRow) {
@@ -1215,6 +1434,11 @@ export class SellService {
       `💸 <b>Sale complete</b>\n${order.amount_lkr} LKR was sent to ` +
         `${account ? `${account.bank_name} ${maskAccountNumber(account.account_number)}` : 'your bank account'}.`,
     );
+    await this.inbox.sellCompleted({
+      ...order,
+      bank_name: account?.bank_name,
+      account_number: account?.account_number,
+    });
   }
 
   /** The rate we buy at (see BitcoinPriceService). 503 when unavailable. */
@@ -1284,7 +1508,11 @@ export class SellService {
       ],
       [
         SellStatus.REFUNDING,
-        (q) => void q.whereRaw("updated_at <= now() - interval '5 minutes'"),
+        // A refund waiting for bot approval isn't stuck: syncRefundApproval follows it
+        (q) =>
+          void q
+            .whereNull('refund_send_id')
+            .whereRaw("updated_at <= now() - interval '5 minutes'"),
         (row) => `memo sell-refund:${row.id}`,
       ],
     ];
@@ -1303,8 +1531,9 @@ export class SellService {
         count++;
         await this.telegramLogger.logAlert(
           'Sell',
-          `Sell order ${row.id} (${row.sats} sats, #UID${row.user_id}) was stuck in ${status}. ` +
+          `Sell order ${row.id} (${row.sats} sats) was stuck in ${status}. ` +
             `Check the bot for ${lookFor(row)} to see whether it went through.`,
+          { fields: [userField(row.user_id)] },
         );
       }
     }
@@ -1330,8 +1559,9 @@ export class SellService {
       count++;
       await this.telegramLogger.logAlert(
         'Sell',
-        `Sell order ${row.id} (${row.sats} sats, #UID${row.user_id}) used all ${row.retry_count} payout attempts and was left in SATS_COLLECTED. ` +
+        `Sell order ${row.id} (${row.sats} sats) used all ${row.retry_count} payout attempts and was left in SATS_COLLECTED. ` +
           `Sats are collected; check CeyPay for externalRef ${row.id} before paying out or refunding.`,
+        { fields: [userField(row.user_id)] },
       );
     }
     return count;

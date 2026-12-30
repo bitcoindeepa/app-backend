@@ -23,6 +23,8 @@ import { CoinMarketCapService } from '../../src/modules/coinmarketcap/coinmarket
 import { P2pBotClient } from '../../src/modules/p2p/p2p-bot.client';
 import { TelegramLoggerService } from '../../src/modules/telegram-logger/telegram-logger.service';
 import { hashToken } from '../../src/modules/auth/session.service';
+import { EmailService } from '../../src/modules/email/email.service';
+import { accountIdForTelegramId } from '../../src/modules/user/member-id';
 
 /**
  * Fixed market data so satoshi amounts are deterministic: Ceylon Cash BTC/USD
@@ -61,11 +63,13 @@ export interface TestContext {
     getUserTransactions: jest.Mock;
     getSendStatus: jest.Mock;
     findSettlementTransfer: jest.Mock;
+    getMembersWithWallet: jest.Mock;
   };
   didit: {
     createVerificationSession: jest.Mock;
     getSession: jest.Mock;
     getDecision: jest.Mock;
+    createShareToken: jest.Mock;
   };
   ceyPay: {
     isConfigured: jest.Mock;
@@ -83,7 +87,11 @@ export interface TestContext {
     presignUpload: jest.Mock;
     presignDownload: jest.Mock;
     head: jest.Mock;
+    /** A statement's bytes (the CeyPass import push) */
+    getObject: jest.Mock;
   };
+  /** Resend (never called): resolves true = "sent"; see lastEmailLink */
+  email: { isConfigured: jest.Mock; send: jest.Mock };
   /** The bot's /api/v1/p2p (signed requests are unit-tested) */
   p2pBot: { isConfigured: jest.Mock; request: jest.Mock };
   /** Telegram DMs to users (never sent for real) */
@@ -121,11 +129,14 @@ export async function createTestApp(): Promise<TestContext> {
     }),
     getSendStatus: jest.fn().mockResolvedValue(null),
     findSettlementTransfer: jest.fn().mockResolvedValue(false),
+    getMembersWithWallet: jest.fn().mockResolvedValue(0),
   };
   const didit = {
     createVerificationSession: jest.fn(),
     getSession: jest.fn().mockResolvedValue(null),
     getDecision: jest.fn(),
+    // The CeyPass import push: a Didit share token for the member's session
+    createShareToken: jest.fn().mockResolvedValue('didit.share.token'),
   };
 
   // CeyPay's API is mocked, but webhook signatures are checked for real
@@ -150,11 +161,16 @@ export async function createTestApp(): Promise<TestContext> {
     presignUpload: jest.fn(),
     presignDownload: jest.fn(),
     head: jest.fn(),
+    getObject: jest.fn(),
   };
 
   const p2pBot = {
     isConfigured: jest.fn().mockReturnValue(true),
     request: jest.fn(),
+  };
+  const email = {
+    isConfigured: jest.fn().mockReturnValue(true),
+    send: jest.fn().mockResolvedValue(true),
   };
 
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
@@ -178,11 +194,16 @@ export async function createTestApp(): Promise<TestContext> {
     .useValue(storage)
     .overrideProvider(P2pBotClient)
     .useValue(p2pBot)
+    .overrideProvider(EmailService)
+    .useValue(email)
     .compile();
 
   const app = moduleRef.createNestApplication({ rawBody: true });
   configureApp(app);
   await app.init();
+  // One open port for the suite: else supertest opens and closes one for every
+  // request, and now and then a request is reset (ECONNRESET)
+  await app.listen(0, '127.0.0.1');
 
   // Crons are triggered explicitly by the tests, never on a timer.
   const scheduler = app.get(SchedulerRegistry);
@@ -261,6 +282,7 @@ export async function createTestApp(): Promise<TestContext> {
     ceyPay,
     storage,
     p2pBot,
+    email,
     notifyUser,
     payHereCancel,
     payHerePayments,
@@ -279,9 +301,17 @@ export async function createTestApp(): Promise<TestContext> {
 /** Wipe app tables and Redis, then insert the base fixtures. */
 export async function resetData(ctx: TestContext): Promise<void> {
   const { knex, app } = ctx;
-  await knex.raw(
-    'TRUNCATE user_session, telegram_login_attempt, exchange_rate_log, sell_order, user_bank_account, "transaction", subscription, buy_order, "user", package, admin_user, admin_verification RESTART IDENTITY CASCADE',
-  );
+  const truncate = () =>
+    knex.raw(
+      'TRUNCATE ceypass_removed_link, user_session, telegram_login_attempt, exchange_rate_log, sell_order, user_bank_account, "transaction", subscription, buy_order, "user", package, admin_user, admin_verification, admin_invite RESTART IDENTITY CASCADE',
+    );
+  // An audit log write still running from the last test can deadlock with it
+  await truncate().catch((error: { code?: string }) => {
+    if (error.code !== '40P01') throw error;
+    return truncate();
+  });
+  // Seeded system roles stay; roles a test created go
+  await knex('admin_role').where({ is_system: false }).delete();
   await knex('package').insert([
     {
       id: PACKAGE_WEEKLY,
@@ -307,7 +337,11 @@ export async function resetData(ctx: TestContext): Promise<void> {
   };
   await knex('user').insert([
     {
+      // Old-shape members (user.id = Telegram ID, as before rekey:members),
+      // with the columns migration 20261214000001 filled in
       id: USER,
+      account_id: accountIdForTelegramId(USER),
+      telegram_id: USER,
       first_name: 'Test',
       last_name: 'User',
       ...profile,
@@ -317,6 +351,8 @@ export async function resetData(ctx: TestContext): Promise<void> {
     },
     {
       id: OTHER_USER,
+      account_id: accountIdForTelegramId(OTHER_USER),
+      telegram_id: OTHER_USER,
       first_name: 'Other',
       last_name: 'User',
       ...profile,
@@ -335,6 +371,9 @@ export async function resetData(ctx: TestContext): Promise<void> {
   );
   await app.get(RedisService).delByPattern('dca:*');
   jest.clearAllMocks();
+  ctx.email.send.mockResolvedValue(true);
+  ctx.didit.createShareToken.mockReset().mockResolvedValue('didit.share.token');
+  ctx.storage.getObject.mockReset().mockResolvedValue(null);
   resetSellMocks(ctx);
 }
 
@@ -517,4 +556,15 @@ export function diditWebhook(body: Record<string, unknown>) {
         .digest('hex'),
     },
   };
+}
+
+/** The link in the last email sent to `to` (invites, password resets). */
+export function lastEmailLink(ctx: TestContext, to: string): string {
+  const sent = ctx.email.send.mock.calls
+    .map(([message]: [{ to: string; text: string }]) => message)
+    .filter((message) => message.to === to);
+  const text = sent.at(-1)?.text ?? '';
+  const link = /https?:\/\/\S+/.exec(text)?.[0];
+  if (!link) throw new Error(`No email with a link sent to ${to}`);
+  return link;
 }

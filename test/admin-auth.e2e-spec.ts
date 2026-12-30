@@ -47,9 +47,12 @@ describe('Admin dashboard auth (e2e)', () => {
       .set('Origin', ORIGIN)
       .set('Cookie', cookies)
       .expect(200);
+    // No RBAC role yet: signed in, but no feature is granted
     expect(me.body).toMatchObject({
       email: 'admin@example.com',
-      role: 'admin',
+      role: null,
+      isSuperAdmin: false,
+      permissions: { member: { read: false, write: false } },
     });
   });
 

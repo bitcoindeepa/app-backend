@@ -47,6 +47,9 @@ const apiError = (status: number, error: string) =>
     response: { status, data: { success: false, error } },
   });
 
+/** A member who joined without Telegram: user.id is their (v4) account ID */
+const APP_MEMBER = '0b7f3c1e-4a2d-4c8e-9f10-2a3b4c5d6e7f';
+
 describe('BitcoinDeepaService', () => {
   let service: BitcoinDeepaService;
 
@@ -108,7 +111,7 @@ describe('BitcoinDeepaService', () => {
     it('gives /send the long timeout and other calls the short one', async () => {
       request.mockResolvedValue({ status: 200, data: { success: true } });
       await service.transferFunds(1, '42', 'm');
-      await service.getUserBalance(42);
+      await service.getUserBalance('42');
       expect(call(0).timeout).toBe(95000);
       expect(call(1).timeout).toBe(10000);
     });
@@ -310,6 +313,58 @@ describe('BitcoinDeepaService', () => {
     );
   });
 
+  describe('getMembersWithWallet', () => {
+    it('signs a GET of the analytics stats with the analytics line and key id', async () => {
+      request.mockResolvedValueOnce({
+        data: { users: { total: 9999, with_wallet: 1234 } },
+      });
+      await expect(service.getMembersWithWallet()).resolves.toBe(1234);
+      const config = call();
+      const h = headersOf(config);
+      const url = new URL(config.url!);
+      expect(config.method).toBe('GET');
+      expect(url.pathname).toBe('/api/v1/analytics/stats');
+      expect(h['X-Key-ID']).toBe('bitcoindeepa-app');
+      expect(h['X-Wallet-ID']).toBeUndefined();
+      const message = [
+        'BDB-ANALYTICS-ED25519-V1',
+        'GET',
+        url.pathname,
+        url.search.replace(/^\?/, ''),
+        h['X-Timestamp'],
+        h['X-Nonce'],
+        createHash('sha256').update('').digest('hex'),
+      ].join('\n');
+      expect(
+        verify(
+          null,
+          Buffer.from(message),
+          publicKey,
+          Buffer.from(h['X-Signature'], 'base64'),
+        ),
+      ).toBe(true);
+    });
+
+    it('uses BITCOINDEEPA_ANALYTICS_KEY_ID when set', async () => {
+      process.env.BITCOINDEEPA_ANALYTICS_KEY_ID = 'other-id';
+      try {
+        service = new BitcoinDeepaService();
+        request.mockResolvedValueOnce({ data: { users: { with_wallet: 1 } } });
+        await service.getMembersWithWallet();
+        expect(headersOf(call())['X-Key-ID']).toBe('other-id');
+      } finally {
+        delete process.env.BITCOINDEEPA_ANALYTICS_KEY_ID;
+      }
+    });
+
+    it('throws on an answer without a count, or no answer', async () => {
+      request.mockResolvedValueOnce({ data: { users: {} } });
+      await expect(service.getMembersWithWallet()).rejects.toThrow();
+      request.mockRejectedValueOnce(apiError(401, 'Invalid signature'));
+      await expect(service.getMembersWithWallet()).rejects.toThrow();
+    });
+  });
+
   describe('getSendStatus', () => {
     it('returns the approval status', async () => {
       request.mockResolvedValue({
@@ -353,9 +408,9 @@ describe('BitcoinDeepaService', () => {
       request.mockResolvedValue(
         history([tx('other'), tx('DCA purchase (Ref: P1)')]),
       );
-      await expect(service.findSettlementTransfer(42, 'P1', 100)).resolves.toBe(
-        true,
-      );
+      await expect(
+        service.findSettlementTransfer('42', 'P1', 100),
+      ).resolves.toBe(true);
       expect(JSON.parse(call().data as string)).toEqual({
         telegram_id: 42,
         limit: 250,
@@ -368,7 +423,7 @@ describe('BitcoinDeepaService', () => {
         history([tx('Shrimp Weekly DCA plan (Ref: P1)')]),
       );
       await expect(
-        service.findSettlementTransfer(42, 'P1', '100'),
+        service.findSettlementTransfer('42', 'P1', '100'),
       ).resolves.toBe(true);
     });
 
@@ -382,9 +437,9 @@ describe('BitcoinDeepaService', () => {
           tx('DCA purchase (Ref: P1)', { success: false }),
         ]),
       );
-      await expect(service.findSettlementTransfer(42, 'P1', 100)).resolves.toBe(
-        false,
-      );
+      await expect(
+        service.findSettlementTransfer('42', 'P1', 100),
+      ).resolves.toBe(false);
     });
 
     it('pages through full pages, then stops', async () => {
@@ -392,16 +447,16 @@ describe('BitcoinDeepaService', () => {
       request
         .mockResolvedValueOnce(history(full))
         .mockResolvedValueOnce(history([tx('DCA purchase (Ref: P1)')]));
-      await expect(service.findSettlementTransfer(42, 'P1', 100)).resolves.toBe(
-        true,
-      );
+      await expect(
+        service.findSettlementTransfer('42', 'P1', 100),
+      ).resolves.toBe(true);
       expect(JSON.parse(call(1).data as string)).toMatchObject({ offset: 250 });
     });
 
     it('returns null when the history cannot be read', async () => {
       request.mockRejectedValue(apiError(503, 'down'));
       await expect(
-        service.findSettlementTransfer(42, 'P1', 100),
+        service.findSettlementTransfer('42', 'P1', 100),
       ).resolves.toBeNull();
     });
   });
@@ -438,10 +493,19 @@ describe('BitcoinDeepaService', () => {
       expect(verifySigned(config)).toBe(false);
     });
 
-    it('never signs or sends a payer that is not a Telegram id', async () => {
-      await expect(
-        service.createCollect('dev-user-123', 5000, 'm', 'order-uuid-1'),
-      ).resolves.toMatchObject({ kind: 'refused', code: 'invalid_payer' });
+    it('names a member without Telegram by their account ID', async () => {
+      request.mockResolvedValue({ status: 201, data: { id: 'col-2' } });
+      await service.createCollect(APP_MEMBER, 5000, 'm', 'order-uuid-2');
+      expect(headersOf(call())['X-BDB-User']).toBe(APP_MEMBER);
+      expect(verifySigned(call(), APP_MEMBER)).toBe(true);
+    });
+
+    it('never signs or sends a payer that is not a member ID', async () => {
+      for (const bad of ['dev-user-123', '@alice', APP_MEMBER.toUpperCase()]) {
+        await expect(
+          service.createCollect(bad, 5000, 'm', 'order-uuid-1'),
+        ).resolves.toMatchObject({ kind: 'refused', code: 'invalid_payer' });
+      }
       expect(request).not.toHaveBeenCalled();
     });
 
@@ -503,7 +567,7 @@ describe('BitcoinDeepaService', () => {
       status: 200,
       data: { success: true, count: 0, transactions: [] },
     });
-    await service.getUserTransactions(42, 50, 100);
+    await service.getUserTransactions('42', 50, 100);
     expect(call().url).toBe('https://bd.test/api/v1/usertransactions');
     expect(JSON.parse(call().data as string)).toEqual({
       telegram_id: 42,
@@ -512,9 +576,52 @@ describe('BitcoinDeepaService', () => {
     });
   });
 
+  it('names a member without Telegram by account_id in balance and history', async () => {
+    request.mockResolvedValue({
+      status: 200,
+      data: { success: true, count: 0, transactions: [] },
+    });
+    await service.getUserBalance(APP_MEMBER);
+    await service.getUserTransactions(APP_MEMBER, 10, 0);
+    expect(JSON.parse(call(0).data as string)).toEqual({
+      account_id: APP_MEMBER,
+    });
+    expect(JSON.parse(call(1).data as string)).toEqual({
+      account_id: APP_MEMBER,
+      limit: 10,
+      offset: 0,
+    });
+  });
+
+  it('sends to a member without Telegram by account ID, and to nobody else', async () => {
+    request.mockResolvedValue({ status: 200, data: { success: true } });
+    await service.transferFunds(5, APP_MEMBER, 'm');
+    expect(JSON.parse(call().data as string)).toMatchObject({
+      to: APP_MEMBER,
+    });
+    request.mockClear();
+    for (const bad of ['alice', 'lnbc1...', 'a@b.lk']) {
+      await expect(service.transferFunds(5, bad, 'm')).resolves.toMatchObject({
+        success: false,
+      });
+    }
+    await expect(service.getUserBalance('alice')).resolves.toMatchObject({
+      success: false,
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('waits the default timeout for a balance, or a shorter one when asked', async () => {
+    request.mockResolvedValue({ status: 200, data: { success: true } });
+    await service.getUserBalance('42');
+    await service.getUserBalance('42', 2000);
+    expect(call(0).timeout).toBe(10000);
+    expect(call(1).timeout).toBe(2000);
+  });
+
   it('returns a failure when the balance API fails', async () => {
     request.mockRejectedValue(apiError(503, 'down'));
-    await expect(service.getUserBalance(42)).resolves.toMatchObject({
+    await expect(service.getUserBalance('42')).resolves.toMatchObject({
       success: false,
     });
   });

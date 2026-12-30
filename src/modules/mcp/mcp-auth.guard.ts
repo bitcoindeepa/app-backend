@@ -14,6 +14,7 @@ import { KnexService } from '../knex/knex.service';
 import { errorMessage } from '../../common/error-message';
 import type { AdminAuth } from '../admin/auth/admin-auth.config';
 import { ADMIN_AUTH, ADMIN_ROLE } from '../admin/auth/admin-auth.constants';
+import { hasPermission, loadAdminAccess } from '../admin/iam/admin-access';
 import {
   isAllowedMcpClient,
   McpOAuthConfig,
@@ -242,6 +243,10 @@ export class McpAuthGuard implements CanActivate {
       (!admin.ban_expires || new Date(admin.ban_expires) > new Date());
     if (banActive) {
       return { denied: 'This admin account is banned' };
+    }
+    const access = await loadAdminAccess(this.knexService.knex, admin.id);
+    if (!hasPermission(access, 'mcp', 'read')) {
+      return { denied: "This admin's role doesn't allow Claude (MCP) access" };
     }
     return {
       principal: {

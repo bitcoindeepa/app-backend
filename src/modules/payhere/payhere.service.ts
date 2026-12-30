@@ -1,5 +1,9 @@
 import { LKR_DP, ROUND_HALF_UP, toMoney } from '../../common/money';
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { createHash } from 'crypto';
 import axios from 'axios';
 import { errorMessage } from '../../common/error-message';
@@ -83,6 +87,37 @@ export function payHereErrorDetail(error: unknown): string {
   return `${message}; PayHere answered: ${body}`;
 }
 
+export interface CheckoutUrls {
+  return_url: string;
+  cancel_url: string;
+  notify_url: string;
+}
+
+/**
+ * Where PayHere sends the payer back and where it posts the payment result.
+ * PAYHERE_NOTIFY_URL defaults to BASE_URL + /transaction/payhere-webhook.
+ * Null when any is missing (env validation requires them in production):
+ * a checkout without them would carry the literal text "undefined", and
+ * without a notify_url a member pays and we are never told (#88).
+ */
+export function resolveCheckoutUrls(
+  env: NodeJS.ProcessEnv = process.env,
+): CheckoutUrls | null {
+  const notify =
+    env.PAYHERE_NOTIFY_URL ||
+    (env.BASE_URL
+      ? `${env.BASE_URL.replace(/\/+$/, '')}/transaction/payhere-webhook`
+      : '');
+  if (!env.PAYHERE_RETURN_URL || !env.PAYHERE_CANCEL_URL || !notify) {
+    return null;
+  }
+  return {
+    return_url: env.PAYHERE_RETURN_URL,
+    cancel_url: env.PAYHERE_CANCEL_URL,
+    notify_url: notify,
+  };
+}
+
 /** `url` with `query` added; `url` unchanged when it isn't a valid URL. */
 function withQuery(url: string, query?: Record<string, string>): string {
   if (!query) return url;
@@ -116,6 +151,22 @@ export class PayHereService {
       : 'https://sandbox.payhere.lk';
   }
 
+  /**
+   * The checkout URLs, or 503 when they aren't configured. Call it before
+   * storing a checkout, so a misconfigured server doesn't leave orders that
+   * can never be paid.
+   */
+  checkoutUrls(): CheckoutUrls {
+    const urls = resolveCheckoutUrls();
+    if (!urls) {
+      this.logger.error(
+        'PayHere checkout URLs are not configured (PAYHERE_RETURN_URL, PAYHERE_CANCEL_URL, and PAYHERE_NOTIFY_URL or BASE_URL)',
+      );
+      throw new ServiceUnavailableException('Payments are not available');
+    }
+    return urls;
+  }
+
   getLink({
     user_id,
     package_id,
@@ -138,6 +189,7 @@ export class PayHereService {
     this.logger.log(
       `Generating PayHere ${recurrence ? 'recurring' : 'one-off'} payment link for order: ${order_id}, amount: ${amount} ${currency}, user: ${user_id}${package_id ? `, package: ${package_id}` : ''}`,
     );
+    const urls = this.checkoutUrls();
     const hashedSecret = md5String(
       String(process.env.PAYHERE_MERCHANT_SECRET),
     ).toUpperCase();
@@ -154,15 +206,9 @@ export class PayHereService {
 
     const params: Record<string, string> = {
       merchant_id: String(process.env.PAYHERE_MERCHANT_ID),
-      return_url: withQuery(
-        String(process.env.PAYHERE_RETURN_URL),
-        return_query,
-      ),
-      cancel_url: withQuery(
-        String(process.env.PAYHERE_CANCEL_URL),
-        return_query,
-      ),
-      notify_url: String(process.env.PAYHERE_NOTIFY_URL),
+      return_url: withQuery(urls.return_url, return_query),
+      cancel_url: withQuery(urls.cancel_url, return_query),
+      notify_url: urls.notify_url,
       first_name,
       last_name,
       email,

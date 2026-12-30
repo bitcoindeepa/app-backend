@@ -2,18 +2,25 @@ import { toApiNumber } from '../../common/money';
 import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import {
+  botUserOfRecord,
+  type MemberWalletKind,
+} from '../member-wallet/member-wallet';
 import { KnexService } from '../knex/knex.service';
 import {
   BitcoinDeepaService,
+  SEND_NOT_SENT,
   type FundTransferResponse,
 } from '../bitcoindeepa/bitcoindeepa.service';
 import {
   TelegramLoggerService,
   type AlertField,
   type AlertLevel,
+  userField,
 } from '../telegram-logger/telegram-logger.service';
 import { PayHereService, payHereErrorDetail } from '../payhere/payhere.service';
 import { RedisService } from '../redis/redis.service';
+import { InboxService } from '../notification/inbox.service';
 import { errorMessage } from '../../common/error-message';
 import { legacyTransferMemo, transferMemo } from './transfer-memo';
 import {
@@ -44,12 +51,12 @@ const paymentFields = (
   ['Payment', paymentId, 'code'],
   // whole sats: exact as a double
   ['Sats', toApiNumber(sats).toLocaleString('en-US')],
-  ['User', `#UID${userId ?? '?'}`],
+  userField(userId),
 ];
 
 /** A send held for approval in the bot, as alert fields */
 const approvalFields = (row: AwaitingApprovalTransaction): AlertField[] => [
-  ...paymentFields(row.payhere_pay_id, row.satoshis_purchased, row.telegram_id),
+  ...paymentFields(row.payhere_pay_id, row.satoshis_purchased, row.user_id),
   ['Bot transaction', row.bot_send_id, 'code'],
 ];
 
@@ -68,7 +75,12 @@ interface UnsettledTransaction {
   subscription_order_id?: string | null;
   satoshis_purchased: number | string; // bigint: pg returns a string
   retry_count: number;
-  telegram_id: string;
+  user_id: string;
+  wallet_id: string | null;
+  /** The payment's wallet (member_wallet), null = the member's own */
+  wallet_kind: MemberWalletKind | null;
+  wallet_telegram_id: string | null;
+  wallet_app_account_id: string | null;
   created_at: Date;
   /** Why the last send didn't go through (UNKNOWN = may have gone, check the memo first) */
   settlement_failure: string | null;
@@ -81,7 +93,7 @@ interface AwaitingApprovalTransaction {
   payhere_pay_id: string;
   bot_send_id: string;
   satoshis_purchased: number | string; // bigint: pg returns a string
-  telegram_id: string;
+  user_id: string;
   /** When the send that got the 202 was made */
   last_retry_at: Date | null;
 }
@@ -97,6 +109,7 @@ export class SettlementService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly payHereService: PayHereService,
     private readonly redisService: RedisService,
+    private readonly inbox: InboxService,
   ) {}
 
   @Cron(CronExpression.EVERY_10_SECONDS)
@@ -123,16 +136,35 @@ export class SettlementService {
             't.created_at',
             't.settlement_failure',
             't.transfer_memo',
-            'u.id as telegram_id',
+            't.wallet_id',
+            'u.id as user_id',
+            'w.kind as wallet_kind',
+            'w.telegram_id as wallet_telegram_id',
+            'w.app_account_id as wallet_app_account_id',
             's.payhere_order_id as subscription_order_id',
           )
           .join('user as u', 't.user_id', 'u.id')
+          // The wallet the sats go to (none: the member's own, as before).
+          // Only ever one of the payment's member: a wallet_id pointing at
+          // someone else's wallet is ignored, never paid to.
+          .leftJoin('member_wallet as w', (j) => {
+            void j.on('w.id', 't.wallet_id').andOn('w.user_id', 't.user_id');
+          })
           // A charge's subscription order_id: the fallback PayHere lookup
           .leftJoin('subscription as s', 't.payhere_sub_id', 's.payhere_sub_id')
           .where('t.status', 'SUCCESS')
           .where('t.settled', false)
           // Held one-time buys wait for a human (POST /transaction/release-hold)
           .whereNull('t.hold_reason')
+          // A member whose CeyPass account is on hold: their paid buys wait,
+          // untouched (no attempt used, no backoff), and settle on the first
+          // run after CeyPass lifts it. Left out here, so nothing is logged
+          // every 10 s; they show as unsettled meanwhile
+          .where((qb) => {
+            void qb
+              .whereNull('u.ceypass_state')
+              .orWhereNot('u.ceypass_state', 'on_hold');
+          })
           // Sends awaiting approval are followed by pollAwaitingApprovals
           .whereNull('t.bot_send_id')
           .whereNotNull('t.satoshis_purchased')
@@ -163,10 +195,16 @@ export class SettlementService {
       kind,
       payhere_sub_id,
       payhere_order_id,
-      telegram_id,
+      user_id,
       satoshis_purchased,
       retry_count = 0,
     } = transaction;
+    // How the bot names the wallet the sats go to
+    const botUser = botUserOfRecord(user_id, {
+      kind: transaction.wallet_kind ?? undefined,
+      telegram_id: transaction.wallet_telegram_id,
+      app_account_id: transaction.wallet_app_account_id,
+    });
     const currentRetryCount = retry_count + 1;
 
     // Atomically claim the row (FOR UPDATE SKIP LOCKED + retry_count check)
@@ -181,8 +219,22 @@ export class SettlementService {
         .where('settled', false)
         .where('status', 'SUCCESS')
         .where('retry_count', retry_count)
+        // Still for the wallet and member the snapshot read: support may have
+        // just taken that Telegram account off them
+        .where('user_id', user_id)
+        .whereRaw('wallet_id IS NOT DISTINCT FROM ?::uuid', [
+          transaction.wallet_id,
+        ])
         .whereNull('bot_send_id')
         .whereNull('hold_reason')
+        // Put on hold since the snapshot was read: leave it for later
+        .whereNotExists((qb) => {
+          void qb
+            .select(trx.raw('1'))
+            .from('user as u')
+            .whereRaw('u.id = transaction.user_id')
+            .where('u.ceypass_state', 'on_hold');
+        })
         .forUpdate()
         .skipLocked()
         .first();
@@ -250,7 +302,7 @@ export class SettlementService {
         // member: find out before treating this as never paid
         if (SettlementService.mayHaveGoneThrough(transaction)) {
           const found = await this.bitcoinDeepaService.findSettlementTransfer(
-            Number(telegram_id),
+            botUser,
             payhere_pay_id,
             satoshis_purchased,
           );
@@ -265,7 +317,7 @@ export class SettlementService {
                 fields: paymentFields(
                   payhere_pay_id,
                   satoshis_purchased,
-                  telegram_id,
+                  user_id,
                 ),
               },
             );
@@ -285,7 +337,7 @@ export class SettlementService {
               found === null
                 ? "couldn't be looked up"
                 : "isn't in their bot history";
-            const alert = `Settlement of ${payhere_pay_id} (${satoshis_purchased} sats to user ${telegram_id}) stopped: ${message}. An earlier send got no answer and a transfer with "(Ref: ${payhere_pay_id})" ${lookup}, so the sats may or may not have gone out - check the bot and the PayHere dashboard.`;
+            const alert = `Settlement of ${payhere_pay_id} (${satoshis_purchased} sats to user ${user_id}) stopped: ${message}. An earlier send got no answer and a transfer with "(Ref: ${payhere_pay_id})" ${lookup}, so the sats may or may not have gone out - check the bot and the PayHere dashboard.`;
             this.logger.error(alert);
             await this.telegramLogger.logAlert(
               'Settlement',
@@ -296,7 +348,7 @@ export class SettlementService {
                 fields: paymentFields(
                   payhere_pay_id,
                   satoshis_purchased,
-                  telegram_id,
+                  user_id,
                 ),
               },
             );
@@ -320,7 +372,7 @@ export class SettlementService {
           .where('payhere_pay_id', payhere_pay_id)
           .where('retry_count', currentRetryCount);
         if (currentRetryCount >= MAX_SETTLEMENT_ATTEMPTS) {
-          const alert = `Settlement of ${payhere_pay_id} (${satoshis_purchased} sats to user ${telegram_id}) stopped: ${message}. Possibly a forged/replayed notification - check the PayHere dashboard.`;
+          const alert = `Settlement of ${payhere_pay_id} (${satoshis_purchased} sats to user ${user_id}) stopped: ${message}. Possibly a forged/replayed notification - check the PayHere dashboard.`;
           this.logger.error(alert);
           await this.telegramLogger.logAlert(
             'Settlement',
@@ -331,7 +383,7 @@ export class SettlementService {
               fields: paymentFields(
                 payhere_pay_id,
                 satoshis_purchased,
-                telegram_id,
+                user_id,
               ),
             },
           );
@@ -374,7 +426,7 @@ export class SettlementService {
         // find out now (markSettled says so if sats went out).
         if (current && !current.settled && mayHaveGoneThrough) {
           const found = await this.bitcoinDeepaService.findSettlementTransfer(
-            Number(telegram_id),
+            botUser,
             payhere_pay_id,
             satoshis_purchased,
           );
@@ -400,7 +452,7 @@ export class SettlementService {
                 fields: paymentFields(
                   payhere_pay_id,
                   satoshis_purchased,
-                  telegram_id,
+                  user_id,
                 ),
               },
             );
@@ -412,7 +464,7 @@ export class SettlementService {
       const logMessage = await this.telegramLogger.logSettlement(
         payhere_pay_id,
         toApiNumber(satoshis_purchased), // whole sats: exact
-        telegram_id,
+        user_id,
         currentRetryCount,
       );
 
@@ -421,7 +473,7 @@ export class SettlementService {
       // if it did go through.
       if (mayHaveGoneThrough) {
         const found = await this.bitcoinDeepaService.findSettlementTransfer(
-          Number(telegram_id),
+          botUser,
           payhere_pay_id,
           satoshis_purchased,
         );
@@ -452,7 +504,7 @@ export class SettlementService {
 
       const result = await this.bitcoinDeepaService.transferFunds(
         satoshis_purchased,
-        telegram_id,
+        botUser,
         memo,
       );
 
@@ -461,7 +513,7 @@ export class SettlementService {
         this.logger.log(
           result.already_completed
             ? `Settlement for ${payhere_pay_id} was already completed in a previous attempt`
-            : `Settled ${payhere_pay_id}: ${satoshis_purchased} sats to user ${telegram_id} (attempt ${currentRetryCount})`,
+            : `Settled ${payhere_pay_id}: ${satoshis_purchased} sats to user ${user_id} (attempt ${currentRetryCount})`,
         );
         await this.telegramLogger.setMessageReaction(logMessage);
         return;
@@ -488,7 +540,7 @@ export class SettlementService {
             level: 'waiting',
             title: 'waiting for approval',
             fields: [
-              ...paymentFields(payhere_pay_id, satoshis_purchased, telegram_id),
+              ...paymentFields(payhere_pay_id, satoshis_purchased, user_id),
               ['Bot transaction', result.awaiting_approval_id, 'code'],
             ],
           },
@@ -518,7 +570,7 @@ export class SettlementService {
         // recordFailure used up the attempts (retrying can't help: over the
         // bot's limit, unknown wallet), so say so now, not after five
         // identical refusals
-        const alert = `Settlement of ${payhere_pay_id} (${satoshis_purchased} sats to user ${telegram_id}) stopped: ${describeFailure(failure)}. The bot said: ${result.message}. Retrying won't help - fix it, then POST /transaction/reset-retry-count/${payhere_pay_id}.`;
+        const alert = `Settlement of ${payhere_pay_id} (${satoshis_purchased} sats to user ${user_id}) stopped: ${describeFailure(failure)}. The bot said: ${result.message}. Retrying won't help - fix it, then POST /transaction/reset-retry-count/${payhere_pay_id}.`;
         this.logger.error(alert);
         await this.telegramLogger.logAlert(
           'Settlement',
@@ -527,7 +579,7 @@ export class SettlementService {
             level: 'stopped',
             title: 'stopped',
             fields: [
-              ...paymentFields(payhere_pay_id, satoshis_purchased, telegram_id),
+              ...paymentFields(payhere_pay_id, satoshis_purchased, user_id),
               ['Bot said', result.message ?? ''],
             ],
           },
@@ -542,7 +594,7 @@ export class SettlementService {
             level: 'stopped',
             title: `failed after ${currentRetryCount} attempts`,
             fields: [
-              ...paymentFields(payhere_pay_id, satoshis_purchased, telegram_id),
+              ...paymentFields(payhere_pay_id, satoshis_purchased, user_id),
               ['Bot said', result.message ?? ''],
             ],
           },
@@ -568,7 +620,7 @@ export class SettlementService {
               fields: paymentFields(
                 payhere_pay_id,
                 satoshis_purchased,
-                telegram_id,
+                user_id,
               ),
             },
           )
@@ -604,6 +656,8 @@ export class SettlementService {
           user_id: string | null;
         }[]
       >(['status', 'satoshis_purchased', 'user_id']);
+    // "Your sats are in" (push + inbox; once per payment however often this runs)
+    if (row?.status === 'SUCCESS') await this.inbox.buySettled(payhere_pay_id);
     if (row?.status === 'CHARGEBACK') {
       const alert = `CHARGEBACK on ${payhere_pay_id} arrived while it was being settled: ${row.satoshis_purchased} sats were sent to user ${row.user_id} - manual reversal needed.`;
       this.logger.error(alert);
@@ -690,7 +744,7 @@ export class SettlementService {
         .knex('transaction as t')
         .select<
           AwaitingApprovalTransaction[]
-        >('t.payhere_pay_id', 't.bot_send_id', 't.satoshis_purchased', 't.last_retry_at', 'u.id as telegram_id')
+        >('t.payhere_pay_id', 't.bot_send_id', 't.satoshis_purchased', 't.last_retry_at', 'u.id as user_id')
         .join('user as u', 't.user_id', 'u.id')
         .whereNotNull('t.bot_send_id')
         .where('t.settled', false)
@@ -706,7 +760,7 @@ export class SettlementService {
       const status = await this.bitcoinDeepaService.getSendStatus(
         row.bot_send_id,
       );
-      const what = `${row.payhere_pay_id} (${row.satoshis_purchased} sats to user ${row.telegram_id})`;
+      const what = `${row.payhere_pay_id} (${row.satoshis_purchased} sats to user ${row.user_id})`;
 
       if (status === 'NOT_FOUND') {
         await this.stopAwaitingApproval(
@@ -733,7 +787,7 @@ export class SettlementService {
         );
         continue;
       }
-      if (status.status === 'rejected' || status.status === 'expired') {
+      if (SEND_NOT_SENT.includes(status.status)) {
         await this.stopAwaitingApproval(
           row,
           'APPROVAL_REJECTED',

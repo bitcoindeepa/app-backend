@@ -93,6 +93,15 @@ export class DiditController {
         );
         throw new HttpException('User not found', HttpStatus.NOT_FOUND);
       }
+      // CeyPass has taken over this member's KYC: a late result of our own
+      // old Didit session must not overwrite it. Until then Didit's results
+      // (an expiry, a reviewer's decision) still apply
+      if (user.kyc_provider === 'ceypass') {
+        this.logger.warn(
+          `Ignoring Didit webhook for user ${user.id}: their KYC is on CeyPass`,
+        );
+        return { success: true };
+      }
 
       await this.userService.applyDiditResult(user.id, user.kyc_status, {
         ...webhookData,

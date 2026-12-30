@@ -7,6 +7,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   Min,
   MinLength,
@@ -38,6 +39,31 @@ class IsEd25519PrivateKeyPem implements ValidatorConstraintInterface {
     return `${args.property} must be an Ed25519 private key PEM`;
   }
 }
+
+/** A URL with one of these schemes, parsed the way the app parses it (`new URL`) */
+@ValidatorConstraint({ name: 'isConnectionUrl' })
+class IsConnectionUrl implements ValidatorConstraintInterface {
+  validate(value: unknown, args: ValidationArguments): boolean {
+    if (typeof value !== 'string' || !value) return false;
+    try {
+      const url = new URL(value);
+      return (
+        (args.constraints as string[]).includes(url.protocol) && !!url.hostname
+      );
+    } catch {
+      return false;
+    }
+  }
+  defaultMessage(args: ValidationArguments): string {
+    const schemes = (args.constraints as string[]).map((s) => `${s}//`);
+    return `${args.property} must be a ${schemes.join(' or ')} URL`;
+  }
+}
+
+/** Set (an empty value, as in .env.template, counts as unset) */
+const whenSet =
+  (name: keyof EnvironmentVariables) => (env: EnvironmentVariables) =>
+    !!env[name];
 
 /** Set, or required because it's production */
 const presentOrProduction =
@@ -95,6 +121,101 @@ class EnvironmentVariables {
   @Max(65535)
   PORT?: number;
 
+  // Database (knexfile.ts): DATABASE_URL, or the PG_* set. Migrations run
+  // before this validation (main.ts), so a missing database still fails
+  // there first; this catches it with RUN_MIGRATIONS_ON_STARTUP=false.
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      !!env.DATABASE_URL || (isProduction(env) && !env.PG_HOST),
+  )
+  @Validate(IsConnectionUrl, ['postgres:', 'postgresql:'])
+  DATABASE_URL?: string;
+
+  @ValidateIf(whenSet('PG_HOST'))
+  @IsString()
+  PG_HOST?: string;
+
+  // Converted to a number before this runs: '' becomes 0 (unset), 'abc' NaN
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      env.PG_PORT !== undefined && env.PG_PORT !== 0,
+  )
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  PG_PORT?: number;
+
+  // Anything but 'false' runs pending migrations on start (run-migrations.ts)
+  @ValidateIf(whenSet('RUN_MIGRATIONS_ON_STARTUP'))
+  @Matches(/^\s*(true|false)\s*$/i)
+  RUN_MIGRATIONS_ON_STARTUP?: string;
+
+  // Redis: REDIS_URL, or REDIS_HOST (+ REDIS_PORT...). Required in
+  // production: without it caching, the once-across-instances cron claims and
+  // the login rate limits all turn off (fail open).
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      !!env.REDIS_URL || (isProduction(env) && !env.REDIS_HOST),
+  )
+  @Validate(IsConnectionUrl, ['redis:', 'rediss:'])
+  REDIS_URL?: string;
+
+  @ValidateIf(whenSet('REDIS_HOST'))
+  @IsString()
+  REDIS_HOST?: string;
+
+  // Telegram ops log. Required in production: without the group every alert
+  // that needs a human is only in the app log.
+  @ValidateIf(presentOrProduction('LOG_GROUP_ID'))
+  @Matches(/^-?\d+$/, { message: 'LOG_GROUP_ID must be a Telegram chat id' })
+  LOG_GROUP_ID?: string;
+
+  @ValidateIf(whenSet('LOG_TOPIC_ID'))
+  @Matches(/^\d+$/, { message: 'LOG_TOPIC_ID must be a topic id' })
+  LOG_TOPIC_ID?: string;
+
+  @ValidateIf(whenSet('ALERT_TOPIC_ID'))
+  @Matches(/^\d+$/, { message: 'ALERT_TOPIC_ID must be a topic id' })
+  ALERT_TOPIC_ID?: string;
+
+  @ValidateIf(whenSet('LOG_FORMAT'))
+  @IsIn(['json', 'pretty'])
+  LOG_FORMAT?: string;
+
+  // Origin(s) that get CORS without credentials (default *)
+  @ValidateIf(whenSet('CORS_ORIGIN'))
+  @IsString()
+  CORS_ORIGIN?: string;
+
+  // Database connection (knexfile.ts dbConnection/dbPool). Empty = default.
+  // Connections per process (default 15); Better Auth adds 5, startup
+  // migrations 1. Keep replicas × (max + 6) under Postgres' max_connections.
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  DB_POOL_MAX?: number;
+
+  // Per-statement limit for the app's queries, ms (default 60000, 0 = none).
+  // Migrations and the knex CLI never get it.
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  DB_STATEMENT_TIMEOUT_MS?: number;
+
+  // Ends a session left idle inside a transaction, ms (default 300000,
+  // 0 = none): a leaked transaction can't hold its locks for ever
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  DB_IDLE_IN_TRANSACTION_TIMEOUT_MS?: number;
+
+  // TLS: disable | require (no certificate check) | verify. Unset: a
+  // DATABASE_URL's own sslmode decides (none = no TLS)
+  @ValidateIf((env: EnvironmentVariables) => !!env.DB_SSL)
+  @IsIn(['disable', 'require', 'verify'])
+  DB_SSL?: string;
+
   // Auth
   @IsString()
   @IsNotEmpty()
@@ -105,6 +226,20 @@ class EnvironmentVariables {
   @IsIn(['true', 'false'])
   @Validate(NotFalseInProduction)
   ENABLE_AUTH?: string;
+
+  // The mock user's id with ENABLE_AUTH=false. Never read in production
+  // (ENABLE_AUTH=false is refused there), so it needs no production rule.
+  @ValidateIf(whenSet('MOCK_TG_ID'))
+  @IsString()
+  MOCK_TG_ID?: string;
+
+  // x-admin-key for the internal endpoints (release-hold, reset-retry-count,
+  // payhere-cancel, passkey admin-reset). Unset closes them, so required in
+  // production: nobody should find out during an incident.
+  @ValidateIf(presentOrProduction('ADMIN_API_KEY'))
+  @IsString()
+  @MinLength(16)
+  ADMIN_API_KEY?: string;
 
   // Legacy 7-day JWT logins (POST /auth/telegram, /auth/telegram-oidc).
   // 'false' once the session-based app is live: they answer 410 and mint
@@ -136,28 +271,70 @@ class EnvironmentVariables {
   @Validate(NotNoneInProduction)
   APP_COOKIE_SAME_SITE?: string;
 
-  // Log In with Telegram (OIDC redirect flow). Client ID = the bot ID,
-  // secret from BotFather > Login Widget. Redirect URI defaults to
-  // BASE_URL + /auth/telegram/callback and must be registered there.
-  @ValidateIf(presentOrProduction('TELEGRAM_OIDC_CLIENT_ID'))
+  // Bot ID, only for the legacy POST /auth/telegram-oidc (7-day JWT) until
+  // LEGACY_JWT_ISSUE=false. The web Telegram login (redirect flow) was
+  // removed, so TELEGRAM_OIDC_CLIENT_SECRET / _REDIRECT_URI / _SCOPE are no
+  // longer read.
+  @ValidateIf(whenSet('TELEGRAM_OIDC_CLIENT_ID'))
   @IsString()
   @Matches(/^\d+$/)
   TELEGRAM_OIDC_CLIENT_ID?: string;
 
-  @ValidateIf(presentOrProduction('TELEGRAM_OIDC_CLIENT_ID'))
+  // Sign in with CeyPass (the shared Ceylon Cash account). Off until
+  // CEYPASS_CLIENT_ID is set: the app's client ID from CeyPass (a public
+  // client, PKCE, no secret). Its redirect URI defaults to
+  // BASE_URL + /auth/ceypass/callback and must be the one registered there.
+  @IsOptional()
+  @IsUrl({ require_tld: false, require_protocol: true })
+  CEYPASS_URL?: string;
+
+  @IsOptional()
   @IsString()
   @IsNotEmpty()
-  TELEGRAM_OIDC_CLIENT_SECRET?: string;
+  CEYPASS_CLIENT_ID?: string;
 
   @IsOptional()
   @IsUrl({ require_tld: false, require_protocol: true })
-  TELEGRAM_OIDC_REDIRECT_URI?: string;
+  CEYPASS_REDIRECT_URI?: string;
 
-  // Defaults to 'openid profile' (profile carries the numeric id we link on)
+  // Defaults to 'openid contact' (contact adds the email); must keep openid
   @IsOptional()
   @IsString()
-  @Matches(/(^| )profile( |$)/)
-  TELEGRAM_OIDC_SCOPE?: string;
+  @Matches(/(^| )openid( |$)/)
+  CEYPASS_SCOPE?: string;
+
+  // 'true' = the browser sign-in also asks for wallet.transfer (payments
+  // from the member's CeyPass wallet). CeyPass must allow our client the
+  // scope first, or it refuses every sign-in
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  CEYPASS_WALLET_PAYMENTS?: string;
+
+  // CeyPass server API key (ak_live_<id>.sk_live_<secret>). With
+  // CEYPASS_CLIENT_ID it turns on the Mini App's CeyPass check at launch
+  @ValidateIf(whenSet('CEYPASS_API_KEY'))
+  @Matches(/^ak_[A-Za-z0-9_]+\.sk_[A-Za-z0-9_-]+$/, {
+    message: 'CEYPASS_API_KEY must look like ak_live_<id>.sk_live_<secret>',
+  })
+  CEYPASS_API_KEY?: string;
+
+  // CeyPass's Didit application ID: members' Didit KYC is handed to CeyPass
+  // as a Didit share token for it (ceypass-import.ts). Unset, KYC isn't pushed
+  @ValidateIf(whenSet('CEYPASS_DIDIT_APP_ID'))
+  @IsUUID()
+  CEYPASS_DIDIT_APP_ID?: string;
+
+  // CeyPass webhook signing secret (the app's webhook in CeyPass, URL
+  // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current.
+  // Required in production once the API key is set (else every event is 401)
+  @ValidateIf(
+    (env: EnvironmentVariables) =>
+      !!env.CEYPASS_WEBHOOK_SECRET ||
+      (isProduction(env) && !!env.CEYPASS_API_KEY),
+  )
+  @IsString()
+  @MinLength(16)
+  CEYPASS_WEBHOOK_SECRET?: string;
 
   // Express "trust proxy": hops in front of us (Railway's edge), so req.ip is
   // the real client for the login rate limits. A number of hops, or a
@@ -203,6 +380,17 @@ class EnvironmentVariables {
   @IsNotEmpty()
   ADMIN_APP_URL?: string;
 
+  // Resend (admin invites and password resets). Unset: nothing is emailed,
+  // and the dashboard shows the invite link to pass on instead.
+  @IsOptional()
+  @IsString()
+  RESEND_API_KEY?: string;
+
+  // Sender on a domain verified in Resend, e.g. BitcoinDeepa <admin@bitcoindeepa.com>
+  @IsOptional()
+  @IsString()
+  EMAIL_FROM?: string;
+
   // PayHere
   @ValidateIf(isProduction)
   @IsString()
@@ -230,6 +418,39 @@ class EnvironmentVariables {
   @IsIn(['sandbox', 'live'])
   PAYHERE_ENV?: string;
 
+  // Where PayHere sends the payer back after paying / cancelling. Required in
+  // production: unset, the checkout link carried the text "undefined".
+  @ValidateIf(presentOrProduction('PAYHERE_RETURN_URL'))
+  @IsUrl({ require_tld: false, require_protocol: true })
+  PAYHERE_RETURN_URL?: string;
+
+  @ValidateIf(presentOrProduction('PAYHERE_CANCEL_URL'))
+  @IsUrl({ require_tld: false, require_protocol: true })
+  PAYHERE_CANCEL_URL?: string;
+
+  // Where PayHere posts payment results. Defaults to BASE_URL +
+  // /transaction/payhere-webhook (BASE_URL is required in production)
+  @ValidateIf(whenSet('PAYHERE_NOTIFY_URL'))
+  @IsUrl({ require_tld: false, require_protocol: true })
+  PAYHERE_NOTIFY_URL?: string;
+
+  // Didit KYC: without the key and workflow, KYC answers 503 (and every
+  // buy, plan and sale needs KYC), so both are required in production
+  @ValidateIf(presentOrProduction('DIDIT_API_KEY'))
+  @IsString()
+  @IsNotEmpty()
+  DIDIT_API_KEY?: string;
+
+  @ValidateIf(presentOrProduction('DIDIT_WORKFLOW_ID'))
+  @IsString()
+  @IsNotEmpty()
+  DIDIT_WORKFLOW_ID?: string;
+
+  // Where Didit sends the member after verifying
+  @ValidateIf(whenSet('DIDIT_REDIRECT_URL'))
+  @IsUrl({ require_tld: false, require_protocol: true })
+  DIDIT_REDIRECT_URL?: string;
+
   // Didit - unsigned KYC webhooks must never be accepted in production
   @ValidateIf(isProduction)
   @IsString()
@@ -252,6 +473,31 @@ class EnvironmentVariables {
   @IsString()
   LARK_KYC_WEBHOOK_SECRET?: string;
 
+  // Web Push (the web/PWA app's notifications, like CeyFi): a VAPID key pair,
+  // base64url (`bun run push:vapid-keys`). Both unset = push off: nothing is
+  // sent and GET /push/key answers null, so the app hides the switch.
+  // Changing the pair makes every device subscribe again (the app does it on
+  // its next start). VAPID_SUBJECT: a mailto: or https: contact for the push
+  // services (default mailto:support@bitcoindeepa.com)
+  @ValidateIf(whenSet('VAPID_PUBLIC_KEY'))
+  @Matches(/^B[A-Za-z0-9_-]{86}$/, {
+    message: 'VAPID_PUBLIC_KEY must be a base64url P-256 public key (87 chars)',
+  })
+  VAPID_PUBLIC_KEY?: string;
+
+  @ValidateIf(whenSet('VAPID_PRIVATE_KEY'))
+  @Matches(/^[A-Za-z0-9_-]{43}$/, {
+    message:
+      'VAPID_PRIVATE_KEY must be a base64url P-256 private key (43 chars)',
+  })
+  VAPID_PRIVATE_KEY?: string;
+
+  @ValidateIf(whenSet('VAPID_SUBJECT'))
+  @Matches(/^(mailto:\S+@\S+|https:\/\/\S+)$/, {
+    message: 'VAPID_SUBJECT must be a mailto: or https: URL',
+  })
+  VAPID_SUBJECT?: string;
+
   // Bitcoin / fees
   @IsOptional()
   @IsIn(['true', 'false'])
@@ -269,6 +515,11 @@ class EnvironmentVariables {
   @Max(10000)
   BITCOINDEEPA_FEE_BASIS_POINTS?: number;
 
+  // CoinMarketCap: the wallet's 24h change only (display); unset = 0
+  @ValidateIf(whenSet('COINMARKETCAP_API_KEY'))
+  @IsString()
+  COINMARKETCAP_API_KEY?: string;
+
   // CoinMarketCap 24h change cache (display only), seconds
   @IsOptional()
   @IsInt()
@@ -284,6 +535,17 @@ class EnvironmentVariables {
   @IsInt()
   @Min(1)
   BITCOINDEEPA_TIMEOUT?: number;
+
+  // Telegram IDs of Bitcoin Deepa's own bot wallets, for the admin
+  // dashboard's liquidity widget (GET /admin/liquidity). Optional: a wallet
+  // without one shows as not configured.
+  @IsOptional()
+  @Matches(/^\d+$/)
+  BITCOINDEEPA_TG_ID_DCA?: string;
+
+  @IsOptional()
+  @Matches(/^\d+$/)
+  BITCOINDEEPA_TG_ID_CEYLONCASH_MULTISIG?: string;
 
   // BitcoinDeepa bot wallet API (Ed25519-signed). Required in production:
   // without them every payout stops (HMAC is gone, there is no fallback).
@@ -315,9 +577,12 @@ class EnvironmentVariables {
   @IsIn(['true', 'false'])
   P2P_ENABLED?: string;
 
-  // Shared secret the bot sends as X-Callback-Secret on its deposit callback.
-  // Optional until the bot supports it; when set, the callback requires it.
-  @IsOptional()
+  // Shared secret the bot sends as X-Callback-Secret on its deposit callback
+  // (the bot's dca.callback_secret, the same value). Required in production:
+  // without it every callback is refused and low-balance payments that ran
+  // out of attempts wait for someone to press Retry. When set elsewhere, the
+  // callback requires it too.
+  @ValidateIf(presentOrProduction('BITCOINDEEPA_CALLBACK_SECRET'))
   @IsString()
   @MinLength(16)
   BITCOINDEEPA_CALLBACK_SECRET?: string;

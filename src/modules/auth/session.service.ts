@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'crypto';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import type { JwtPayload } from './auth.service';
+import { isTelegramId } from '../user/member-id';
 
 export type SessionKind = 'web' | 'miniapp';
 
@@ -34,6 +35,21 @@ export interface SessionUser extends JwtPayload {
    * passkeys can't run (Telegram's webview).
    */
   locked: boolean;
+  /**
+   * The member has connected CeyPass (`user.ceypass_link_id`), the link
+   * still works (not `needs_reconnect`), and the session's Telegram account
+   * wasn't removed from it (`member_wallet.ceypass_telegram` unlinked): the
+   * Mini App CeyPass gate
+   */
+  ceypassLinked: boolean;
+  /** CeyPass suspended their account (`ceypass_state` on_hold): 403 `account_on_hold` */
+  ceypassOnHold: boolean;
+  /**
+   * The Mini App's fixed wallet (`user_session.wallet_id`, the Telegram
+   * account it was opened from). Unused on the web: each tab names its own
+   * (X-Wallet-Id). WalletGuard turns it into `user.wallet`.
+   */
+  walletId: string | null;
 }
 
 /** How long an unlocked web session may move money before unlocking again */
@@ -73,6 +89,10 @@ interface SessionRow {
   tg_username: string | null;
   unlocked_at: Date | null;
   has_passkey: boolean;
+  wallet_unlinked: boolean;
+  ceypass_link_id: string | null;
+  ceypass_state: string | null;
+  wallet_id: string | null;
 }
 
 export const hashToken = (token: string): Buffer =>
@@ -88,6 +108,13 @@ export const looksLikeSessionToken = (token: string): boolean =>
  * to the client once (cookie on the web, response body in the Mini App); only
  * its SHA-256 is stored, so a DB leak doesn't leak usable tokens.
  */
+/** The member's columns a sign-in is checked against (createIf) */
+export interface SessionBasis {
+  id: string;
+  telegram_id: string | null;
+  ceypass_link_id: string | null;
+}
+
 @Injectable()
 export class SessionService {
   private readonly logger = new Logger(SessionService.name);
@@ -102,6 +129,9 @@ export class SessionService {
     userId: string,
     kind: SessionKind,
     meta: { userAgent?: string; ip?: string } = {},
+    /** The Mini App's wallet (the Telegram account it was opened from) */
+    walletId: string | null = null,
+    db: Knex = this.knex,
   ): Promise<CreatedSession> {
     const policy = SESSION_POLICY[kind];
     const token = randomBytes(32).toString('base64url');
@@ -110,7 +140,7 @@ export class SessionService {
     const idleExpiresAt = new Date(
       Math.min(now + policy.idleMs, absoluteExpiresAt.getTime()),
     );
-    const [row] = await this.knex('user_session')
+    const [row] = await db('user_session')
       .insert({
         user_id: userId,
         token_hash: hashToken(token),
@@ -119,9 +149,36 @@ export class SessionService {
         absolute_expires_at: absoluteExpiresAt,
         user_agent: meta.userAgent?.slice(0, 512) ?? null,
         ip: meta.ip?.slice(0, 64) ?? null,
+        wallet_id: walletId,
       })
       .returning<{ id: string }[]>('id');
     return { token, sessionId: row.id, idleExpiresAt, absoluteExpiresAt };
+  }
+
+  /**
+   * The same, only while what the sign-in was based on still holds (`still`,
+   * read under the member's row lock); null otherwise. A sign-in waits on
+   * CeyPass and the bot, and support may take the link off and end every
+   * session meanwhile: either that sees this session, or this sees that.
+   */
+  async createIf(
+    still: (member: SessionBasis, trx: Knex.Transaction) => Promise<boolean>,
+    ...[userId, kind, meta, walletId]: [
+      userId: string,
+      kind: SessionKind,
+      meta?: { userAgent?: string; ip?: string },
+      walletId?: string | null,
+    ]
+  ): Promise<CreatedSession | null> {
+    return this.knex.transaction(async (trx) => {
+      const member = await trx<SessionBasis>('user')
+        .where('id', userId)
+        .whereNull('retired_at')
+        .forShare()
+        .first('id', 'telegram_id', 'ceypass_link_id');
+      if (!member || !(await still(member, trx))) return null;
+      return this.create(userId, kind, meta, walletId, trx);
+    });
   }
 
   /**
@@ -136,11 +193,30 @@ export class SessionService {
       .join('user as u', 'u.id', 's.user_id')
       .where('s.token_hash', hashToken(token))
       .whereNull('s.revoked_at')
+      // A retired member (folded into another one) is signed out everywhere
+      .whereNull('u.retired_at')
       .where('s.idle_expires_at', '>', now)
       .where('s.absolute_expires_at', '>', now)
-      .first<
-        SessionRow | undefined
-      >('s.id', 's.user_id', 's.kind', 's.last_seen_at', 's.absolute_expires_at', 'u.username', 'u.tg_username', 's.unlocked_at', this.knex.raw('exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey'));
+      .first<SessionRow | undefined>(
+        's.id',
+        's.user_id',
+        's.kind',
+        's.last_seen_at',
+        's.absolute_expires_at',
+        'u.username',
+        'u.tg_username',
+        'u.ceypass_link_id',
+        'u.ceypass_state',
+        's.unlocked_at',
+        's.wallet_id',
+        this.knex.raw(
+          'exists (select 1 from user_passkey p where p.user_id = s.user_id) as has_passkey',
+        ),
+        // Removed from their CeyPass: its Mini App must connect again
+        this.knex.raw(
+          "exists (select 1 from member_wallet w where w.id = s.wallet_id and w.ceypass_telegram = 'unlinked') as wallet_unlinked",
+        ),
+      );
     if (!row) return null;
 
     const policy = SESSION_POLICY[row.kind];
@@ -175,7 +251,58 @@ export class SessionService {
         row.unlocked_at,
         now.getTime(),
       ),
+      ceypassLinked:
+        !!row.ceypass_link_id &&
+        row.ceypass_state !== 'needs_reconnect' &&
+        !row.wallet_unlinked,
+      ceypassOnHold: row.ceypass_state === 'on_hold',
+      walletId: row.wallet_id ?? null,
     };
+  }
+
+  /**
+   * The member a legacy 7-day JWT names. Those carry the Telegram ID as
+   * `id`, which stops being the member's `user.id` once they are re-keyed
+   * (`rekey:members`): a Telegram ID is looked up by `user.telegram_id`.
+   * Anything else (or a Telegram ID nobody has) is returned unchanged.
+   * Also whether their CeyPass account is on hold, so a hold stops these
+   * too (one indexed read per request).
+   */
+  async legacyMember(
+    id: string,
+  ): Promise<{ id: string; ceypassOnHold: boolean } | null> {
+    type Row =
+      | { id: string; ceypass_state: string | null; retired_at: Date | null }
+      | undefined;
+    const by = (column: 'telegram_id' | 'id') =>
+      this.knex('user')
+        .where(column, id)
+        .first<Row>('id', 'ceypass_state', 'retired_at');
+    // A member with the Telegram ID as `id` may have none in `telegram_id`:
+    // never set, or cleared when they were joined into another one
+    const row =
+      (isTelegramId(id) ? await by('telegram_id') : undefined) ??
+      (await by('id'));
+    // Joined into another member: signed out, like their sessions
+    if (row?.retired_at) return null;
+    return {
+      id: row?.id ?? id,
+      ceypassOnHold: row?.ceypass_state === 'on_hold',
+    };
+  }
+
+  /** Whether the member's session `sessionId` is still live (not revoked or expired) */
+  async isLive(sessionId: string, userId: string): Promise<boolean> {
+    const now = new Date();
+    const row = await this.knex('user_session as s')
+      .join('user as u', 'u.id', 's.user_id')
+      .where({ 's.id': sessionId, 's.user_id': userId })
+      .whereNull('u.retired_at')
+      .whereNull('s.revoked_at')
+      .where('s.idle_expires_at', '>', now)
+      .where('s.absolute_expires_at', '>', now)
+      .first<{ id: string } | undefined>('s.id');
+    return !!row;
   }
 
   /** This session just unlocked with a passkey (in `trx` when given) */
@@ -271,6 +398,21 @@ export class SessionService {
       .update({ revoked_at: new Date() });
   }
 
+  /**
+   * Every session of the user but this one (CeyPass disconnected: a session it
+   * opened mustn't outlive it); returns how many
+   */
+  async revokeOtherSessions(
+    userId: string,
+    exceptSessionId: string | undefined,
+  ): Promise<number> {
+    const query = this.knex('user_session')
+      .where({ user_id: userId })
+      .whereNull('revoked_at');
+    if (exceptSessionId) void query.whereNot({ id: exceptSessionId });
+    return query.update({ revoked_at: new Date() });
+  }
+
   /** Every session of the user (all devices); returns how many */
   async revokeAllForUser(userId: string): Promise<number> {
     return this.knex('user_session')
@@ -291,13 +433,11 @@ export class SessionService {
       .orWhere('absolute_expires_at', '<', now)
       .orWhere('revoked_at', '<', weekAgo)
       .del();
-    const attempts =
-      (await this.knex('telegram_login_attempt')
-        .where('expires_at', '<', now)
-        .del()) +
-      (await this.knex('passkey_login_attempt')
-        .where('expires_at', '<', now)
-        .del());
+    // telegram_login_attempt (the removed Telegram web login) is no longer
+    // written or cleaned; drop the table in a later release
+    const attempts = await this.knex('passkey_login_attempt')
+      .where('expires_at', '<', now)
+      .del();
     return { sessions, attempts };
   }
 }

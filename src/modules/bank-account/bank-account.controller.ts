@@ -17,7 +17,11 @@ import { CurrentUser } from '../auth/user.decorator';
 import type { JwtPayload } from '../auth/auth.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { BankAccountService } from './bank-account.service';
-import { AddBankAccountDto, StatementUploadDto } from './dto/bank-account.dto';
+import {
+  AddBankAccountDto,
+  CeyPassBankSessionDto,
+  StatementUploadDto,
+} from './dto/bank-account.dto';
 import { SellEnabledGuard } from '../../common/sell-enabled';
 
 @Controller('bank-accounts')
@@ -58,6 +62,37 @@ export class BankAccountController {
       '🏦 Bank account submitted',
       user,
       () => this.bankAccounts.submit(user.id, body),
+    );
+  }
+
+  /**
+   * A member linked to CeyPass adds their account on CeyPass's page: a
+   * one-time link to it (409 ceypass_required when not linked).
+   */
+  @Post('ceypass-session')
+  @UseGuards(SellEnabledGuard, KycVerifiedGuard, PasskeyUnlockedGuard)
+  createCeyPassSession(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: CeyPassBankSessionDto,
+  ) {
+    return this.bankAccounts.createCeyPassSession(user.id, body.returnTo);
+  }
+
+  /**
+   * Choose where payouts go (a member linked to CeyPass): one of their
+   * verified CeyPass accounts from `GET /bank-accounts`, registered with
+   * CeyPay the first time.
+   */
+  @Post('ceypass/:ceypassId')
+  @UseGuards(SellEnabledGuard, KycVerifiedGuard, PasskeyUnlockedGuard)
+  chooseCeyPassAccount(
+    @CurrentUser() user: JwtPayload,
+    @Param('ceypassId') ceypassId: string,
+  ) {
+    return this.telegramLogger.trackAction(
+      '🏦 Payout account chosen',
+      user,
+      () => this.bankAccounts.chooseCeyPassAccount(user.id, ceypassId),
     );
   }
 

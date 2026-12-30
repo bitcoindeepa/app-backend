@@ -8,6 +8,7 @@ import {
   Post,
   UseGuards,
 } from '@nestjs/common';
+import { AdminFeature } from '../auth/admin-permission.decorator';
 import { AdminSessionGuard } from '../auth/admin-session.guard';
 import { CurrentAdmin } from '../auth/current-admin.decorator';
 import type { AdminSession } from '../auth/admin-auth.config';
@@ -24,6 +25,7 @@ const actor = ({ user }: AdminSession) => `admin:${user.email || user.id}`;
  */
 @Controller('admin/settlement-reviews')
 @UseGuards(AdminSessionGuard)
+@AdminFeature('settlement_review')
 export class AdminSettlementReviewsController {
   constructor(
     private readonly reviews: AdminSettlementReviewsService,

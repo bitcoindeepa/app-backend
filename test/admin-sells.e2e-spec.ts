@@ -114,7 +114,15 @@ describe('Admin sells and sell analytics (e2e)', () => {
       amountLkr: 4240,
       btcLkrRate: 21450000,
       failureReason: null,
-      user: { id: USER, name: 'Test User' },
+      user: {
+        id: USER,
+        telegramId: USER,
+        retiredAt: null,
+        retiredInto: null,
+        name: 'Test User',
+        tgUsername: null,
+        username: null,
+      },
       bank: { name: 'Bank of Ceylon', accountLast4: '5678' },
     });
     expect(JSON.stringify(body)).not.toContain('0012345678');
@@ -136,6 +144,25 @@ describe('Admin sells and sell analytics (e2e)', () => {
     await get('/admin/sells?status=NOPE').expect(400);
   });
 
+  it('shows the member usernames and searches by either one', async () => {
+    await ctx
+      .knex('user')
+      .where('id', USER)
+      .update({ tg_username: 'Test_TG', username: 'satoshi_fan' });
+    const { body } = await get('/admin/sells?q=%40Test_TG').expect(200);
+    expect(body.total).toBe(3);
+    expect(body.items[0].user).toEqual({
+      id: USER,
+      telegramId: USER,
+      retiredAt: null,
+      retiredInto: null,
+      name: 'Test User',
+      tgUsername: 'Test_TG',
+      username: 'satoshi_fan',
+    });
+    expect((await get('/admin/sells?q=satoshi')).body.total).toBe(3);
+  });
+
   it('adds sells to the summary and the daily series', async () => {
     const summary = await get('/admin/analytics/summary').expect(200);
     expect(summary.body.sells).toEqual({
@@ -144,6 +171,7 @@ describe('Admin sells and sell analytics (e2e)', () => {
       paidOutLkrLast30Days: 21400,
       grossLkr: 21450,
       feesLkr: 20,
+      feesLkrLast30Days: 20,
       satoshis: 100000,
       inFlight: 1,
       needsReview: 1,
@@ -151,6 +179,17 @@ describe('Admin sells and sell analytics (e2e)', () => {
     const daily = await get('/admin/analytics/daily?days=7').expect(200);
     const today = daily.body.at(-1);
     expect(today).toMatchObject({ soldLkr: 21400, sales: 1 });
+  });
+
+  it("adds each member's completed sales to the members list", async () => {
+    const { body } = await get(`/admin/members?q=${USER}`).expect(200);
+    expect(body.items).toEqual([
+      expect.objectContaining({
+        id: USER,
+        soldSatoshis: 100000,
+        receivedLkr: 21400,
+      }),
+    ]);
   });
 
   it('breaks down KYC, active plans and sell statuses', async () => {

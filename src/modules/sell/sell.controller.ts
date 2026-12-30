@@ -9,13 +9,19 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   RawBodyRequest,
   Req,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
+import {
+  ConditionalAuthGuard,
+  type RequestWithUser,
+} from '../auth/conditional-auth.guard';
+import { requireWallet } from '../member-wallet/member-wallet';
+import { WalletGuard } from '../member-wallet/wallet.guard';
 import { SessionRequiredGuard } from '../auth/session-required.guard';
 import {
   PasskeyApprovalGuard,
@@ -35,6 +41,7 @@ import {
 } from './dto/ceypay-webhook.dto';
 import { SellEnabledGuard } from '../../common/sell-enabled';
 import { P2pEnabledGuard } from '../../common/p2p-enabled';
+import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 
 @Controller('sell')
 export class SellController {
@@ -58,11 +65,16 @@ export class SellController {
   @UseGuards(
     SellEnabledGuard,
     ConditionalAuthGuard,
+    WalletGuard,
     KycVerifiedGuard,
     BankVerifiedGuard,
   )
-  quote(@CurrentUser() user: JwtPayload, @Body() body: SellQuoteDto) {
-    return this.sellService.quote(user.id, body.sats);
+  quote(
+    @CurrentUser() user: RequestWithUser['user'],
+    @Body() body: SellQuoteDto,
+  ) {
+    // From the request's wallet (409 wallet_required without one)
+    return this.sellService.quote(user.id, body.sats, requireWallet(user)?.id);
   }
 
   @Post('orders/:id/confirm')
@@ -74,11 +86,11 @@ export class SellController {
   )
   @HttpCode(HttpStatus.OK)
   confirm(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
   ) {
     return this.telegramLogger.trackAction('💸 Sell sats', user, () =>
-      this.sellService.confirm(user.id, id),
+      this.sellService.confirm(user.id, id, user),
     );
   }
 
@@ -97,15 +109,16 @@ export class SellController {
   @RequirePasskeyApproval('sell_pay')
   @HttpCode(HttpStatus.OK)
   pay(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
   ) {
-    return this.sellService.payInApp(user.id, id);
+    return this.sellService.payInApp(user.id, id, user);
   }
 
   /** Withdraw a sale the user hasn't paid yet */
   @Post('orders/:id/cancel')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   @HttpCode(HttpStatus.OK)
   cancel(
     @CurrentUser() user: JwtPayload,
@@ -116,12 +129,19 @@ export class SellController {
 
   @Get('orders')
   @UseGuards(ConditionalAuthGuard)
-  listOrders(@CurrentUser() user: JwtPayload) {
-    return this.sellService.listOrders(user.id);
+  @AllowWithoutCeyPass()
+  listOrders(
+    @CurrentUser() user: JwtPayload,
+    /** Only the sales of this wallet of theirs (none of another member's) */
+    @Query('wallet_id', new ParseUUIDPipe({ optional: true }))
+    walletId?: string,
+  ) {
+    return this.sellService.listOrders(user.id, walletId);
   }
 
   @Get('orders/:id')
   @UseGuards(ConditionalAuthGuard)
+  @AllowWithoutCeyPass()
   getOrder(
     @CurrentUser() user: JwtPayload,
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,

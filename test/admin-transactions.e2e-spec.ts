@@ -145,6 +145,23 @@ describe('Admin transactions list (e2e)', () => {
     expect((await ok('?q=%25')).total).toBe(0);
   });
 
+  it('shows the member usernames and searches by either one', async () => {
+    await ctx
+      .knex('user')
+      .where('id', USER)
+      .update({ tg_username: 'Test_TG', username: 'satoshi_fan' });
+    const byApp = await ok('?q=%40satoshi_fan');
+    expect(byApp.total).toBe(12);
+    expect(byApp.items[0].user).toMatchObject({
+      id: USER,
+      tgUsername: 'Test_TG',
+      username: 'satoshi_fan',
+    });
+    expect((await ok('?q=TEST_tg')).total).toBe(12);
+    // A bare @ matches no username (not every one)
+    expect((await ok('?q=%40')).total).toBe(0);
+  });
+
   it('rejects invalid parameters', async () => {
     await list('?pageSize=7').expect(400);
     await list('?page=0').expect(400);

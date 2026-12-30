@@ -55,3 +55,10 @@ export class AddBankAccountDto {
   @MaxLength(255)
   statementKey!: string;
 }
+
+export class CeyPassBankSessionDto {
+  /** A path in the app to come back to (`?bank=submitted` or `?bank=cancelled` is added) */
+  @IsString()
+  @MaxLength(512)
+  returnTo!: string;
+}

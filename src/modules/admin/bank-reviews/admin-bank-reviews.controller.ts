@@ -10,6 +10,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { AdminFeature } from '../auth/admin-permission.decorator';
 import { AdminSessionGuard } from '../auth/admin-session.guard';
 import { CurrentAdmin } from '../auth/current-admin.decorator';
 import type { AdminSession } from '../auth/admin-auth.config';
@@ -27,6 +28,7 @@ const uuid = new ParseUUIDPipe({ version: '4' });
 
 @Controller('admin/bank-reviews')
 @UseGuards(AdminSessionGuard)
+@AdminFeature('bank_review')
 export class AdminBankReviewsController {
   constructor(
     private readonly reviews: AdminBankReviewsService,

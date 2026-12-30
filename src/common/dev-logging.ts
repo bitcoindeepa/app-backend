@@ -80,13 +80,61 @@ export function redactUrl(url: string): string {
   }
 }
 
-/** A copy of `value` with every secret-looking key's value replaced. */
+/** Members' bank and ID details: masked, with enough left to debug with */
+const PERSONAL: Array<[RegExp, (value: string) => string]> = [
+  // Account and ID document numbers: the last 4 (`***7890`)
+  [
+    /account_?(number|no$)|(id|document|personal)_?number|^number$/i,
+    (v) => (v.length > 4 ? `${REDACTED}${v.slice(-4)}` : REDACTED),
+  ],
+  // Names: initials (`T*** M***`)
+  [
+    /account_?(name|holder)|holder_?name|(full|first|last)_?name/i,
+    (v) =>
+      v
+        .trim()
+        .split(/\s+/)
+        .map((word) => `${[...word][0] ?? ''}${REDACTED}`)
+        .join(' '),
+  ],
+  // Photos and videos of the ID and face (Didit): the link opens them
+  [/_(image|video)(_url|_camera_front)?$/i, () => '[link]'],
+  // Files: their size
+  [/base64/i, (v) => `[file, ${Buffer.byteLength(v, 'base64')} bytes]`],
+  // Date of birth: the year
+  [/date_?of_?birth/i, (v) => `${v.slice(0, 4)}-**-**`],
+  // Home address: its last part. No space = a wallet address, kept
+  [
+    /^(formatted_?)?address$/i,
+    (v) =>
+      !/\s/.test(v)
+        ? v
+        : v.includes(',')
+          ? `${REDACTED},${v.slice(v.lastIndexOf(',') + 1)}`
+          : REDACTED,
+  ],
+];
+
+/** Didit's nested copies of the ID details: hidden whole */
+const PERSONAL_GROUP = /^(parsed_address|mrz|barcodes|extra_fields)$/i;
+
+/** One field as logged. Empty personal fields stay empty, so gaps show. */
+function fieldForLog(key: string, value: unknown, depth: number): unknown {
+  if (SECRET_KEY.test(key)) return REDACTED;
+  if (value && PERSONAL_GROUP.test(key)) return REDACTED;
+  const mask = PERSONAL.find(([pattern]) => pattern.test(key))?.[1];
+  if (mask && value && (typeof value === 'string' || typeof value === 'number'))
+    return mask(String(value));
+  return redactValue(value, depth);
+}
+
+/** A copy of `value` with secrets replaced and personal details masked. */
 export function redactValue(value: unknown, depth = 0): unknown {
   if (depth > 8 || value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((v) => redactValue(v, depth + 1));
   const out: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = SECRET_KEY.test(key) ? REDACTED : redactValue(v, depth + 1);
+    out[key] = fieldForLog(key, v, depth + 1);
   }
   return out;
 }
@@ -105,10 +153,7 @@ export function bodyForLog(body: unknown): unknown {
       if (/^[\w.%-]+=/.test(body) && body.includes('=')) {
         const form = new URLSearchParams(body);
         value = Object.fromEntries(
-          [...form.entries()].map(([k, v]) => [
-            k,
-            SECRET_KEY.test(k) ? REDACTED : v,
-          ]),
+          [...form.entries()].map(([k, v]) => [k, fieldForLog(k, v, 0)]),
         );
       } else {
         return truncate(body);

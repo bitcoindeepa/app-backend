@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Knex, knex as createKnex } from 'knex';
 import config from '../../knexfile';
+import { outOfOrder } from './migration-order';
 
 /**
  * Loads the compiled dist/ migrations (.js) but names them by their .ts source file.
@@ -32,6 +33,40 @@ class CompiledMigrationSource implements Knex.MigrationSource<string> {
     ) as Knex.Migration;
     return Promise.resolve(migration);
   }
+}
+
+/** knex's migrate.list() entries (names, `{ name }` or `{ file }`) as names */
+export function migrationNames(items: unknown[]): string[] {
+  return items
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      const entry = item as { name?: string; file?: string };
+      return entry.name ?? entry.file ?? '';
+    })
+    .filter(Boolean);
+}
+
+/**
+ * Pending migrations that sort before one already applied (#84): this
+ * database runs them last, a fresh one in name order, so the two can end up
+ * with different schemas. Reported, not refused: the deploy is usually fine,
+ * and blocking it would be worse. CI's migration order check is the gate.
+ */
+export function reportOutOfOrder(
+  applied: string[],
+  pending: string[],
+  log: (message: string) => void = console.error,
+): string[] {
+  const late = outOfOrder(pending, applied);
+  if (late.length) {
+    log(
+      `[migrations] ${late.length} pending migration(s) sort before ones this database already applied; ` +
+        `they run last here but in name order on a fresh database, so the schemas can differ (#84). ` +
+        `Check they don't depend on the later ones:\n` +
+        late.map((name) => `  - ${name}`).join('\n'),
+    );
+  }
+  return late;
 }
 
 /**
@@ -74,15 +109,32 @@ export async function runMigrationsOnStartup(): Promise<void> {
   const directory = path.join(__dirname, '..', 'migrations');
   const db = createKnex({ ...knexConfig, pool: { min: 0, max: 1 } });
 
+  const options: Knex.MigratorConfig = {
+    tableName: knexConfig.migrations?.tableName ?? 'knex_migrations',
+    // Recorded migrations missing from this build (rollback, older branch) are not an error
+    disableMigrationsListValidation: true,
+    ...(isCompiled
+      ? { migrationSource: new CompiledMigrationSource(directory) }
+      : { directory, loadExtensions: ['.ts'] }),
+  };
+
   try {
-    const [batch, applied] = (await db.migrate.latest({
-      tableName: knexConfig.migrations?.tableName ?? 'knex_migrations',
-      // Recorded migrations missing from this build (rollback, older branch) are not an error
-      disableMigrationsListValidation: true,
-      ...(isCompiled
-        ? { migrationSource: new CompiledMigrationSource(directory) }
-        : { directory, loadExtensions: ['.ts'] }),
-    })) as [number, string[]];
+    try {
+      const [completed, pending] = (await db.migrate.list(options)) as [
+        unknown[],
+        unknown[],
+      ];
+      reportOutOfOrder(migrationNames(completed), migrationNames(pending));
+    } catch (error) {
+      console.error(
+        `[migrations] Couldn't check migration order: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    const [batch, applied] = (await db.migrate.latest(options)) as [
+      number,
+      string[],
+    ];
 
     if (applied.length === 0) {
       console.log(`[migrations] Schema up to date (NODE_ENV=${nodeEnv})`);

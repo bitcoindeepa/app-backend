@@ -22,11 +22,16 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
         ? 'https://business.didit.me/console/org1/app1/users'
         : undefined,
   };
+  const inbox = { kycResult: jest.fn().mockResolvedValue(undefined) };
   const realUserService = new UserService(
     {} as never,
     telegramLogger as never,
     lark as never,
     userConfig as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    inbox as never,
   );
   jest.spyOn(realUserService, 'getUserById').mockResolvedValue({
     id: 'u1',
@@ -65,7 +70,7 @@ function setup(secret = SECRET, currentStatus: string = KycStatus.IN_PROGRESS) {
     redis,
     didit as unknown as DiditService,
   );
-  return { controller, userService, didit, telegramLogger, lark };
+  return { controller, userService, didit, telegramLogger, lark, inbox };
 }
 
 function call(
@@ -161,6 +166,7 @@ describe('DiditController webhook', () => {
       expect(userService.updateKycStatus).toHaveBeenCalledWith('u1', {
         kyc_status: KycStatus.APPROVED,
         kyc_verified_at: expect.any(Date),
+        kyc_provider: 'didit',
         kyc_rejection_reason: null,
         kyc_full_name: 'Freja Nielsen',
       });
@@ -228,12 +234,15 @@ describe('DiditController webhook', () => {
         },
       });
       expect(telegramLogger.logAlert).toHaveBeenCalledTimes(1);
-      const [source, text] = telegramLogger.logAlert.mock.calls[0] as [
+      const [source, text, details] = telegramLogger.logAlert.mock.calls[0] as [
         string,
         string,
+        { fields: unknown[] },
       ];
       expect(source).toBe('KYC');
-      expect(text).toContain('#UIDu1');
+      // Who it is goes in the shared user row, like every other alert
+      expect(details.fields).toEqual([['User', 'u1', 'user']]);
+      expect(text).toContain('KYC verification declined');
       expect(text).toContain('Reason: Document expired');
       expect(text).toContain('- ID: Document has expired');
       expect(text).toContain('Didit session: s1');
@@ -324,6 +333,28 @@ describe('DiditController webhook', () => {
       const { controller, userService } = setup();
       await call(controller, { session_id: 's1', status: 'Awaiting User' });
       expect(userService.updateKycStatus).not.toHaveBeenCalled();
+    });
+
+    it('notifies the member of a new result once', async () => {
+      const { controller, inbox } = setup();
+      await call(controller, { session_id: 's1', status: 'Approved' });
+      expect(inbox.kycResult).toHaveBeenCalledWith(
+        'u1',
+        KycStatus.APPROVED,
+        's1',
+      );
+    });
+
+    it('does not notify again when the status did not change', async () => {
+      const { controller, inbox } = setup(SECRET, KycStatus.IN_REVIEW);
+      await call(controller, { session_id: 's1', status: 'In Review' });
+      expect(inbox.kycResult).not.toHaveBeenCalled();
+    });
+
+    it('does not notify progress updates', async () => {
+      const { controller, inbox } = setup(SECRET, KycStatus.NOT_STARTED);
+      await call(controller, { session_id: 's1', status: 'In Progress' });
+      expect(inbox.kycResult).not.toHaveBeenCalled();
     });
 
     it('returns 404 for an unknown session', async () => {

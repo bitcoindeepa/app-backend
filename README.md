@@ -124,11 +124,14 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 
 | Variable | What it does |
 | --- | --- |
-| `DATABASE_URL` | Postgres connection string; used before the `PG_*` values |
+| `DATABASE_URL` | Postgres connection string; used before the `PG_*` values (production: this or `PG_HOST`) |
 | `PG_HOST`, `PG_PORT`, `PG_DB`, `PG_USER`, `PG_PW` | Postgres connection as separate values |
+| `DB_POOL_MAX` | Database connections per process (15); Better Auth adds 5 and startup migrations 1 |
+| `DB_STATEMENT_TIMEOUT_MS`, `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | Limits on the app's queries (60000) and on idle open transactions (300000); 0 = none. Migrations get neither |
+| `DB_SSL` | `disable`, `require` (no certificate check) or `verify`; unset, `DATABASE_URL`'s own `sslmode` decides |
 | `RUN_MIGRATIONS_ON_STARTUP` | Migrations run every time the app starts, in every environment; `false` turns that off (e.g. a local app pointed at a shared database) |
 | `ANALYTICS_READONLY_PASSWORD` | Password for the read-only analytics role, created by a migration. It reads only `package`, `subscription`, `transaction`, `buy_order`, `sell_order`, `exchange_rate_log` and `user_public`; new tables need an explicit grant |
-| `REDIS_URL` | Redis connection string; without Redis, caching and rate limits are off |
+| `REDIS_URL` | Redis connection string; without Redis, caching, cron claims and rate limits are off (production: this or `REDIS_HOST`) |
 | `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DATABASE` | Redis as separate values |
 | `REDIS_TTL_DEFAULT` | Default cache lifetime in seconds (300) |
 
@@ -154,9 +157,10 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `ADMIN_APP_URL` | Admin dashboard origin(s), comma-separated (production) |
 | `ADMIN_COOKIE_SAME_SITE` | `none` for a dev/staging dashboard on another site; refused in production |
 | `ADMIN_DASHBOARD_URL` | Dashboard link in Telegram alerts; defaults to the first `ADMIN_APP_URL` |
-| `ADMIN_API_KEY` | `x-admin-key` for the internal transaction endpoints |
+| `ADMIN_API_KEY` | `x-admin-key` for the internal endpoints, 16+ characters (production) |
 | `ADMIN_PASSWORD` | Password for `admin:create` without the prompt |
-| `LOG_GROUP_ID`, `LOG_TOPIC_ID` | Telegram group and topic for ops logs and alerts |
+| `RESEND_API_KEY`, `EMAIL_FROM` | Resend, for admin invite and password reset emails (optional, see Admin) |
+| `LOG_GROUP_ID`, `LOG_TOPIC_ID` | Telegram group (chat id; production) and topic for ops logs and alerts |
 
 **Payments and buys:**
 
@@ -165,14 +169,14 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `PAYHERE_MERCHANT_ID`, `PAYHERE_MERCHANT_SECRET` | Sign checkout links and check webhooks (production) |
 | `PAYHERE_APP_ID`, `PAYHERE_APP_SECRET` | PayHere OAuth app, used to cancel subscriptions (production) |
 | `PAYHERE_ENV` | `sandbox` or `live` |
-| `PAYHERE_RETURN_URL`, `PAYHERE_CANCEL_URL` | Where PayHere sends the member after checkout |
-| `PAYHERE_NOTIFY_URL` | Webhook URL given to PayHere: `BASE_URL/transaction/payhere-webhook` |
+| `PAYHERE_RETURN_URL`, `PAYHERE_CANCEL_URL` | Where PayHere sends the member after checkout (production; without them checkouts answer 503) |
+| `PAYHERE_NOTIFY_URL` | Webhook URL given to PayHere; defaults to `BASE_URL/transaction/payhere-webhook` |
 | `PAYHERE_FEE_BASIS_POINTS` | PayHere fee taken off each buy (100 = 1%) |
 | `BITCOINDEEPA_FEE_BASIS_POINTS` | Bitcoin Deepa fee taken off each buy |
 | `BUY_MIN_LKR`, `BUY_MAX_LKR` | One-time buy limits per buy (100 and 100,000) |
 | `BUY_DAILY_MAX_LKR` | One-time buys per member in a rolling 24 hours (250,000) |
 | `BUY_ORDER_TTL_MINUTES` | Minutes a one-time checkout can be paid (30) |
-| `BUY_LINKS_PER_HOUR` | One-time checkouts per member per hour (10) |
+| `BUY_LINKS_PER_HOUR` | Checkouts per member per hour, for one-time buys and for plans, each with its own budget (10) |
 
 **Prices:**
 
@@ -190,7 +194,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 | `BITCOINDEEPA_API_URL`, `BITCOINDEEPA_WALLET_ID` | Bot wallet API and our DCA wallet id (production) |
 | `BITCOINDEEPA_PRIVATE_KEY_PEM` | Ed25519 key that signs every bot call; can move funds, keep it secret (production) |
 | `BITCOINDEEPA_TIMEOUT`, `BITCOINDEEPA_SEND_TIMEOUT` | Bot call timeouts in ms (10,000; 95,000 for sends) |
-| `BITCOINDEEPA_CALLBACK_SECRET` | When set, the bot's deposit callback must send it |
+| `BITCOINDEEPA_CALLBACK_SECRET` | The bot's deposit callback must send it (`dca.callback_secret` on the bot); required in production: the app won't boot without it |
 | `BITCOINDEEPA_COLLECT_MOCK` | Removed; only logs a warning if still set |
 | `P2P_ENABLED` | `false` turns P2P sends off; also off without the bot key |
 
@@ -216,7 +220,7 @@ The API listens on [localhost:3000](http://localhost:3000); `GET /health` checks
 
 | Variable | What it does |
 | --- | --- |
-| `DIDIT_API_KEY`, `DIDIT_WORKFLOW_ID` | Didit verification sessions; without them KYC is off |
+| `DIDIT_API_KEY`, `DIDIT_WORKFLOW_ID` | Didit verification sessions; without them KYC is off (production) |
 | `DIDIT_WEBHOOK_SECRET` | Checks Didit webhooks (production) |
 | `DIDIT_REDIRECT_URL` | Where Didit sends the member afterwards |
 | `DIDIT_BASE_URL` | Defaults to `https://verification.didit.me` |
@@ -287,7 +291,8 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 **Sign-in** (`/auth`)
 
-- `GET /auth/telegram/start`, `GET /auth/telegram/callback`: web login (Telegram OIDC), sets the session cookie
+- `GET /auth/ceypass/start`, `GET /auth/ceypass/callback`: web login (Sign in with CeyPass), sets the session cookie
+- `GET /auth/telegram/start`, `GET /auth/telegram/callback`: the removed web Telegram login; only redirect to the app with `login_error=telegram_web_login_removed`
 - `POST /auth/telegram/miniapp`: `{ initData }` from the Mini App, returns a session token
 - `GET /auth/me`, `POST /auth/logout`, `POST /auth/logout-all`
 - Legacy `POST /auth/telegram` and `POST /auth/telegram-oidc`: 7-day JWTs, 410 once `LEGACY_JWT_ISSUE=false`
@@ -298,8 +303,35 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 - `GET /user/me`: the profile, with `is_profile_complete` and `avatar_seed`
 - `GET /user/username/availability?username=`, `POST /user/username`: claim a @username, once
 - `PATCH /user/avatar`: `{ seed }` for the avatar
-- `GET /user/exists/:telegramId` (public)
 - `POST /user/kyc/initiate`, `GET /user/kyc/status`; `POST /didit/webhook` (public, signed)
+
+**Wallets** (`/wallets`; a member can own several: one per Telegram account, plus an optional web wallet)
+
+- Which wallet a request works with: on the web, each browser tab names its own in the `X-Wallet-Id` header
+  (one of the member's open wallets, else 404 `wallet_not_found`); without the header, the member's first wallet.
+  The Mini App works with the Telegram account it was opened from, or with the web wallet when the header names
+  it, from the member's own Telegram account only, and only to read it (GET), buy or start a plan into it, or as a
+  move's target: spending from it (sends, moves out, sale quotes, approvals) is 400 `web_only`, done on the web
+  (any other wallet is 404 `wallet_not_found`). Only routes that work with a wallet read it: balance and P2P, buys, plans, sale quotes,
+  transaction history, `/wallets`, `/user/me` and passkey approvals
+- `GET /wallets`: `{ wallets: [{ id, kind, label, selected, primary }], selected_wallet_id }`. `selected` is this
+  request's wallet; `primary` is the wallet records from before wallets belong to
+- `POST /wallets/web`: creates the web wallet and answers the list with it selected (asking again
+  returns the same one). The app then names it in `X-Wallet-Id`
+- `GET /wallets/telegram-offers`: `{ offers: [{ telegram_id, username }], open_in_telegram: [...] }`. `offers`:
+  the Telegram accounts linked in the member's CeyPass that could become one of their wallets now (holding
+  nothing). `open_in_telegram`: linked ones the bot holds sats for (or didn't answer about), never added from the
+  web: the app links to the Mini App, whose launch from that account adds it (web only; worked out live from
+  CeyPass, cached 10 min; both empty when CeyPass doesn't answer). Nothing is added until they choose one
+- `POST /wallets/telegram-offers/:telegramId/add`: adds that one as a wallet and tells the Telegram account by DM
+  (`{ added: true }`; needs an unlocked session, 403 `passkey_required`; 404 `offer_not_found` when it can't be
+  added any more; 503 `ceypass_unavailable`)
+- `POST /wallets/move { to_wallet_id, amount, idempotency_key }`: moves sats from the request's wallet to another
+  of the member's own, like a send (passkey approval `wallet_move` on the web)
+- `GET /user/me` has `wallet_status` (`none` | `ready`) and the request's `wallet` (`{ id, kind, label }`)
+- A send's passkey approval (`POST /passkey/approve/options`) is for the request's wallet; the send must come
+  from the same wallet. Its answer has `wallet` (`{ id, kind, label }` or null) for the approval sheet
+- 409 `wallet_required`: no wallet yet (the app shows "Set up your wallet")
 
 **Plans and buys** (`/package`, `/subscription`, `/buy`)
 
@@ -335,16 +367,40 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 **P2P** (`/p2p`, needs a full session)
 
-- `GET /p2p/me`, `POST /p2p/resolve`, `POST /p2p/send`, `GET /p2p/transfers/:id`
+- `GET /p2p/me`, `POST /p2p/resolve`, `POST /p2p/send`, `POST /p2p/invoice/decode`, `POST /p2p/invoice/pay` (Lightning invoices), `GET /p2p/transfers/:id`
 
-**Admin** (admin session cookie)
+**Admin** (admin session cookie; each route needs its RBAC feature, read for GET and write otherwise)
 
-- `/api/admin-auth/*`: Better Auth sign-in, sign-out and session
-- `GET /admin/me`, `GET /admin/analytics/summary`, `GET /admin/analytics/daily?days=7|30|90`, `GET /admin/analytics/breakdowns?days=`, `GET /admin/analytics/price`, `GET /admin/analytics/buyers-vs-price?period=&oneTimeOnly=` (settled buys over the BTC/LKR line)
-- `GET /admin/transactions`, `GET /admin/members`, `GET /admin/sells` (paged, filtered, searchable)
-- `GET /admin/admins`, `POST /admin/admins`
+- `/api/admin-auth/*`: Better Auth sign-in, sign-out, session and password reset (`/request-password-reset`,
+  `/reset-password`; its own `/admin/*` user routes are off)
+- `GET /admin/me`: the admin, their role and permissions (any admin)
+- `GET /admin/analytics/summary`, `GET /admin/analytics/daily?days=7|30|90`, `GET /admin/analytics/breakdowns?days=`,
+  `GET /admin/analytics/price`, `GET /admin/analytics/buyers-vs-price?period=&oneTimeOnly=` (settled buys over the
+  BTC/LKR line) (`dashboard`)
+- `GET /admin/members/:id/details` (`member`): one member's wallets and bank accounts (live from CeyPass when connected), the payout account marked; read only, audited against the member.
+- `GET /admin/transactions`, `GET /admin/sells` (`transaction`), `GET /admin/members` (`member`): paged, filtered,
+  searchable
+- `GET /admin/audit-log` (`log`)
+- `GET /admin/iam/users`, `PATCH /admin/iam/users/:id/role`, `PATCH /admin/iam/users/:id/active` (`iam`)
+- `GET|POST /admin/iam/invites`, `POST /admin/iam/invites/:id/resend`, `DELETE /admin/iam/invites/:id` (`iam`)
+- `POST /admin/invites/lookup`, `POST /admin/invites/accept`: the invitee's side (no session; the link's token)
+- `GET|POST /admin/iam/roles`, `GET /admin/iam/roles/features`, `GET|PATCH|DELETE /admin/iam/roles/:id` (`iam`)
 - `GET /admin/bank-reviews`, `GET /admin/bank-reviews/pending-count`, `GET /admin/bank-reviews/:id/statement`,
-  `POST /admin/bank-reviews/:id/approve`, `POST /admin/bank-reviews/:id/reject`
+  `POST /admin/bank-reviews/:id/approve`, `POST /admin/bank-reviews/:id/reject` (`bank_review`)
+
+Roles live in `admin_role` / `admin_role_permission`: read or write per feature (`dashboard`, `member`, `transaction`,
+`bank_review`, `log`, `iam`, `mcp`). System roles: Super Admin (everything, can't be edited), Admin (all but `iam`),
+Support (read-only) and Bank Reviewer. An admin without a role can sign in but sees nothing. There is always at least
+one active Super Admin. `iam` write doesn't make someone a Super Admin: only a Super Admin can give or remove that
+role or change a Super Admin, and others can only give or edit roles that grant no more than their own (not their
+own role). New admin endpoints must declare `@AdminFeature` / `@AdminPermission` / `@AdminPublic`, or
+`AdminSessionGuard` refuses them. Claude (MCP) needs the `mcp` feature.
+
+New admins join by email invite: the link (7 days, works once, only its hash is stored) opens the dashboard's
+`/accept-invite`, where they set a password and get the invite's role. Forgotten passwords: the dashboard's
+`/forgot-password` emails a 1-hour link to `/reset-password`; a reset signs the admin out everywhere. Emails go
+through Resend (`RESEND_API_KEY`, `EMAIL_FROM`). Without them nothing is sent: the invite API returns the link to
+pass on, and in development the reset link is printed in the server log.
 
 **Health** (`/health`)
 
@@ -365,7 +421,7 @@ All run inside the app with `@nestjs/schedule`. Some claim a Redis key so they r
 
 - **Every 10 seconds:** send sats for unsettled payments; follow sell payment requests
 - **Every 30 seconds:** retry sell payouts
-- **Every minute:** log the BTC/LKR rate; price payments saved without one; fill missing payment owners; poll sends
+- **Every minute:** log the BTC/LKR rate; price payments saved without one; fill missing payment owners; poll sends and sale refunds
   waiting for approval; expire sell quotes; move stuck sell orders to review
 - **Every 5 minutes:** ask CeyPay about payouts still pending after 10 minutes
 - **Every 10 minutes:** alert once on a payout pending over 2 hours
@@ -381,12 +437,14 @@ PostgreSQL, with Knex migrations in `src/migrations` and seeds in `src/seeds`.
 
 - `bun run migrate` applies pending migrations; `bun run migrate:rollback` undoes the last batch.
 - `bun run db:reset` rolls back, migrates and seeds again.
-- New migration: `npx knex migrate:make <name>`. Keep it compatible with the release before it, which keeps serving
+- New migration: `bun run migration:make <name>`. Its name sorts after every existing migration (CI checks this, and
+  that no applied migration is renamed or deleted). Keep it compatible with the release before it, which keeps serving
   while the new one migrates.
 - In production the app applies pending migrations itself on startup, before it serves anything. A migration that
   fails stops the start. Run long or non-transactional migrations by hand; if one is killed mid-run, the app won't
   start until `npx knex migrate:unlock`.
-- `bun run admin:create --email <email> --name "<name>"` creates the first dashboard admin.
+- `bun run admin:create --email <email> --name "<name>" [--role "<role>"]` creates a dashboard admin (Super Admin by
+  default, so the first one can manage the rest). Everyone else is invited from the dashboard.
 - `bun run backfill:payhere-orders` and `bun run backfill:kyc-names` are one-off backfills: dry run by default,
   `--execute` writes.
 

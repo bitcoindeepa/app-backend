@@ -24,6 +24,22 @@ interface Reviews {
   };
   heldBuys: { total: number; items: { paymentId: string }[] };
   salesInReview: { total: number; items: { orderId: string }[] };
+  refundsAwaitingApproval: {
+    total: number;
+    overdue: number;
+    overdueAfterHours: number;
+    items: {
+      orderId: string;
+      botTransactionId: string;
+      overdue: boolean;
+      satoshis: number | null;
+      member: {
+        id: string;
+        tgUsername: string | null;
+        username: string | null;
+      } | null;
+    }[];
+  };
   plansStillBilling: {
     total: number;
     items: { subscriptionId: string; endedReason: string }[];
@@ -149,6 +165,7 @@ describe('Admin settlement reviews (e2e)', () => {
     );
     expect(body.heldBuys.items.map((i) => i.paymentId)).toEqual(['HELD']);
     expect(body.salesInReview.total).toBe(0);
+    expect(body.refundsAwaitingApproval).toMatchObject({ total: 0, items: [] });
     expect(body.plansStillBilling.items).toEqual([
       expect.objectContaining({
         subscriptionId: 'OLD',
@@ -157,6 +174,86 @@ describe('Admin settlement reviews (e2e)', () => {
     ]);
     expect((await get('/pending-count').expect(200)).body).toEqual({
       pending: 3,
+    });
+  });
+
+  it('lists refunds waiting for approval in the bot, flagged after 25 hours', async () => {
+    await ctx
+      .knex('user')
+      .where('id', USER)
+      .update({ tg_username: 'Test_TG', username: 'satoshi_fan' });
+    const [bank] = await ctx
+      .knex('user_bank_account')
+      .insert({
+        user_id: USER,
+        bank_code: 7010,
+        bank_name: 'Bank of Ceylon',
+        account_number: '0012345678',
+        account_name: 'Test User',
+        status: 'VERIFIED',
+        statement_key: `statements/${USER}/s.pdf`,
+      })
+      .returning('id');
+    const order = (
+      id: string,
+      status: string,
+      hoursAgo: number,
+      refundSendId: string | null,
+    ) => ({
+      id,
+      user_id: USER,
+      user_bank_account_id: bank.id,
+      status,
+      sats: 50000,
+      fee_basis_points: 100,
+      btc_lkr_buying_rate: 21450000,
+      gross_lkr: 10700,
+      fee_lkr: 20,
+      bank_charge_lkr: 30,
+      amount_lkr: 10650,
+      expires_at: new Date(),
+      failure_reason: 'Bank transfer failed',
+      refund_send_id: refundSendId,
+      updated_at: new Date(Date.now() - hoursAgo * 3_600_000),
+    });
+    const fresh = '11111111-1111-4111-8111-111111111111';
+    const old = '22222222-2222-4222-8222-222222222222';
+    await ctx.knex('sell_order').insert([
+      order(fresh, 'REFUNDING', 1, 'p2p-fresh'),
+      order(old, 'REFUNDING', 26, 'p2p-old'),
+      // Refunding without a bot approval, and a refund already done: not listed
+      order('33333333-3333-4333-8333-333333333333', 'REFUNDING', 1, null),
+      order('44444444-4444-4444-8444-444444444444', 'REFUNDED', 30, 'p2p-done'),
+    ]);
+
+    const body = await reviews();
+    expect(body.total).toBe(5);
+    expect(body.refundsAwaitingApproval).toMatchObject({
+      total: 2,
+      overdue: 1,
+      overdueAfterHours: 25,
+    });
+    // Oldest first
+    expect(body.refundsAwaitingApproval.items).toEqual([
+      expect.objectContaining({
+        orderId: old,
+        botTransactionId: 'p2p-old',
+        overdue: true,
+        satoshis: 50000,
+        member: expect.objectContaining({
+          id: USER,
+          tgUsername: 'Test_TG',
+          username: 'satoshi_fan',
+        }),
+      }),
+      expect.objectContaining({
+        orderId: fresh,
+        botTransactionId: 'p2p-fresh',
+        overdue: false,
+      }),
+    ]);
+    expect((await get('/pending-count').expect(200)).body).toEqual({
+      pending: 5,
     });
   });
 

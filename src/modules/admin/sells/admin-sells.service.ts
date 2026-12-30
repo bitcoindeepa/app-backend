@@ -3,7 +3,13 @@ import type { Knex } from 'knex';
 import { toApiNumber } from '../../../common/money';
 import { KnexService } from '../../knex/knex.service';
 import { SellStatus } from '../../sell/sell.constants';
-import { likeEscape, type Page, toPage } from '../common/pagination';
+import {
+  adminRetired,
+  adminTelegramId,
+  orWhereMemberMatches,
+  type Page,
+  toPage,
+} from '../common/pagination';
 import type { ListSellsQueryDto } from './dto/list-sells.dto';
 
 const TZ = 'Asia/Colombo';
@@ -25,7 +31,19 @@ export interface AdminSell {
   amountLkr: number;
   btcLkrRate: number;
   failureReason: string | null;
-  user: { id: string; name: string } | null;
+  /** tgUsername: Telegram username at the last login; username: Bitcoin Deepa @username */
+  user: {
+    id: string;
+    /** Telegram ID; null for a member without Telegram */
+    telegramId: string | null;
+    /** Retired (folded into another member by the CeyPass switchover): when; null = active */
+    retiredAt: string | null;
+    /** The member it was folded into */
+    retiredInto: string | null;
+    name: string;
+    tgUsername: string | null;
+    username: string | null;
+  } | null;
   /** Payout account: bank name and the last 4 digits only */
   bank: { name: string; accountLast4: string } | null;
 }
@@ -44,8 +62,13 @@ type Row = {
   btc_lkr_buying_rate: string;
   failure_reason: string | null;
   user_id: string | null;
+  telegram_id: string | null;
+  retired_at: Date | null;
+  retired_into: string | null;
   first_name: string | null;
   last_name: string | null;
+  tg_username: string | null;
+  username: string | null;
   bank_name: string | null;
   account_number: string | null;
 };
@@ -80,15 +103,10 @@ export class AdminSellsService {
           );
         }
         if (q) {
-          const like = `%${likeEscape(q)}%`;
           qb.where((w) => {
             // o.id is a uuid: compare only when q is one, or Postgres refuses the cast
             if (UUID.test(q)) void w.orWhere('o.id', q);
-            void w
-              .orWhere('u.id', q)
-              .orWhereRaw("concat_ws(' ', u.first_name, u.last_name) ilike ?", [
-                like,
-              ]);
+            void orWhereMemberMatches(w, q);
           });
         }
       });
@@ -111,8 +129,13 @@ export class AdminSellsService {
           'o.btc_lkr_buying_rate',
           'o.failure_reason',
           'u.id as user_id',
+          'u.telegram_id',
+          'u.retired_at',
+          'u.retired_into',
           'u.first_name',
           'u.last_name',
+          'u.tg_username',
+          'u.username',
           'b.bank_name',
           'b.account_number',
         )
@@ -144,7 +167,11 @@ export class AdminSellsService {
         user: row.user_id
           ? {
               id: row.user_id,
+              telegramId: adminTelegramId(row.user_id, row.telegram_id),
+              ...adminRetired(row),
               name: [row.first_name, row.last_name].filter(Boolean).join(' '),
+              tgUsername: row.tg_username,
+              username: row.username,
             }
           : null,
         // Never the full account number

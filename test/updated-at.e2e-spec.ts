@@ -93,7 +93,9 @@ describe('updated_at trigger (e2e)', () => {
         WHERE c.table_schema = 'public' AND c.column_name = 'updated_at'
           AND t.table_type = 'BASE TABLE' -- not views (user_public...)
           AND c.table_name NOT IN ('sell_order', 'log')
-          AND c.table_name NOT LIKE 'admin\\_%'
+          -- Better Auth's tables set their own (our admin_role, admin_invite... don't)
+          AND c.table_name NOT IN ('admin_user', 'admin_session', 'admin_account', 'admin_verification', 'admin_jwks')
+          AND c.table_name NOT LIKE 'admin\\_oauth\\_%'
         ORDER BY 1`,
     );
     const triggered = await ctx.knex.raw<{ rows: { table_name: string }[] }>(
