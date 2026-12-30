@@ -38,7 +38,7 @@ export function expiryReminderMessage(
     `🪪 <b>Your ID document expires soon</b>\n` +
     `The ID you verified with Bitcoin Deepa expires on ${dayjs(expiresOn).format('D MMMM YYYY')} (${when}).\n` +
     `Once it expires, new buys, plan changes and selling pause until you verify again with a valid ID. Your current plan keeps running. ` +
-    `If you're renewing it, keep the new one ready: you can verify with it in the app as soon as your current ID expires.`
+    `If you're renewing it, keep the new one ready to verify with.`
   );
 }
 
@@ -110,7 +110,7 @@ export class KycExpiryReminderService {
     return { sent, failed };
   }
 
-  /** Approved members whose document expires today .. today + N, not yet reminded for it */
+  /** Approved, not retired members whose document expires today .. today + N, not yet reminded for it */
   async findDue(): Promise<DueReminder[]> {
     const rows = await this.knexService
       .knex('user')
@@ -124,6 +124,8 @@ export class KycExpiryReminderService {
         ),
       )
       .where('kyc_status', KycStatus.APPROVED)
+      // Folded into another member: they no longer use this account
+      .whereNull('retired_at')
       .whereRaw(
         `kyc_document_expires_on BETWEEN ${TODAY_SQL} AND ${TODAY_SQL} + ?::int`,
         [KYC_EXPIRY_REMINDER_DAYS],

@@ -32,6 +32,28 @@ describe('documentExpiryFrom', () => {
     ).toBe('2028-12-01');
   });
 
+  it('uses only the documents Didit approved', () => {
+    expect(
+      documentExpiryFrom({
+        id_verifications: [
+          { status: 'Declined', expiration_date: '2026-01-01' },
+          { status: 'Approved', expiration_date: '2027-01-20' },
+        ],
+      }),
+    ).toBe('2027-01-20');
+  });
+
+  it('falls back to every document when none is marked approved', () => {
+    expect(
+      documentExpiryFrom({
+        id_verifications: [
+          { status: 'In Review', expiration_date: '2029-03-04' },
+          { status: 'Declined', expiration_date: '2028-02-03' },
+        ],
+      }),
+    ).toBe('2028-02-03');
+  });
+
   it('ignores missing, malformed and impossible dates', () => {
     expect(
       documentExpiryFrom({

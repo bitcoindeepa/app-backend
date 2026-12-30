@@ -17,8 +17,11 @@ export function isDateOnly(value: unknown): value is string {
 /**
  * When the member's ID document expires (YYYY-MM-DD), from a session decision
  * (the GET /v3/session/{id}/decision/ response or a webhook's `decision`).
- * V3 puts ID results in `id_verifications[]`, V2 in `id_verification`. With
- * more than one document, the earliest date: that is when Didit's
+ * V3 puts ID results in `id_verifications[]`, V2 in `id_verification`. Only
+ * the documents Didit approved count (a session can keep one it refused,
+ * e.g. an expired ID scanned before the valid one); when none says
+ * `Approved` (a session a reviewer approved keeps its ID check's status),
+ * all of them. With more than one, the earliest date: that is when Didit's
  * "Kyc Expired" will come. Null when the document has no readable date.
  */
 export function documentExpiryFrom(decision: unknown): string | null {
@@ -30,12 +33,13 @@ export function documentExpiryFrom(decision: unknown): string | null {
   const list: unknown[] = Array.isArray(d.id_verifications)
     ? (d.id_verifications as unknown[])
     : [];
-  const dates = [...list, d.id_verification]
-    .map((v) =>
-      v && typeof v === 'object'
-        ? (v as { expiration_date?: unknown }).expiration_date
-        : undefined,
-    )
+  const documents = [...list, d.id_verification].filter(
+    (v): v is { status?: unknown; expiration_date?: unknown } =>
+      !!v && typeof v === 'object',
+  );
+  const approved = documents.filter((v) => v.status === 'Approved');
+  const dates = (approved.length ? approved : documents)
+    .map((v) => v.expiration_date)
     .filter(isDateOnly)
     .map((date) => date.trim())
     .sort();

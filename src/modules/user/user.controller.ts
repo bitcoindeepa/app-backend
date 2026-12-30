@@ -36,6 +36,7 @@ import { TelegramQuestionDto } from './dto/telegram-question.dto';
 import { ClaimUsernameDto, UsernameQueryDto } from './dto/claim-username.dto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import { KycStatus } from './enums/kyc-status.enum';
+import { toDateOnly } from '../didit/document-expiry.util';
 import { TelegramLinkHintService } from './telegram-link-hint.service';
 import type { RequestWithUser } from '../auth/conditional-auth.guard';
 import { requestWallet, walletView } from '../member-wallet/member-wallet';
@@ -116,6 +117,12 @@ export class UserController {
         kyc_provider: 'ceypass',
       });
     }
+    // A DATE: the same YYYY-MM-DD as /user/kyc/status, not a timestamp
+    Object.assign(profile, {
+      kyc_document_expires_on: toDateOnly(profile.kyc_document_expires_on),
+    });
+    // Internal
+    delete profile.kyc_expiry_reminder_sent_for;
     delete profile.retired_at;
     delete profile.retired_into;
     // The web "Link your Telegram wallet" step's launch ended on a Telegram
