@@ -14,6 +14,7 @@ interface Member {
   id: string;
   name: string;
   kycStatus: string;
+  ceypass: string;
   activePlan: string | null;
   totalPaidLkr: number;
   satoshis: number;
@@ -34,6 +35,7 @@ describe('Admin members list (e2e)', () => {
       .get(`/admin/members${query}`)
       .set('Origin', ADMIN_ORIGIN)
       .set('Cookie', cookies);
+  const http = () => request(ctx.app.getHttpServer());
   const ok = async (query = '') => (await list(query).expect(200)).body as Page;
 
   beforeAll(async () => {
@@ -138,8 +140,35 @@ describe('Admin members list (e2e)', () => {
     });
   });
 
-  it('filters by KYC status and subscription', async () => {
-    expect((await ok('?kyc=APPROVED')).total).toBe(13); // USER + 12 odd Ms
+  it('filters by CeyPass status and subscription', async () => {
+    // M01 connected, M02 stopped sharing, M03 held by CeyPass; the rest never connected
+    const set = (n: number, link: string, state: string | null) =>
+      ctx
+        .knex('user')
+        .where({ id: String(200000000 + n) })
+        .update({ ceypass_link_id: link, ceypass_state: state });
+    await set(1, 'link-1', null);
+    await set(2, 'link-2', 'needs_reconnect');
+    await set(3, 'link-3', 'on_hold');
+    // Held, then disconnected: still on hold, not "not connected"
+    await ctx
+      .knex('user')
+      .where({ id: String(200000004) })
+      .update({ ceypass_link_id: null, ceypass_state: 'on_hold' });
+    const ids = async (status: string) =>
+      (await ok(`?ceypass=${status}`)).items.map((m) => m.id);
+    expect(await ids('connected')).toEqual([String(200000001)]);
+    expect(await ids('needs_reconnect')).toEqual([String(200000002)]);
+    expect(await ids('on_hold')).toEqual([
+      String(200000004),
+      String(200000003),
+    ]);
+    expect((await ok('?ceypass=not_connected')).total).toBe(21); // USER, OTHER_USER + 19 Ms
+    const all = await ok('?pageSize=50');
+    const status = new Map(all.items.map((m) => [m.id, m.ceypass]));
+    expect(status.get(String(200000002))).toBe('needs_reconnect');
+    expect(status.get(USER)).toBe('not_connected');
+
     expect((await ok('?subscription=active')).items.map((m) => m.id)).toEqual([
       USER,
     ]);
@@ -192,8 +221,80 @@ describe('Admin members list (e2e)', () => {
     });
   });
 
+  it("shows a member's wallets and the bank accounts kept here", async () => {
+    const id = String(200000005);
+    await ctx.knex('member_wallet').insert([
+      {
+        user_id: id,
+        kind: 'telegram',
+        telegram_id: '777000111',
+        ceypass_telegram: 'unlinked',
+      },
+      {
+        user_id: id,
+        kind: 'telegram',
+        telegram_id: '777000222',
+        closed_at: new Date('2026-12-01T00:00:00Z'),
+      },
+    ]);
+    await ctx.knex('user_bank_account').insert({
+      user_id: id,
+      bank_code: 7010,
+      bank_name: 'Bank of Ceylon',
+      account_number: '1234567890',
+      account_name: 'MEMBER M05',
+      status: 'VERIFIED',
+      is_active: true,
+    });
+    const { body } = await http()
+      .get(`/admin/members/${id}/details`)
+      .set('Origin', ADMIN_ORIGIN)
+      .set('Cookie', cookies)
+      .expect(200);
+    const wallets = (body.wallets as Record<string, unknown>[]).filter(
+      (w) => w.kind === 'telegram',
+    );
+    expect(
+      wallets.map((w) => [w.telegramId, w.ceypassTelegram, !!w.closedAt]),
+    ).toEqual([
+      ['777000111', 'unlinked', false],
+      ['777000222', null, true],
+    ]);
+    expect(body.bankSource).toBe('stored');
+    expect(body.bankAccounts).toEqual([
+      expect.objectContaining({
+        accountNumber: '••••7890',
+        status: 'VERIFIED',
+        isDefault: null,
+        payout: true,
+        fromCeyPass: false,
+      }),
+    ]);
+    // The full number never leaves
+    expect(JSON.stringify(body)).not.toContain('1234567890');
+    // Audited against the member: who looked at whose bank accounts (the
+    // entry is written after the answer, so wait for it)
+    let audit: { action: string; succeeded: boolean } | undefined;
+    for (let tries = 0; !audit && tries < 20; tries++) {
+      audit = await ctx
+        .knex('audit_log')
+        .where({ entity_type: 'user', entity_id: id })
+        .first<{ action: string; succeeded: boolean } | undefined>();
+      if (!audit) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(audit).toMatchObject({ action: 'READ', succeeded: true });
+  });
+
+  it('answers 404 for a member that does not exist', async () => {
+    await http()
+      .get('/admin/members/999999999/details')
+      .set('Origin', ADMIN_ORIGIN)
+      .set('Cookie', cookies)
+      .expect(404);
+  });
+
   it('rejects invalid parameters', async () => {
-    await list('?kyc=DONE').expect(400);
+    await list('?ceypass=gone').expect(400);
     await list('?subscription=yes').expect(400);
     await list('?pageSize=7').expect(400);
   });

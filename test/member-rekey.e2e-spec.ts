@@ -17,6 +17,7 @@ import {
 } from '../src/modules/user/rekey-members';
 import * as fkMigration from '../src/migrations/20261214000004_member_fks_on_update_cascade';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
+import { UserService } from '../src/modules/user/user.service';
 
 const USER_ACCOUNT = accountIdForTelegramId(USER);
 const OTHER_ACCOUNT = accountIdForTelegramId(OTHER_USER);
@@ -261,16 +262,18 @@ describe('One member ID: re-keying Telegram members to their account ID (e2e)', 
       );
     });
 
-    it('GET /user/exists/:telegramId finds both shapes', async () => {
+    it('telegramMemberExists finds both shapes', async () => {
       await rekeyMember(ctx.knex, USER, { execute: true });
+      const users = ctx.app.get(UserService);
       for (const id of [USER, OTHER_USER]) {
-        expect(
-          (await http().get(`/user/exists/${id}`).expect(200)).body,
-        ).toEqual({ registered: true });
+        expect(await users.telegramMemberExists(id)).toBe(true);
       }
-      expect(
-        (await http().get('/user/exists/100000999').expect(200)).body,
-      ).toEqual({ registered: false });
+      expect(await users.telegramMemberExists('100000999')).toBe(false);
+    });
+
+    // It answered anyone whether a Telegram ID had signed up (#91).
+    it('GET /user/exists/:telegramId is gone', async () => {
+      await http().get(`/user/exists/${USER}`).expect(404);
     });
   });
 

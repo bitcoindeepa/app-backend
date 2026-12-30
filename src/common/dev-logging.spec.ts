@@ -46,6 +46,109 @@ describe('redaction', () => {
     });
   });
 
+  it("masks members' bank details, leaving enough to debug with", () => {
+    expect(
+      bodyForLog(
+        JSON.stringify({
+          bank_code: 7010,
+          account_number: '1234567890',
+          account_name: 'Test Member',
+          statement: { content_type: 'application/pdf', data_base64: 'JVBE' },
+        }),
+      ),
+    ).toEqual({
+      bank_code: 7010,
+      account_number: '***7890',
+      account_name: 'T*** M***',
+      statement: {
+        content_type: 'application/pdf',
+        data_base64: '[file, 3 bytes]',
+      },
+    });
+    expect(
+      redactValue({ accountNumber: '1234', holderName: 'T', accountId: 'a1' }),
+    ).toEqual({ accountNumber: '***', holderName: 'T***', accountId: 'a1' });
+  });
+
+  it("masks members' ID details; empty ones and wallet addresses stay", () => {
+    expect(
+      redactValue({
+        status: 'VERIFIED',
+        profile: {
+          full_name: 'Test Member',
+          date_of_birth: '1990-04-12',
+          nationality_code: 'LKA',
+        },
+        address: '1 Test Road, Colombo',
+        document: { type: 'PASSPORT', number: 'N1234567' },
+      }),
+    ).toEqual({
+      status: 'VERIFIED',
+      profile: {
+        full_name: 'T*** M***',
+        date_of_birth: '1990-**-**',
+        nationality_code: 'LKA',
+      },
+      address: '***, Colombo',
+      document: { type: 'PASSPORT', number: '***4567' },
+    });
+    expect(redactValue({ address: null, full_name: null })).toEqual({
+      address: null,
+      full_name: null,
+    });
+    expect(redactValue({ address: 'bc1qtest' })).toEqual({
+      address: 'bc1qtest',
+    });
+  });
+
+  it('masks the ID details sent to CeyPay and in Didit decisions', () => {
+    expect(redactValue({ idType: 'NIC', idNumber: '199012345678' })).toEqual({
+      idType: 'NIC',
+      idNumber: '***5678',
+    });
+    expect(
+      redactValue({
+        session_id: 's1',
+        session_number: 4,
+        id_verifications: [
+          {
+            status: 'Approved',
+            document_type: 'Identity Card',
+            document_number: 'CAA000000',
+            personal_number: '99999999R',
+            first_name: 'Test',
+            last_name: 'Member',
+            formatted_address: '1 Test Road, Colombo',
+            parsed_address: { street_1: '1 Test Road' },
+            mrz: { surname: 'MEMBER' },
+            portrait_image: 'https://media.test/portrait.jpg',
+            front_image_camera_front: 'https://media.test/front.jpg',
+            front_image_quality_score: { score: 90 },
+          },
+        ],
+      }),
+    ).toEqual({
+      session_id: 's1',
+      session_number: 4,
+      id_verifications: [
+        {
+          status: 'Approved',
+          document_type: 'Identity Card',
+          document_number: '***0000',
+          personal_number: '***999R',
+          first_name: 'T***',
+          last_name: 'M***',
+          formatted_address: '***, Colombo',
+          parsed_address: '***',
+          mrz: '***',
+          portrait_image: '[link]',
+          front_image_camera_front: '[link]',
+          front_image_quality_score: { score: 90 },
+        },
+      ],
+    });
+  });
+
   it('parses JSON and form bodies before redacting; cuts long text', () => {
     expect(bodyForLog('{"password":"p","to":"42"}')).toEqual({
       password: '***',

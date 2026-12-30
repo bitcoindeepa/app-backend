@@ -7,6 +7,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   Min,
   MinLength,
@@ -302,6 +303,13 @@ class EnvironmentVariables {
   @Matches(/(^| )openid( |$)/)
   CEYPASS_SCOPE?: string;
 
+  // 'true' = the browser sign-in also asks for wallet.transfer (payments
+  // from the member's CeyPass wallet). CeyPass must allow our client the
+  // scope first, or it refuses every sign-in
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  CEYPASS_WALLET_PAYMENTS?: string;
+
   // CeyPass server API key (ak_live_<id>.sk_live_<secret>). With
   // CEYPASS_CLIENT_ID it turns on the Mini App's CeyPass check at launch
   @ValidateIf(whenSet('CEYPASS_API_KEY'))
@@ -309,6 +317,12 @@ class EnvironmentVariables {
     message: 'CEYPASS_API_KEY must look like ak_live_<id>.sk_live_<secret>',
   })
   CEYPASS_API_KEY?: string;
+
+  // CeyPass's Didit application ID: members' Didit KYC is handed to CeyPass
+  // as a Didit share token for it (ceypass-import.ts). Unset, KYC isn't pushed
+  @ValidateIf(whenSet('CEYPASS_DIDIT_APP_ID'))
+  @IsUUID()
+  CEYPASS_DIDIT_APP_ID?: string;
 
   // CeyPass webhook signing secret (the app's webhook in CeyPass, URL
   // BASE_URL/ceypass/webhook): kyc.updated keeps members' KYC current.
@@ -459,6 +473,31 @@ class EnvironmentVariables {
   @IsString()
   LARK_KYC_WEBHOOK_SECRET?: string;
 
+  // Web Push (the web/PWA app's notifications, like CeyFi): a VAPID key pair,
+  // base64url (`bun run push:vapid-keys`). Both unset = push off: nothing is
+  // sent and GET /push/key answers null, so the app hides the switch.
+  // Changing the pair makes every device subscribe again (the app does it on
+  // its next start). VAPID_SUBJECT: a mailto: or https: contact for the push
+  // services (default mailto:support@bitcoindeepa.com)
+  @ValidateIf(whenSet('VAPID_PUBLIC_KEY'))
+  @Matches(/^B[A-Za-z0-9_-]{86}$/, {
+    message: 'VAPID_PUBLIC_KEY must be a base64url P-256 public key (87 chars)',
+  })
+  VAPID_PUBLIC_KEY?: string;
+
+  @ValidateIf(whenSet('VAPID_PRIVATE_KEY'))
+  @Matches(/^[A-Za-z0-9_-]{43}$/, {
+    message:
+      'VAPID_PRIVATE_KEY must be a base64url P-256 private key (43 chars)',
+  })
+  VAPID_PRIVATE_KEY?: string;
+
+  @ValidateIf(whenSet('VAPID_SUBJECT'))
+  @Matches(/^(mailto:\S+@\S+|https:\/\/\S+)$/, {
+    message: 'VAPID_SUBJECT must be a mailto: or https: URL',
+  })
+  VAPID_SUBJECT?: string;
+
   // Bitcoin / fees
   @IsOptional()
   @IsIn(['true', 'false'])
@@ -538,9 +577,12 @@ class EnvironmentVariables {
   @IsIn(['true', 'false'])
   P2P_ENABLED?: string;
 
-  // Shared secret the bot sends as X-Callback-Secret on its deposit callback.
-  // Optional until the bot supports it; when set, the callback requires it.
-  @IsOptional()
+  // Shared secret the bot sends as X-Callback-Secret on its deposit callback
+  // (the bot's dca.callback_secret, the same value). Required in production:
+  // without it every callback is refused and low-balance payments that ran
+  // out of attempts wait for someone to press Retry. When set elsewhere, the
+  // callback requires it too.
+  @ValidateIf(presentOrProduction('BITCOINDEEPA_CALLBACK_SECRET'))
   @IsString()
   @MinLength(16)
   BITCOINDEEPA_CALLBACK_SECRET?: string;

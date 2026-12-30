@@ -503,6 +503,16 @@ export class TelegramLoggerService {
       return false;
     }
     if (!telegramId) return false;
+    return this.notifyTelegram(telegramId, text);
+  }
+
+  /**
+   * Direct message to one Telegram account through the bot (best effort;
+   * never throws), for a message about that account itself rather than the
+   * member's main one. `text` is HTML, as in notifyUser.
+   */
+  async notifyTelegram(telegramId: string, text: string): Promise<boolean> {
+    if (!this.botToken) return false;
     try {
       const response = await fetch(
         `https://api.telegram.org/bot${this.botToken}/sendMessage`,

@@ -2,9 +2,14 @@ import { toApiNumber } from '../../common/money';
 import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import {
+  botUserOfRecord,
+  type MemberWalletKind,
+} from '../member-wallet/member-wallet';
 import { KnexService } from '../knex/knex.service';
 import {
   BitcoinDeepaService,
+  SEND_NOT_SENT,
   type FundTransferResponse,
 } from '../bitcoindeepa/bitcoindeepa.service';
 import {
@@ -15,6 +20,7 @@ import {
 } from '../telegram-logger/telegram-logger.service';
 import { PayHereService, payHereErrorDetail } from '../payhere/payhere.service';
 import { RedisService } from '../redis/redis.service';
+import { InboxService } from '../notification/inbox.service';
 import { errorMessage } from '../../common/error-message';
 import { legacyTransferMemo, transferMemo } from './transfer-memo';
 import {
@@ -70,6 +76,11 @@ interface UnsettledTransaction {
   satoshis_purchased: number | string; // bigint: pg returns a string
   retry_count: number;
   user_id: string;
+  wallet_id: string | null;
+  /** The payment's wallet (member_wallet), null = the member's own */
+  wallet_kind: MemberWalletKind | null;
+  wallet_telegram_id: string | null;
+  wallet_app_account_id: string | null;
   created_at: Date;
   /** Why the last send didn't go through (UNKNOWN = may have gone, check the memo first) */
   settlement_failure: string | null;
@@ -98,6 +109,7 @@ export class SettlementService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly payHereService: PayHereService,
     private readonly redisService: RedisService,
+    private readonly inbox: InboxService,
   ) {}
 
   @Cron(CronExpression.EVERY_10_SECONDS)
@@ -124,10 +136,20 @@ export class SettlementService {
             't.created_at',
             't.settlement_failure',
             't.transfer_memo',
+            't.wallet_id',
             'u.id as user_id',
+            'w.kind as wallet_kind',
+            'w.telegram_id as wallet_telegram_id',
+            'w.app_account_id as wallet_app_account_id',
             's.payhere_order_id as subscription_order_id',
           )
           .join('user as u', 't.user_id', 'u.id')
+          // The wallet the sats go to (none: the member's own, as before).
+          // Only ever one of the payment's member: a wallet_id pointing at
+          // someone else's wallet is ignored, never paid to.
+          .leftJoin('member_wallet as w', (j) => {
+            void j.on('w.id', 't.wallet_id').andOn('w.user_id', 't.user_id');
+          })
           // A charge's subscription order_id: the fallback PayHere lookup
           .leftJoin('subscription as s', 't.payhere_sub_id', 's.payhere_sub_id')
           .where('t.status', 'SUCCESS')
@@ -177,6 +199,12 @@ export class SettlementService {
       satoshis_purchased,
       retry_count = 0,
     } = transaction;
+    // How the bot names the wallet the sats go to
+    const botUser = botUserOfRecord(user_id, {
+      kind: transaction.wallet_kind ?? undefined,
+      telegram_id: transaction.wallet_telegram_id,
+      app_account_id: transaction.wallet_app_account_id,
+    });
     const currentRetryCount = retry_count + 1;
 
     // Atomically claim the row (FOR UPDATE SKIP LOCKED + retry_count check)
@@ -191,6 +219,12 @@ export class SettlementService {
         .where('settled', false)
         .where('status', 'SUCCESS')
         .where('retry_count', retry_count)
+        // Still for the wallet and member the snapshot read: support may have
+        // just taken that Telegram account off them
+        .where('user_id', user_id)
+        .whereRaw('wallet_id IS NOT DISTINCT FROM ?::uuid', [
+          transaction.wallet_id,
+        ])
         .whereNull('bot_send_id')
         .whereNull('hold_reason')
         // Put on hold since the snapshot was read: leave it for later
@@ -268,7 +302,7 @@ export class SettlementService {
         // member: find out before treating this as never paid
         if (SettlementService.mayHaveGoneThrough(transaction)) {
           const found = await this.bitcoinDeepaService.findSettlementTransfer(
-            user_id,
+            botUser,
             payhere_pay_id,
             satoshis_purchased,
           );
@@ -392,7 +426,7 @@ export class SettlementService {
         // find out now (markSettled says so if sats went out).
         if (current && !current.settled && mayHaveGoneThrough) {
           const found = await this.bitcoinDeepaService.findSettlementTransfer(
-            user_id,
+            botUser,
             payhere_pay_id,
             satoshis_purchased,
           );
@@ -439,7 +473,7 @@ export class SettlementService {
       // if it did go through.
       if (mayHaveGoneThrough) {
         const found = await this.bitcoinDeepaService.findSettlementTransfer(
-          user_id,
+          botUser,
           payhere_pay_id,
           satoshis_purchased,
         );
@@ -470,7 +504,7 @@ export class SettlementService {
 
       const result = await this.bitcoinDeepaService.transferFunds(
         satoshis_purchased,
-        user_id,
+        botUser,
         memo,
       );
 
@@ -622,6 +656,8 @@ export class SettlementService {
           user_id: string | null;
         }[]
       >(['status', 'satoshis_purchased', 'user_id']);
+    // "Your sats are in" (push + inbox; once per payment however often this runs)
+    if (row?.status === 'SUCCESS') await this.inbox.buySettled(payhere_pay_id);
     if (row?.status === 'CHARGEBACK') {
       const alert = `CHARGEBACK on ${payhere_pay_id} arrived while it was being settled: ${row.satoshis_purchased} sats were sent to user ${row.user_id} - manual reversal needed.`;
       this.logger.error(alert);
@@ -751,7 +787,7 @@ export class SettlementService {
         );
         continue;
       }
-      if (status.status === 'rejected' || status.status === 'expired') {
+      if (SEND_NOT_SENT.includes(status.status)) {
         await this.stopAwaitingApproval(
           row,
           'APPROVAL_REJECTED',

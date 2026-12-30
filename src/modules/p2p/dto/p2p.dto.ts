@@ -3,6 +3,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Length,
   Matches,
   Max,
@@ -34,6 +35,43 @@ export class P2pSendDto {
   @Max(2_100_000_000_000_000)
   amount!: number;
 
+  @IsOptional()
+  @IsString()
+  @MaxLength(280)
+  memo?: string;
+
+  /** A new UUID per payment, reused on every retry of that payment */
+  @IsString()
+  @Length(8, 128)
+  idempotency_key!: string;
+}
+
+/** POST /wallets/move: from the request's wallet to another of the member's */
+export class WalletMoveDto {
+  @IsUUID()
+  to_wallet_id!: string;
+
+  /** Sats */
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(2_100_000_000_000_000)
+  amount!: number;
+
+  /** A new UUID per move, reused on every retry of that move */
+  @IsString()
+  @Length(8, 128)
+  idempotency_key!: string;
+}
+
+export class P2pInvoiceDecodeDto {
+  /** A bolt11 invoice ("lightning:" prefix allowed); the bot checks it */
+  @IsString()
+  @Length(1, 4096)
+  invoice!: string;
+}
+
+export class P2pInvoicePayDto extends P2pInvoiceDecodeDto {
   @IsOptional()
   @IsString()
   @MaxLength(280)

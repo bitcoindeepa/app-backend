@@ -38,15 +38,29 @@ export class LoginError extends Error {
   }
 }
 
+/** Added to the return path of a sign-in that created the member: the app counts `sign_up` */
+export const NEW_MEMBER_PARAM = 'new_member';
+
 /**
  * Only a same-app path: one leading "/", no "//" or "/\" (another host), no
- * control characters. Anything else returns to "/".
+ * control characters. Anything else returns to "/". Our own new-member marker
+ * is dropped: the app may send back the address it is on, and only the
+ * sign-in that creates a member may carry it.
  */
 export function safeReturnTo(value: unknown): string {
   if (typeof value !== 'string' || value.length > 512) return '/';
   if (!value.startsWith('/') || value.startsWith('//')) return '/';
   if (value.includes('\\') || hasControlChar(value)) return '/';
-  return value;
+  return withoutNewMember(value);
+}
+
+function withoutNewMember(path: string): string {
+  const url = new URL(path, 'http://app.invalid');
+  if (!url.searchParams.has(NEW_MEMBER_PARAM)) return path;
+  url.searchParams.delete(NEW_MEMBER_PARAM);
+  // Parsing resolves dots: "/.//host" would come out as "//host"
+  if (url.pathname.startsWith('//')) return '/';
+  return `${url.pathname}${url.search}${url.hash}`;
 }
 
 const hasControlChar = (value: string): boolean =>

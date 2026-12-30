@@ -17,11 +17,13 @@ import { CeyPassKycService } from './ceypass-kyc.service';
 /**
  * CeyPass's webhook (register BASE_URL/ceypass/webhook on the app in CeyPass,
  * its secret as CEYPASS_WEBHOOK_SECRET). Events say what changed, never the
- * values: on `kyc.updated` we drop our short cache of their KYC (read live), on
+ * values: on `kyc.updated` we read their KYC again (read live; the member is
+ * told of a result), on
  * `bank_account.updated` their bank accounts (handler registered by the bank
  * account module, CeyPassEventsService), on `consent.revoked`,
  * `user.deleted`, `user.suspended` and `user.restored` their account status
- * (CeyPassAccountService). Other events, and events for a link that is no
+ * (CeyPassAccountService), on `user.updated` with `changed: "telegram"`
+ * their Telegram wallet offers (TelegramOffersService). Other events, and events for a link that is no
  * member's, are acknowledged and ignored. A failed read answers 503 so
  * CeyPass retries.
  */
@@ -48,11 +50,7 @@ export class CeyPassWebhookController {
     }
     const handler =
       event.type === 'kyc.updated'
-        ? async (userId: string, linkId: string) => {
-            // Read live everywhere: only drop the short cache
-            await this.kyc.forget(linkId);
-            this.logger.log(`CeyPass KYC changed for ${userId}`);
-          }
+        ? (userId: string, linkId: string) => this.kyc.changed(userId, linkId)
         : this.events.handlerFor(event.type);
     if (!handler) return { received: true };
 
@@ -64,7 +62,7 @@ export class CeyPassWebhookController {
       return { received: true };
     }
     try {
-      await handler(userId, event.linkId);
+      await handler(userId, event.linkId, event.data);
     } catch (error) {
       this.logger.error(
         `CeyPass ${event.type} sync failed for ${userId}: ${error instanceof Error ? error.message : String(error)}`,

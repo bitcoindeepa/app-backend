@@ -52,6 +52,37 @@ describe('isSessionLocked', () => {
 });
 
 describe('approvalKey', () => {
+  it('binds an invoice payment to the invoice, its payment key and wallet', () => {
+    const body = { invoice: 'lnbc10u1pinvoice', idempotency_key: 'k1' };
+    const key = approvalKey('p2p_invoice', body);
+    expect(key).toMatch(/^p2p_invoice:[0-9a-f]{64}:k1$/);
+    // The same invoice as the bot reads it
+    expect(
+      approvalKey('p2p_invoice', {
+        ...body,
+        invoice: ' LIGHTNING:LNBC10U1PINVOICE ',
+      }),
+    ).toBe(key);
+    expect(
+      approvalKey('p2p_invoice', { ...body, invoice: 'lnbc20u1pother' }),
+    ).not.toBe(key);
+    expect(
+      approvalKey('p2p_invoice', { ...body, idempotency_key: 'k2' }),
+    ).not.toBe(key);
+    expect(approvalKey('p2p_invoice', { ...body, wallet_id: 'W1' })).toMatch(
+      /^p2p_invoice@w1:/,
+    );
+    // Never the same key as a send
+    expect(key).not.toBe(
+      approvalKey('p2p_send', { ...body, to_telegram_id: 1, amount: 1 }),
+    );
+    expect(approvalKey('p2p_invoice', { idempotency_key: 'k' })).toBeNull();
+    expect(
+      approvalKey('p2p_invoice', { invoice: '  ', idempotency_key: 'k' }),
+    ).toBeNull();
+    expect(approvalKey('p2p_invoice', { invoice: 'lnbc1' })).toBeNull();
+  });
+
   it('binds a send to its recipient, amount and payment key', () => {
     const body = {
       to_telegram_id: 100000002,
@@ -97,6 +128,29 @@ describe('approvalKey', () => {
       }),
     ).toBeNull();
     expect(approvalKey('sell_pay', {})).toBeNull();
+  });
+
+  it("binds a send to the wallet it leaves from (the session's)", () => {
+    const body = {
+      to_telegram_id: 100000002,
+      amount: 1000,
+      idempotency_key: 'k1',
+    };
+    const a = '0c3b9a3e-1d2f-4a5b-8c6d-7e8f9a0b1c2d';
+    const b = '1d4cab4f-2e30-4b6c-9d7e-8f9a0b1c2d3e';
+    expect(approvalKey('p2p_send', { ...body, wallet_id: a })).toBe(
+      `p2p_send@${a}:100000002:1000:k1`,
+    );
+    expect(
+      approvalKey('p2p_send', { ...body, wallet_id: a.toUpperCase() }),
+    ).toBe(approvalKey('p2p_send', { ...body, wallet_id: a }));
+    expect(approvalKey('p2p_send', { ...body, wallet_id: b })).not.toBe(
+      approvalKey('p2p_send', { ...body, wallet_id: a }),
+    );
+    // No key can pass for another wallet's: the wallet comes before it
+    expect(
+      approvalKey('p2p_send', { ...body, idempotency_key: `k1@${a}` }),
+    ).not.toBe(approvalKey('p2p_send', { ...body, wallet_id: a }));
   });
 
   it('binds a sale payment to its order', () => {

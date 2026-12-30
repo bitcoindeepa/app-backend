@@ -6,6 +6,7 @@ import {
 import { errorMessage } from '../../common/error-message';
 import { safeReturnTo } from '../auth/login-redirect';
 import { KnexService } from '../knex/knex.service';
+import { InboxService } from '../notification/inbox.service';
 import { RedisService } from '../redis/redis.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
 import {
@@ -14,12 +15,16 @@ import {
   type CeyPassKycStatus,
 } from './ceypass-api.service';
 import { liveCeyPassLink } from './ceypass-state';
+import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 
 /**
  * How long a member's CeyPass KYC read is reused (a request reads it a few
  * times: guard, service, profile). CeyPass's kyc.updated webhook clears it.
  */
 const CACHE_SECONDS = 10;
+
+/** kyc.updated for an approval older than this tells the member nothing */
+const APPROVAL_NEWS_DAYS = 3;
 
 /** Where the member comes back to after verifying, unless the app says */
 const DEFAULT_RETURN_TO = '/verification';
@@ -77,6 +82,8 @@ export class CeyPassKycService {
     private readonly api: CeyPassApiService,
     private readonly knexService: KnexService,
     private readonly redis: RedisService,
+    private readonly telegramLogger: TelegramLoggerService,
+    private readonly inbox: InboxService,
   ) {}
 
   isEnabled(): boolean {
@@ -125,6 +132,49 @@ export class CeyPassKycService {
   }
 
   /**
+   * CeyPass's kyc.updated: read the member's KYC fresh (cached for the next
+   * gate) and tell them when it reached a result (verified, failed, in
+   * review). A read that fails throws, so CeyPass sends the event again;
+   * a dead link is not read.
+   * An approval older than APPROVAL_NEWS_DAYS isn't news (e.g. an event
+   * about something else for a member verified long ago).
+   */
+  async changed(userId: string, linkId: string): Promise<void> {
+    await this.forget(linkId);
+    this.logger.log(`CeyPass KYC changed for ${userId}`);
+    if (!this.api.isEnabled()) return;
+    // A dead link (they must connect again) is not asked
+    const member = await this.knexService
+      .knex('user')
+      .where('id', userId)
+      .first<{ ceypass_state: string | null } | undefined>('ceypass_state');
+    if (!liveCeyPassLink({ ceypass_link_id: linkId, ...member })) return;
+    const kyc = await this.redis.getOrSet<CachedKyc>(
+      cacheKey(linkId),
+      CACHE_SECONDS,
+      () => this.read(linkId),
+    );
+    if (!kyc) return;
+    const status = kyc.status;
+    if (
+      status !== KycStatus.APPROVED &&
+      status !== KycStatus.DECLINED &&
+      status !== KycStatus.IN_REVIEW
+    ) {
+      return;
+    }
+    if (
+      status === KycStatus.APPROVED &&
+      kyc.verifiedAt &&
+      Date.now() - new Date(kyc.verifiedAt).getTime() >
+        APPROVAL_NEWS_DAYS * 24 * 60 * 60 * 1000
+    ) {
+      return;
+    }
+    await this.inbox.kycChanged(userId, status);
+  }
+
+  /**
    * Start (or resume) verification on CeyPass; the URL is the member's only.
    * Once they finish, Didit sends them back to `APP_URL` + `returnTo`
    * (a same-app path, else `/verification`) with `?kyc=done`.
@@ -133,12 +183,41 @@ export class CeyPassKycService {
     linkId: string,
     returnTo?: string,
   ): Promise<{ session_id: string; url: string }> {
-    const session = await this.api.createKycSession(
-      linkId,
-      this.callbackUrl(returnTo),
-    );
+    let session: Awaited<ReturnType<CeyPassApiService['createKycSession']>>;
+    try {
+      session = await this.api.createKycSession(
+        linkId,
+        this.callbackUrl(returnTo),
+      );
+    } catch (error) {
+      if (isOutOfKycCredit(error)) await this.alertOutOfCredit();
+      throw error;
+    }
     await this.forget(linkId);
     return { session_id: session.sessionId, url: session.url };
+  }
+
+  /**
+   * CeyPass refused a new verification because Bitcoin Deepa's KYC credit on
+   * CeyPass ran out: every member's KYC start fails until someone tops it up.
+   * One alert an hour (best effort).
+   */
+  private async alertOutOfCredit(): Promise<void> {
+    try {
+      if (
+        await this.redis.setIfAbsent('dca:alert:ceypass-kyc-credit', 60 * 60)
+      ) {
+        await this.telegramLogger.logAlert(
+          'CeyPass',
+          "CeyPass refused to start a verification: Bitcoin Deepa's KYC credit on CeyPass has run out. No member can start KYC until it is topped up on the app's CeyPass page. (Reported at most hourly.)",
+          { level: 'config', title: 'Out of KYC credit' },
+        );
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Could not alert about KYC credit: ${errorMessage(error)}`,
+      );
+    }
   }
 
   /** Where Didit sends the member when they finish; none without APP_URL */
@@ -212,4 +291,13 @@ function storedKyc(member: StoredKyc): MemberKyc {
     full_name:
       status === KycStatus.APPROVED ? (member.kyc_full_name ?? null) : null,
   };
+}
+
+/** CeyPass's 402: the app's KYC credit doesn't cover a new verification */
+export function isOutOfKycCredit(error: unknown): boolean {
+  return (
+    error instanceof CeyPassApiError &&
+    error.status === 402 &&
+    error.code === 'insufficient_credit'
+  );
 }

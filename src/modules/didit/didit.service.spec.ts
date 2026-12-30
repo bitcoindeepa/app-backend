@@ -1,6 +1,6 @@
 import { HttpException, HttpStatus } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DiditService } from './didit.service';
+import { DiditService, DiditShareError } from './didit.service';
 
 function makeService(env: Record<string, string> = {}) {
   return new DiditService(
@@ -162,6 +162,49 @@ describe('DiditService', () => {
         const err = await call().catch((e: unknown) => e);
         expect(status(err)).toBe(HttpStatus.SERVICE_UNAVAILABLE);
       }
+    });
+  });
+  describe('createShareToken', () => {
+    it('mints a share token for the receiving application', async () => {
+      fetchSpy.mockResolvedValue(
+        Response.json({
+          share_token: 'jwt.share',
+          for_application_id: 'app-2',
+          session_kind: 'user',
+        }),
+      );
+      await expect(
+        makeService().createShareToken('sess-1', 'app-2'),
+      ).resolves.toBe('jwt.share');
+      const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe('https://didit.test/v3/session/sess-1/share/');
+      expect(init.method).toBe('POST');
+      expect(JSON.parse(init.body as string)).toEqual({
+        for_application_id: 'app-2',
+        ttl_in_seconds: 600,
+      });
+    });
+
+    it('throws with the status on a refusal, 0 on no answer', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({ detail: 'not finished' }, { status: 400 }),
+      );
+      await expect(
+        makeService().createShareToken('sess-1', 'app-2'),
+      ).rejects.toMatchObject({ status: 400 });
+      fetchSpy.mockRejectedValueOnce(new TypeError('fetch failed'));
+      const error = await makeService()
+        .createShareToken('sess-1', 'app-2')
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(DiditShareError);
+      expect((error as DiditShareError).status).toBe(0);
+    });
+
+    it('refuses an answer without a token', async () => {
+      fetchSpy.mockResolvedValue(Response.json({}));
+      await expect(
+        makeService().createShareToken('sess-1', 'app-2'),
+      ).rejects.toMatchObject({ status: 502 });
     });
   });
 });

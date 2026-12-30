@@ -99,6 +99,21 @@ describe('Settlement (e2e)', () => {
 
     await settlement.retryUnsettledTransactions();
     expect(ctx.bitcoinDeepa.transferFunds).toHaveBeenCalledTimes(1); // never twice
+
+    // The member's inbox (and push): once, however often settlement runs
+    expect(await ctx.knex('notification').where({ user_id: USER })).toEqual([
+      expect.objectContaining({
+        kind: 'DCA_SETTLED',
+        category: 'MONEY',
+        source_id: 'P1',
+        title: 'Your weekly sats are in',
+        body: expect.stringContaining(
+          `${sats(980).toLocaleString('en-US')} sats`,
+        ),
+        url: '/dashboard/activity',
+        read_at: null,
+      }),
+    ]);
   });
 
   it("waits while the member's CeyPass account is on hold, then settles once it's lifted", async () => {
@@ -434,7 +449,7 @@ describe('Settlement (e2e)', () => {
       alert.mockRestore();
     });
 
-    it.each(['rejected', 'expired'])(
+    it.each(['rejected', 'expired', 'failed'])(
       'stops and alerts when the approval is %s',
       async (status) => {
         const alert = jest.spyOn(
@@ -562,6 +577,18 @@ describe('Settlement (e2e)', () => {
       const res = await callback().expect(200);
       expect(res.body).toEqual({ reset: 0 });
       expect(await tx()).toMatchObject({ retry_count: 1 });
+    });
+
+    it('is refused in production while no secret is set', async () => {
+      const env = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      try {
+        await callback().expect(401);
+        await callback().set('X-Callback-Secret', 'anything').expect(401);
+      } finally {
+        process.env.NODE_ENV = env;
+      }
+      expect(await tx()).toMatchObject({ settlement_failure: 'LOW_BALANCE' });
     });
 
     describe('with BITCOINDEEPA_CALLBACK_SECRET set', () => {

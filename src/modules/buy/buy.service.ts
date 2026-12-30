@@ -1,17 +1,17 @@
 import { toApiNumber, toApiNumberOrNull, toMoney } from '../../common/money';
 import {
   BadRequestException,
-  HttpException,
-  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
 import { UserService } from '../user/user.service';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { MemberContactService } from '../ceypass/member-contact.service';
 import { PayHereService } from '../payhere/payhere.service';
 import { BitcoinPriceService } from '../bitcoin-price/bitcoin-price.service';
@@ -25,6 +25,7 @@ import {
 } from './buy-order-view';
 import { computeBuyFees } from '../../common/buy-fees';
 import {
+  assertLinkRate,
   buyLimits,
   paidOneTimeLkr,
   reservedOneTimeLkr,
@@ -45,6 +46,7 @@ export class BuyService {
     private readonly payHereService: PayHereService,
     private readonly bitcoinPriceService: BitcoinPriceService,
     private readonly redisService: RedisService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   private get knex(): Knex {
@@ -86,6 +88,8 @@ export class BuyService {
   async createPayHereLink(
     userId: string,
     amountLkr: number,
+    /** The wallet it pays into (the request's; undefined: the primary) */
+    walletId?: string,
   ): Promise<{ link: string; order_id: string }> {
     this.payHereService.checkoutUrls(); // 503 before storing an order nobody can pay
     const min = buyLimits.minLkr();
@@ -104,12 +108,20 @@ export class BuyService {
     await this.knex.transaction(async (trx) => {
       // Two checkouts at the same moment are limit-checked one after the
       // other (each sees the other's reservation)
-      await trx('user').where('id', userId).forNoKeyUpdate().first();
-      await this.assertLinkRate(trx, userId);
+      const member = await trx('user')
+        .where('id', userId)
+        .forNoKeyUpdate()
+        .first<{ retired_at: Date | null } | undefined>('retired_at');
+      // Joined into another member a moment ago: signed out, sign in again
+      if (member?.retired_at) throw new UnauthorizedException();
+      await assertLinkRate(trx, userId, 'ONE_TIME');
       await this.assertWithinDailyLimit(trx, userId, amountLkr);
       await trx('buy_order').insert({
         order_id: orderId,
         user_id: userId,
+        wallet_id:
+          walletId ??
+          (await this.memberWallets.primaryWalletIdFor(userId, trx)),
         package_id: null,
         kind: 'ONE_TIME',
         amount: amountLkr,
@@ -145,28 +157,6 @@ export class BuyService {
       `One-time buy link generated for user ${userId}: ${amountLkr} ${CURRENCY}, order ${orderId}`,
     );
     return { link, order_id: orderId };
-  }
-
-  /**
-   * At most BUY_LINKS_PER_HOUR checkouts per user per hour. Counted from
-   * buy_order (every link stores one), so it holds across instances.
-   */
-  private async assertLinkRate(
-    db: Knex.Transaction,
-    userId: string,
-  ): Promise<void> {
-    const row = await db('buy_order')
-      .where('user_id', userId)
-      .where('kind', 'ONE_TIME')
-      .where('created_at', '>', db.raw("now() - interval '1 hour'"))
-      .count<{ count: string }[]>('* as count')
-      .first();
-    if (Number(row?.count ?? 0) >= buyLimits.linksPerHour()) {
-      throw new HttpException(
-        'Too many checkouts started. Please try again in a while.',
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
   }
 
   /**

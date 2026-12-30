@@ -1,5 +1,7 @@
 import {
   CeyPassOidcService,
+  ceypassScopes,
+  ceypassWebScopes,
   codeChallengeOf,
   newCodeVerifier,
 } from './ceypass-oidc.service';
@@ -46,5 +48,47 @@ describe('CeyPassOidcService.start', () => {
       'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
     );
     expect(newCodeVerifier()).toMatch(/^[A-Za-z0-9_-]{64}$/);
+  });
+
+  describe('wallet.transfer (CEYPASS_WALLET_PAYMENTS)', () => {
+    const scopeOf = () =>
+      new URL(
+        new CeyPassOidcService().start({ returnTo: '/' }).url,
+      ).searchParams
+        .get('scope')!
+        .split(' ');
+
+    it('is not asked for unless turned on', () => {
+      delete process.env.CEYPASS_WALLET_PAYMENTS;
+      expect(scopeOf()).not.toContain('wallet.transfer');
+      process.env.CEYPASS_WALLET_PAYMENTS = 'false';
+      expect(scopeOf()).not.toContain('wallet.transfer');
+    });
+
+    it('is asked for by the browser sign-in when on, next to the rest', () => {
+      process.env.CEYPASS_WALLET_PAYMENTS = 'true';
+      const scopes = scopeOf();
+      expect(scopes).toEqual([
+        ...ceypassScopes(),
+        'telegram',
+        'wallet.transfer',
+      ]);
+    });
+
+    it('is never part of what the Mini App launch waits for', () => {
+      process.env.CEYPASS_WALLET_PAYMENTS = 'true';
+      expect(ceypassScopes()).not.toContain('wallet.transfer');
+    });
+
+    it('is asked for once when CEYPASS_SCOPE already names it', () => {
+      process.env.CEYPASS_WALLET_PAYMENTS = 'true';
+      process.env.CEYPASS_SCOPE = 'openid contact wallet.transfer telegram';
+      expect(ceypassWebScopes()).toEqual([
+        'openid',
+        'contact',
+        'wallet.transfer',
+        'telegram',
+      ]);
+    });
   });
 });

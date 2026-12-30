@@ -400,6 +400,57 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     expect(sell.body.message).toContain('Add a bank account');
   });
 
+  it('tells the member about accounts CeyPass just decided, once each', async () => {
+    await link();
+    const now = new Date().toISOString();
+    const decided = () =>
+      list(
+        verified('bac_1', {
+          is_default: true,
+          account_number_masked: '••••7890',
+          reviewed_at: now,
+        }),
+        ceypassAccount({
+          id: 'bac_2',
+          is_default: false,
+          status: 'REJECTED',
+          account_number_masked: '••••4321',
+          rejection_reason: 'Name does not match',
+          reviewed_at: now,
+        }),
+        // Decided long ago: not news
+        verified('bac_3', {
+          account_number_masked: '••••5555',
+          reviewed_at: '2026-01-01T00:00:00.000Z',
+        }),
+      );
+    answers['GET /v1/bank-account/list'] = [decided(), decided()];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    await webhook().expect(200);
+    await webhook().expect(200);
+    const notices = await ctx
+      .knex('notification')
+      .where({ user_id: USER })
+      .orderBy('kind', 'asc')
+      .select<{ kind: string; body: string }[]>('kind', 'body');
+    expect(notices).toEqual([
+      {
+        kind: 'BANK_REJECTED',
+        body: expect.stringContaining('Bank of Ceylon ••4321'),
+      },
+      {
+        kind: 'BANK_VERIFIED',
+        body: expect.stringContaining('Bank of Ceylon ••7890'),
+      },
+    ]);
+    // The payout account is still kept in step
+    expect((await rows()).map((r) => r.ceypass_bank_account_id)).toEqual([
+      'bac_1',
+    ]);
+  });
+
   it('leaves an account reviewed here in the table but never pays to it', async () => {
     await link();
     await ctx.knex('user_bank_account').insert({
@@ -568,6 +619,65 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     const consent = await asUser(ctx, USER).get('/bank-accounts').expect(409);
     expect(consent.body.code).toBe('ceypass_consent_required');
     await asUser(ctx, USER).get('/bank-accounts').expect(503);
+  });
+
+  it("shows an admin the member's CeyPass accounts and the payout one, changing nothing", async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = [
+      list(BAC_2(), BAC_1()),
+      list(BAC_2(), BAC_1()),
+    ];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    await picker(); // the member's own read chooses bac_1 (the default)
+    const before = await rows();
+    calls = [];
+
+    answers['GET /v1/bank-account/list'] = [list(BAC_2(), BAC_1())];
+    const admin = asAdmin(ctx, await signInAdmin(ctx));
+    const { body } = await admin
+      .get(`/admin/members/${USER}/details`)
+      .expect(200);
+    expect(body.bankSource).toBe('ceypass');
+    expect(
+      (body.bankAccounts as Record<string, unknown>[]).map((a) => [
+        a.id,
+        a.accountNumber,
+        a.isDefault,
+        a.payout,
+      ]),
+    ).toEqual([
+      ['bac_2', '••••4321', false, false],
+      ['bac_1', '••••7890', true, true],
+    ]);
+    // Read only: one list call, no payout detail, no CeyPay, no row touched
+    expect(calls.map((c) => `${c.method} ${c.path.split('?')[0]}`)).toEqual([
+      'GET /v1/bank-account/list',
+    ]);
+    expect(await rows()).toEqual(before);
+
+    // The chosen account rejected on CeyPass since: not marked as the payout one
+    answers['GET /v1/bank-account/list'] = [
+      list(
+        BAC_2(),
+        verified('bac_1', { is_default: true, status: 'REJECTED' }),
+      ),
+    ];
+    const rejected = await admin
+      .get(`/admin/members/${USER}/details`)
+      .expect(200);
+    expect(
+      (rejected.body.bankAccounts as { payout: boolean }[]).some(
+        (a) => a.payout,
+      ),
+    ).toBe(false);
+    expect(await rows()).toEqual(before);
+
+    // CeyPass down: the accounts are unknown, not "none"
+    answers['GET /v1/bank-account/list'] = [new Error('connect ECONNREFUSED')];
+    const down = await admin.get(`/admin/members/${USER}/details`).expect(200);
+    expect(down.body.bankAccounts).toBeNull();
   });
 
   it('is managed on CeyPass, not removed here', async () => {

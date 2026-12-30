@@ -407,12 +407,19 @@ describe('CeyPass account events: revoked, deleted, suspended, restored (e2e)', 
   });
 
   describe('a live read finds the link gone (a missed webhook)', () => {
+    const withoutNameReads = () =>
+      calls.filter((call) => call !== 'GET /v1/user');
+
     it('checks the status and makes them connect again', async () => {
       answer('GET /v1/kyc', failure(404, 'link_not_found'));
       answer('GET /v1/user/status', status('revoked'));
       await http().get('/user/me').set(bearer()).expect(200);
       expect((await member()).ceypass_state).toBe('needs_reconnect');
-      expect(calls).toEqual(['GET /v1/kyc', 'GET /v1/user/status']);
+      // Leaving out /user/me's name read (no answer here: our copy is shown)
+      expect(withoutNameReads()).toEqual([
+        'GET /v1/kyc',
+        'GET /v1/user/status',
+      ]);
       await blocked().expect(403);
     });
 
@@ -428,7 +435,7 @@ describe('CeyPass account events: revoked, deleted, suspended, restored (e2e)', 
       await http().get('/user/me').set(bearer()).expect(200);
       answer('GET /v1/kyc', new Error('network'));
       await http().get('/user/me').set(bearer()).expect(200);
-      expect(calls).toEqual(['GET /v1/kyc', 'GET /v1/kyc']);
+      expect(withoutNameReads()).toEqual(['GET /v1/kyc', 'GET /v1/kyc']);
 
       answer('GET /v1/kyc', failure(404, 'link_not_found'));
       answer('GET /v1/user/status', failure(503, 'unavailable'));

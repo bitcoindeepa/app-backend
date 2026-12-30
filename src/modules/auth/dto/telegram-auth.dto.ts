@@ -67,4 +67,13 @@ export class CeyPassConnectDto {
   @IsOptional()
   @IsBoolean()
   switch_account?: boolean;
+
+  /**
+   * Mini App only: its link opens in the phone's browser, not the webview
+   * (Telegram's webview can't use passkeys), so it ends on the app's
+   * "go back to Telegram" page instead of `return_to`
+   */
+  @IsOptional()
+  @IsBoolean()
+  in_browser?: boolean;
 }

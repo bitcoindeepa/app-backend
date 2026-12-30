@@ -28,6 +28,14 @@ export const attemptCookieName = (): string =>
 export const ceypassAttemptCookieName = (): string =>
   isProduction() ? '__Host-ceypass_attempt' : 'ceypass_attempt';
 
+/** Signed tags of the members who signed in on this browser (KnownBrowserService) */
+export const browserCookieName = (): string =>
+  isProduction() ? '__Host-bd_browser' : 'bd_browser';
+
+/** Ties a Mini App's CeyPass connect link to the webview that asked for it */
+export const ceypassConnectCookieName = (): string =>
+  isProduction() ? '__Host-ceypass_connect' : 'ceypass_connect';
+
 /** HttpOnly, Path=/, never a Domain; Lax (None in cross-site dev); Secure in production */
 export const cookieOptions = (maxAgeMs?: number): CookieOptions => ({
   httpOnly: true,
