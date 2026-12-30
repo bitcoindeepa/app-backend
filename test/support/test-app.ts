@@ -201,6 +201,9 @@ export async function createTestApp(): Promise<TestContext> {
   const app = moduleRef.createNestApplication({ rawBody: true });
   configureApp(app);
   await app.init();
+  // One open port for the suite: else supertest opens and closes one for every
+  // request, and now and then a request is reset (ECONNRESET)
+  await app.listen(0, '127.0.0.1');
 
   // Crons are triggered explicitly by the tests, never on a timer.
   const scheduler = app.get(SchedulerRegistry);
@@ -298,9 +301,15 @@ export async function createTestApp(): Promise<TestContext> {
 /** Wipe app tables and Redis, then insert the base fixtures. */
 export async function resetData(ctx: TestContext): Promise<void> {
   const { knex, app } = ctx;
-  await knex.raw(
-    'TRUNCATE user_session, telegram_login_attempt, exchange_rate_log, sell_order, user_bank_account, "transaction", subscription, buy_order, "user", package, admin_user, admin_verification, admin_invite RESTART IDENTITY CASCADE',
-  );
+  const truncate = () =>
+    knex.raw(
+      'TRUNCATE ceypass_removed_link, user_session, telegram_login_attempt, exchange_rate_log, sell_order, user_bank_account, "transaction", subscription, buy_order, "user", package, admin_user, admin_verification, admin_invite RESTART IDENTITY CASCADE',
+    );
+  // An audit log write still running from the last test can deadlock with it
+  await truncate().catch((error: { code?: string }) => {
+    if (error.code !== '40P01') throw error;
+    return truncate();
+  });
   // Seeded system roles stay; roles a test created go
   await knex('admin_role').where({ is_system: false }).delete();
   await knex('package').insert([

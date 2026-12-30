@@ -22,7 +22,9 @@ import type {
   P2pInvoicePayDto,
   P2pResolveDto,
   P2pSendDto,
+  WalletMoveDto,
 } from './dto/p2p.dto';
+import type { SelectedWallet } from '../member-wallet/member-wallet';
 import { RedisService } from '../redis/redis.service';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
@@ -49,8 +51,6 @@ const P2P_PATH = '/api/v1/p2p';
 const INIT_PATH = '/api/v1/init';
 /** Creates a wallet without Telegram, named by its account ID (bot #234) */
 const WALLET_PATH = '/api/v1/wallet';
-/** Joins the Telegram account (initData) to an app wallet */
-const WALLET_TELEGRAM_PATH = '/api/v1/wallet/telegram';
 
 /** What the controller sends back: the bot's status (200/202) and JSON */
 export interface P2pResult {
@@ -178,42 +178,6 @@ export class P2pService {
   }
 
   /**
-   * Not called since wallets are kept apart (multi-wallet: a Telegram
-   * account is a wallet of its own); kept for support tooling.
-   * Joins the member's Telegram account to their app wallet (a member who
-   * joined without Telegram and now uses the Mini App): POST
-   * /api/v1/wallet/telegram, signed like /init (V1, the initData in
-   * X-Telegram-Init-Data), body { account_id }. 200 { account_id,
-   * telegram_id, moved_sats, retired_account_id }; already joined is 200 with
-   * moved_sats 0, so it is called on every Mini App launch of such a member
-   * and retries itself. Refusals (409 account_has_telegram, telegram_in_use,
-   * telegram_wallet_busy, 404 account_not_found, 503 wallet_unavailable, or a
-   * 404 route on an older bot) throw like any bot error: the login only logs
-   * them.
-   */
-  async joinTelegramWallet(
-    accountId: string,
-    initData: string,
-  ): Promise<P2pResult> {
-    if (!isAppAccountId(accountId)) {
-      throw new Error('Only an app wallet (v4 account ID) is joined');
-    }
-    const result = await this.call(
-      'POST',
-      WALLET_TELEGRAM_PATH,
-      { kind: 'initData', value: initData },
-      'read',
-      { account_id: accountId },
-      LOGIN_INIT_TIMEOUT_MS,
-    );
-    const moved = result.body.moved_sats;
-    if (typeof moved === 'number' && moved > 0) {
-      await this.redis.del(CacheKeys.transaction.dcaSummary(accountId));
-    }
-    return result;
-  }
-
-  /**
    * Finds a member by their Bitcoin Deepa @username in our DB (not the bot,
    * and not Telegram usernames). The send then goes to their Telegram ID
    * (`user.telegram_id`). Members without Telegram can't receive yet (the
@@ -284,6 +248,34 @@ export class P2pService {
     if (result.body.status === 'completed') {
       await this.clearWalletCaches(userId, dto.to_telegram_id);
       await this.redis.del(CacheKeys.transaction.dcaSummary(userId, botUserId));
+    }
+    return this.withValueAtSend(result);
+  }
+
+  /**
+   * Between two wallets of the same member (the caller checked both are
+   * theirs). An ordinary send for the bot, named by account ID as a web
+   * wallet has no Telegram ID: same limits, same idempotency.
+   */
+  async move(
+    userId: string,
+    from: SelectedWallet,
+    to: SelectedWallet,
+    dto: WalletMoveDto,
+  ): Promise<P2pResult> {
+    const result = await this.call(
+      'POST',
+      `${P2P_PATH}/send`,
+      user(from.botUserId),
+      'spend',
+      {
+        to_account_id: accountIdOf(to.botUserId),
+        amount: dto.amount,
+        idempotency_key: dto.idempotency_key,
+      },
+    );
+    for (const wallet of [undefined, from.botUserId, to.botUserId]) {
+      await this.redis.del(CacheKeys.transaction.dcaSummary(userId, wallet));
     }
     return this.withValueAtSend(result);
   }

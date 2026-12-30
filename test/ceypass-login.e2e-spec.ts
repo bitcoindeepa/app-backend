@@ -34,6 +34,26 @@ function cookieFrom(res: request.Response, name: string): string | undefined {
   return raw?.find((c) => c.startsWith(`${name}=`))?.split(';')[0];
 }
 
+/** Opens a Mini App connect's link in the webview that asked for it */
+const openLink = (http: () => request.Agent, connect: request.Response) => {
+  const link = new URL((connect.body as { url: string }).url);
+  return http()
+    .get(link.pathname + link.search)
+    .set('Cookie', cookieFrom(connect, 'ceypass_connect')!);
+};
+
+/** Opens a connect link in the phone's browser and presses Continue there */
+const openInBrowser = async (http: () => request.Agent, link: URL) => {
+  const page = await http()
+    .get(link.pathname + link.search)
+    .expect(200);
+  const next = /href="([^"]+)"/.exec(page.text)![1].replace(/&amp;/g, '&');
+  return http()
+    .get(link.pathname + next)
+    .set('Cookie', cookieFrom(page, 'ceypass_connect')!)
+    .expect(302);
+};
+
 describe('Sign in with CeyPass (e2e)', () => {
   let ctx: TestContext;
   let notifyUser: jest.SpyInstance;
@@ -544,25 +564,21 @@ describe('Sign in with CeyPass (e2e)', () => {
       .set(auth)
       .send({ return_to: '/dashboard/profile', init_data: signedInitData() })
       .expect(200);
-    // No cookie from an API call: a link to our own page instead
+    // No attempt yet: a link to our own page instead, for this webview only
     expect(cookieFrom(connect, 'ceypass_attempt')).toBeUndefined();
     const link = new URL(connect.body.url);
     expect(`${link.origin}${link.pathname}`).toBe(
       'https://example.test/auth/ceypass/miniapp-start',
     );
 
-    const start = await http()
-      .get(link.pathname + link.search)
-      .expect(302);
+    const start = await openLink(http, connect).expect(302);
     const url = new URL(start.headers.location);
     expect(url.origin).toBe(CEYPASS);
     const attempt = cookieFrom(start, 'ceypass_attempt');
     expect(attempt).toBeDefined();
 
     // The link works once
-    const again = await http()
-      .get(link.pathname + link.search)
-      .expect(302);
+    const again = await openLink(http, connect).expect(302);
     expect(again.headers.location).toBe(
       `${APP}/?ceypass_error=attempt_expired`,
     );
@@ -585,6 +601,25 @@ describe('Sign in with CeyPass (e2e)', () => {
       USER,
       expect.stringContaining('CeyPass</a> was connected'),
     );
+  });
+
+  it("a Mini App's connect link in another browser asks first: sent to somebody else, it connects nothing by itself", async () => {
+    const connect = () =>
+      http()
+        .post('/auth/ceypass/connect')
+        .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
+        .send({ return_to: '/', init_data: signedInitData() })
+        .expect(200);
+    const other = await connect();
+    for (const cookie of ['', cookieFrom(other, 'ceypass_connect')!]) {
+      const link = new URL((await connect()).body.url as string);
+      const opened = await http()
+        .get(link.pathname + link.search)
+        .set('Cookie', cookie)
+        .expect(200);
+      expect(opened.text).toContain('this is my Telegram');
+      expect(cookieFrom(opened, 'ceypass_attempt')).toBeUndefined();
+    }
   });
 
   it('maps CeyPass OAuth errors: access_denied is cancelled, anything else ceypass_unavailable with an alert', async () => {
@@ -654,10 +689,7 @@ describe('Sign in with CeyPass (e2e)', () => {
           init_data: signedInitData(telegramId),
         })
         .expect(200);
-      const link = new URL(connect.body.url);
-      const start = await http()
-        .get(link.pathname + link.search)
-        .expect(302);
+      const start = await openLink(http, connect).expect(302);
       const url = new URL(start.headers.location);
       mockCeyPass(idToken());
       return http()
@@ -748,6 +780,42 @@ describe('Sign in with CeyPass (e2e)', () => {
       await http().get('/auth/me').set('Cookie', `sid=${token}`).expect(401);
     });
 
+    it("from a second Telegram account: renews the member's own CeyPass, never puts another one on them", async () => {
+      await ctx.knex('member_wallet').insert({
+        user_id: USER,
+        kind: 'telegram',
+        telegram_id: '100000777',
+      });
+      const dead = (link: string) =>
+        ctx.knex('user').where({ id: USER }).update({
+          ceypass_link_id: link,
+          ceypass_state: 'needs_reconnect',
+        });
+      const now = () => ctx.knex('user').where({ id: USER }).first();
+
+      // Theirs is gone; the one who holds that Telegram account has another
+      await dead('lnk_DeletedAccount01');
+      const other = await miniAppConnect(USER, '100000777');
+      expect(other.headers.location).toBe(
+        `${APP}/dashboard/profile?ceypass_error=ceypass_reconnect_same_account`,
+      );
+      expect(await now()).toMatchObject({
+        ceypass_link_id: 'lnk_DeletedAccount01',
+        ceypass_state: 'needs_reconnect',
+      });
+
+      // Their own CeyPass again
+      await dead(LINK);
+      const same = await miniAppConnect(USER, '100000777');
+      expect(same.headers.location).toBe(
+        `${APP}/dashboard/profile?ceypass=connected`,
+      );
+      expect(await now()).toMatchObject({
+        ceypass_link_id: LINK,
+        ceypass_state: null,
+      });
+    });
+
     it('both hold data: ceypass_in_use as before', async () => {
       const web = await webMember('APPROVED');
       const back = await miniAppConnect(USER, USER);
@@ -781,9 +849,7 @@ describe('Sign in with CeyPass (e2e)', () => {
 
     const link = await connectLink();
     expect(link.searchParams.get('browser')).toBe('1');
-    const start = await http()
-      .get(link.pathname + link.search)
-      .expect(302);
+    const start = await openInBrowser(http, link);
     const url = new URL(start.headers.location);
     const attempt = cookieFrom(start, 'ceypass_attempt')!;
     // The link works once, and an old one still ends on that page
@@ -811,9 +877,7 @@ describe('Sign in with CeyPass (e2e)', () => {
     await resetData(ctx);
     token = ctx.tokenFor(USER);
     const cancelled = await connectLink();
-    const cancelStart = await http()
-      .get(cancelled.pathname + cancelled.search)
-      .expect(302);
+    const cancelStart = await openInBrowser(http, cancelled);
     const cancelBack = await http()
       .get('/auth/ceypass/callback')
       .query({
@@ -825,9 +889,7 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(cancelBack.headers.location).toBe(`${DONE}?ceypass_error=cancelled`);
 
     const late = await connectLink();
-    const lateStart = await http()
-      .get(late.pathname + late.search)
-      .expect(302);
+    const lateStart = await openInBrowser(http, late);
     await http().post('/auth/logout').set(auth()).expect(204);
     mockCeyPass(idToken());
     const lateBack = await http()
@@ -848,9 +910,7 @@ describe('Sign in with CeyPass (e2e)', () => {
     await resetData(ctx);
     token = ctx.tokenFor(USER);
     const broken = await connectLink();
-    const brokenStart = await http()
-      .get(broken.pathname + broken.search)
-      .expect(302);
+    const brokenStart = await openInBrowser(http, broken);
     jest
       .spyOn(ctx.app.get(SessionService), 'isLive')
       .mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
@@ -922,9 +982,7 @@ describe('Sign in with CeyPass (e2e)', () => {
             .expect(200)
         ).body.url,
       );
-      const start = await http()
-        .get(link.pathname + link.search)
-        .expect(302);
+      const start = await openInBrowser(http, link);
       return http()
         .get('/auth/ceypass/callback')
         .query({
@@ -960,6 +1018,75 @@ describe('Sign in with CeyPass (e2e)', () => {
     expect(notifyUser).not.toHaveBeenCalledWith(
       USER,
       expect.stringContaining('CeyPass</a> was connected'),
+    );
+  });
+
+  it("a connect link opened in the phone's browser asks whose Telegram account it is, every time", async () => {
+    const connect = async (in_browser: boolean) =>
+      new URL(
+        (
+          await http()
+            .post('/auth/ceypass/connect')
+            .set({ Authorization: `Bearer ${ctx.tokenFor(USER)}` })
+            .send({ init_data: signedInitData(), in_browser })
+            .expect(200)
+        ).body.url,
+      );
+    const link = await connect(true);
+    const path = link.pathname + link.search;
+    const open = (cookie = '', more = '') =>
+      http()
+        .get(path + more)
+        .set('Cookie', cookie);
+    const page = await open().expect(200);
+    expect(page.text).toContain('Telegram');
+    expect(page.headers['x-frame-options']).toBe('DENY');
+    expect(page.headers['cache-control']).toBe('no-store');
+    expect(cookieFrom(page, 'ceypass_attempt')).toBeUndefined();
+
+    // Going there again with the cookie, a made-up answer, or somebody
+    // else's answer isn't pressing Continue
+    const cookie = cookieFrom(page, 'ceypass_connect')!;
+    const ok = /ok=([0-9a-f]{64})/.exec(page.text)![1];
+    await open(cookie).expect(200);
+    await open(cookie, '&ok=1').expect(200);
+    await open('', `&ok=${ok}`).expect(200);
+    await open('ceypass_connect=other', `&ok=${ok}`).expect(200);
+    // and it hasn't used the link up
+    const start = await open(cookie, `&ok=${ok}`).expect(302);
+    expect(start.headers.location).toContain('/oauth2/authorize');
+
+    // That answer is for that link only
+    const webview = await connect(false);
+    const other = await http()
+      .get(`${webview.pathname}${webview.search}&ok=${ok}`)
+      .set('Cookie', cookie)
+      .expect(200);
+    expect(cookieFrom(other, 'ceypass_attempt')).toBeUndefined();
+  });
+
+  it('a webview that dropped the cookie (iOS) is asked whose Telegram it is, and ends where it started', async () => {
+    const connect = await http()
+      .post('/auth/ceypass/connect')
+      .set('Authorization', `Bearer ${ctx.tokenFor(USER)}`)
+      .send({ return_to: '/dashboard/profile', init_data: signedInitData() })
+      .expect(200);
+    const start = await openInBrowser(
+      http,
+      new URL((connect.body as { url: string }).url),
+    );
+    expect(start.headers.location).toContain('/oauth2/authorize');
+    mockCeyPass(idToken());
+    const back = await http()
+      .get('/auth/ceypass/callback')
+      .query({
+        code: 'the-code',
+        state: new URL(start.headers.location).searchParams.get('state'),
+      })
+      .set('Cookie', cookieFrom(start, 'ceypass_attempt')!)
+      .expect(302);
+    expect(back.headers.location).toBe(
+      `${APP}/dashboard/profile?ceypass=connected`,
     );
   });
 
@@ -1029,10 +1156,7 @@ describe('Sign in with CeyPass (e2e)', () => {
           ...extra,
         })
         .expect(200);
-      const link = new URL(connect.body.url);
-      const start = await http()
-        .get(link.pathname + link.search)
-        .expect(302);
+      const start = await openLink(http, connect).expect(302);
       return new URL(start.headers.location);
     };
 
@@ -1128,25 +1252,16 @@ describe('Sign in with CeyPass (e2e)', () => {
 
   it('stops a Mini App connect once its session ended, and refuses a legacy JWT', async () => {
     const token = ctx.tokenFor(USER);
-    const connectLink = async () =>
-      new URL(
-        (
-          await http()
-            .post('/auth/ceypass/connect')
-            .set('Authorization', `Bearer ${token}`)
-            .send({
-              return_to: '/dashboard/profile',
-              init_data: signedInitData(),
-            })
-            .expect(200)
-        ).body.url,
-      );
+    const connectLink = () =>
+      http()
+        .post('/auth/ceypass/connect')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ return_to: '/dashboard/profile', init_data: signedInitData() })
+        .expect(200);
 
     // Logged out between the connect and CeyPass's answer
     const link = await connectLink();
-    const start = await http()
-      .get(link.pathname + link.search)
-      .expect(302);
+    const start = await openLink(http, link).expect(302);
     const url = new URL(start.headers.location);
     const attempt = cookieFrom(start, 'ceypass_attempt')!;
     await http()
@@ -1167,22 +1282,16 @@ describe('Sign in with CeyPass (e2e)', () => {
     // A link from a session that has ended goes nowhere
     await resetData(ctx);
     const fresh = ctx.tokenFor(USER);
-    const late = new URL(
-      (
-        await http()
-          .post('/auth/ceypass/connect')
-          .set('Authorization', `Bearer ${fresh}`)
-          .send({ init_data: signedInitData() })
-          .expect(200)
-      ).body.url,
-    );
+    const late = await http()
+      .post('/auth/ceypass/connect')
+      .set('Authorization', `Bearer ${fresh}`)
+      .send({ init_data: signedInitData() })
+      .expect(200);
     await http()
       .post('/auth/logout')
       .set('Authorization', `Bearer ${fresh}`)
       .expect(204);
-    const refused = await http()
-      .get(late.pathname + late.search)
-      .expect(302);
+    const refused = await openLink(http, late).expect(302);
     expect(refused.headers.location).toBe(`${APP}/?login_error=signed_out`);
     await http()
       .get('/auth/ceypass/miniapp-start')

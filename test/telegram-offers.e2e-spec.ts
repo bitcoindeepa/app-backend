@@ -263,7 +263,15 @@ describe('Telegram wallet offers (e2e)', () => {
       unreachable: true,
     });
     linked(botOnly);
-    expect(await offers()).toEqual([]);
+    const unsure = await http()
+      .get('/wallets/telegram-offers')
+      .set(bearer())
+      .expect(200);
+    // It may hold sats: only its own Mini App launch adds it
+    expect(unsure.body).toEqual({
+      offers: [],
+      open_in_telegram: [{ telegram_id: '100000081', username: 'bot_only' }],
+    });
 
     // The bot is back: read again, not 10 min later
     balance.mockResolvedValue({
@@ -278,6 +286,33 @@ describe('Telegram wallet offers (e2e)', () => {
     // And now kept
     expect(await offers()).toHaveLength(1);
     expect(calls).toEqual(['GET /v1/user', 'GET /v1/user']);
+  });
+
+  it('a wallet only the bot has, holding sats: open in Telegram, never added from the web', async () => {
+    const botSats = { id: '100000091', username: 'bot_sats' };
+    jest
+      .mocked(ctx.bitcoinDeepa.getUserBalance)
+      .mockImplementation((who: string) =>
+        Promise.resolve(
+          who === botSats.id
+            ? { success: true, balance: 1200, balance_lkr: '1.00' }
+            : { success: true, balance: 0, balance_lkr: '0.00' },
+        ),
+      );
+    linked(botSats, { id: OTHER_USER, username: 'other_account' });
+    const res = await http()
+      .get('/wallets/telegram-offers')
+      .set(bearer())
+      .expect(200);
+    expect(res.body).toEqual({
+      offers: [{ telegram_id: OTHER_USER, username: 'other_account' }],
+      open_in_telegram: [{ telegram_id: botSats.id, username: 'bot_sats' }],
+    });
+    linked(botSats, { id: OTHER_USER, username: 'other_account' });
+    expect((await add(botSats.id).expect(404)).body.code).toBe(
+      'offer_not_found',
+    );
+    expect(await walletsOf(member)).toEqual([]);
   });
 
   it('adding needs an unlocked session when they have a passkey', async () => {
