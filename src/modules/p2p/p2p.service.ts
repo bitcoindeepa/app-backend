@@ -392,6 +392,20 @@ export class P2pService {
           message: 'Receiving with an invoice is not available yet.',
         });
       }
+      // The shared outage text talks about sending: same code and status,
+      // wording for receiving.
+      if (
+        error instanceof HttpException &&
+        asObject(error.getResponse()).code === 'p2p_unavailable'
+      ) {
+        throw new HttpException(
+          {
+            code: 'p2p_unavailable',
+            message: 'Receiving is not available right now. Try again later.',
+          },
+          error.getStatus(),
+        );
+      }
       throw error;
     }
   }

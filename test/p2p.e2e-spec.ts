@@ -317,7 +317,10 @@ describe('P2P sends (e2e)', () => {
         .set(auth())
         .send({ amount: 10 })
         .expect(503);
-      expect(down.body.code).toBe('p2p_unavailable');
+      expect(down.body).toMatchObject({
+        code: 'p2p_unavailable',
+        message: 'Receiving is not available right now. Try again later.',
+      });
 
       ctx.p2pBot.request.mockResolvedValueOnce({
         status: 404,

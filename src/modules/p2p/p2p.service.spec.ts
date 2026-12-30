@@ -509,6 +509,21 @@ describe('P2pService', () => {
       });
     });
 
+    it('no answer from the bot talks about receiving, not sending (same code)', async () => {
+      bot.request.mockRejectedValue(new Error('timeout'));
+      const create = await errorOf(
+        service.createReceiveInvoice('42', { amount: 5 }),
+      );
+      const status = await errorOf(service.receiveStatus('42', '42', hash));
+      for (const e of [create, status]) {
+        expect(e.status).toBe(503);
+        expect(e.body).toEqual({
+          code: 'p2p_unavailable',
+          message: 'Receiving is not available right now. Try again later.',
+        });
+      }
+    });
+
     it("the bot's own refusals pass through (amount_too_large, not_found)", async () => {
       bot.request.mockResolvedValue({
         status: 400,
