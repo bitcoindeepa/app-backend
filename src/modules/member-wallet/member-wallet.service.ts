@@ -369,6 +369,23 @@ export class MemberWalletService {
       .first();
   }
 
+  /**
+   * Whether a wallet row of another member, open or closed, has this app
+   * account ID: that bot wallet is theirs (a closed one may still hold
+   * their sats), never this member's to use
+   */
+  async appAccountIdTaken(
+    appAccountId: string,
+    memberId: string,
+  ): Promise<boolean> {
+    const row = await this.knexService
+      .knex('member_wallet')
+      .where({ app_account_id: appAccountId })
+      .whereNot('user_id', memberId)
+      .first<{ id: string } | undefined>('id');
+    return !!row;
+  }
+
   /** Whether this app account ID is an open web wallet of ours */
   async isWebWallet(appAccountId: string): Promise<boolean> {
     const row = await this.knexService

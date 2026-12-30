@@ -15,6 +15,7 @@ import { CeyPassSwitchoverService } from '../src/modules/auth/ceypass-switchover
 import { MemberWalletService } from '../src/modules/member-wallet/member-wallet.service';
 import { UserService } from '../src/modules/user/user.service';
 import { accountIdForTelegramId } from '../src/modules/user/member-id';
+import { webAccountIdFor } from '../src/modules/member-wallet/wallet.controller';
 import { up as repairWallets } from '../src/migrations/20261230045146_move_wallets_of_retired_members';
 import { SettlementService } from '../src/modules/settlement/settlement.service';
 
@@ -1249,6 +1250,163 @@ describe('Two wallets kept apart (e2e)', () => {
       expect(sends().map((c) => c[3])).toEqual([
         { to_account_id: webAccount, amount: 5, idempotency_key: key },
       ]);
+    });
+
+    it('profile edits and invoice decode work in the Mini App with the web wallet picked; sends from it still do not', async () => {
+      const id = randomUUID();
+      const TG = '100000887';
+      await ctx.knex('user').insert({
+        id,
+        account_id: id,
+        ceypass_link_id: LINK,
+        first_name: 'Web',
+        telegram_id: TG,
+        telegram_question: 'pending',
+      });
+      const web = await addWallet(id, { web: randomUUID() });
+      const tg = await addWallet(id, { telegram: TG });
+      const fromWeb = {
+        ...(await session(id, 'miniapp', tg.id)),
+        'X-Wallet-Id': web.id,
+      };
+      ctx.p2pBot.request.mockResolvedValue({
+        status: 200,
+        body: { amount: 21000, description: 'Coffee', over_limit: false },
+      });
+      const answers: [string, number][] = [];
+      for (const [name, call] of [
+        [
+          'avatar',
+          http().patch('/user/avatar').set(fromWeb).send({ seed: 'abc' }),
+        ],
+        [
+          'telegram-question',
+          http()
+            .post('/user/telegram-question')
+            .set(fromWeb)
+            .send({ answer: 'no' }),
+        ],
+        [
+          'username',
+          http()
+            .post('/user/username')
+            .set(fromWeb)
+            .send({ username: 'webwallet887' }),
+        ],
+        [
+          'decode',
+          http()
+            .post('/p2p/invoice/decode')
+            .set(fromWeb)
+            .send({ invoice: 'lnbc210u1pcoffee' }),
+        ],
+      ] as const) {
+        const res = await call;
+        answers.push([name, res.status]);
+      }
+      expect(answers).toEqual([
+        ['avatar', 200],
+        ['telegram-question', 200],
+        ['username', 201],
+        ['decode', 200],
+      ]);
+      expect(await member(id)).toMatchObject({
+        avatar_seed: 'abc',
+        telegram_question: null,
+        username: 'webwallet887',
+      });
+      // Paying that invoice from the web wallet is still spending
+      const pay = await http()
+        .post('/p2p/invoice/pay')
+        .set(fromWeb)
+        .send({ invoice: 'lnbc210u1pcoffee', idempotency_key: randomUUID() });
+      expect([pay.status, pay.body.code]).toEqual([400, 'web_only']);
+    });
+
+    it("a join brings the retired member's inbox along, skipping a notice the kept member already has", async () => {
+      const id = await linkedWebMember();
+      await addWallet(OTHER_USER, { telegram: OTHER_USER });
+      holding(5000);
+      const notice = (userId: string, sourceId: string, title: string) => ({
+        user_id: userId,
+        kind: 'BUY_SETTLED',
+        category: 'MONEY',
+        source_id: sourceId,
+        title,
+        body: 'b',
+        url: '/',
+      });
+      await ctx
+        .knex('notification')
+        .insert([
+          notice(id, 'PAY-ONLY-RETIRED', 'retired only'),
+          notice(id, 'PAY-BOTH', 'retired copy'),
+          notice(OTHER_USER, 'PAY-BOTH', 'kept copy'),
+        ]);
+      const joined = await ctx.app
+        .get(CeyPassSwitchoverService)
+        .resolve(OTHER_USER, LINK);
+      expect(joined).toMatchObject({
+        kind: 'kept_telegram',
+        memberId: OTHER_USER,
+      });
+      const inbox = await ctx
+        .knex('notification')
+        .orderBy('title')
+        .select('user_id', 'source_id', 'title');
+      expect(inbox).toEqual([
+        { user_id: OTHER_USER, source_id: 'PAY-BOTH', title: 'kept copy' },
+        // The duplicate stays with the retired row, which no one sees
+        { user_id: id, source_id: 'PAY-BOTH', title: 'retired copy' },
+        {
+          user_id: OTHER_USER,
+          source_id: 'PAY-ONLY-RETIRED',
+          title: 'retired only',
+        },
+      ]);
+    });
+
+    it('a member whose old web wallet went to another member in a join gets a new one, never that one', async () => {
+      const TG = '100000886';
+      const id = accountIdForTelegramId(TG);
+      await ctx.knex('user').insert({
+        id,
+        account_id: id,
+        first_name: 'Revived',
+        telegram_id: TG,
+        ceypass_link_id: 'lnk_RevivedRevivedRevived',
+      });
+      const tg = await addWallet(id, { telegram: TG });
+      // Their first web wallet ID now names a wallet of the member it went to
+      const keeper = await linkedWebMember();
+      const taken = await addWallet(keeper, { web: webAccountIdFor(id) });
+      const auth = await session(id, 'miniapp', tg.id);
+      ctx.p2pBot.request.mockResolvedValue({
+        status: 201,
+        body: { created: true },
+      });
+      const first = await http().post('/wallets/web').set(auth).expect(200);
+      const next = webAccountIdFor(id, 1);
+      expect(next).not.toBe(webAccountIdFor(id));
+      const made = (ctx.p2pBot.request.mock.calls as BotCall[]).filter(
+        (c) => c[1] === '/api/v1/wallet',
+      );
+      // The bot was only ever asked for the new ID
+      expect(made.map((c) => c[2])).toEqual([{ kind: 'user', userId: next }]);
+      const mine = await ctx
+        .knex('member_wallet')
+        .where({ user_id: id, kind: 'web' })
+        .whereNull('closed_at');
+      expect(
+        mine.map((w: { app_account_id: string }) => w.app_account_id),
+      ).toEqual([next]);
+      expect(first.body.selected_wallet_id).toBe(mine[0].id);
+      // The other member's wallet is untouched, and asking again gives the same one
+      expect(
+        await ctx.knex('member_wallet').where({ id: taken.id }).first(),
+      ).toMatchObject({ user_id: keeper, closed_at: null });
+      const again = await http().post('/wallets/web').set(auth).expect(200);
+      expect(again.body.selected_wallet_id).toBe(mine[0].id);
     });
 
     it("a sale can't be paid or confirmed from the Mini App on the web wallet or another Telegram account's; on its own wallet it can", async () => {

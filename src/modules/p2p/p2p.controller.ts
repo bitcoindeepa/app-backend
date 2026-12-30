@@ -19,7 +19,7 @@ import {
 import { CurrentUser } from '../auth/user.decorator';
 import type { RequestWithUser } from '../auth/conditional-auth.guard';
 import { requestBotUser } from '../member-wallet/member-wallet';
-import { WalletGuard } from '../member-wallet/wallet.guard';
+import { ReadsWallet, WalletGuard } from '../member-wallet/wallet.guard';
 import { P2pEnabledGuard } from '../../common/p2p-enabled';
 import {
   P2pInvoiceDecodeDto,
@@ -86,6 +86,9 @@ export class P2pController {
   /** What an invoice asks for, for the review screen (nothing is paid) */
   @Post('invoice/decode')
   @UseGuards(WalletGuard)
+  // Pays nothing (the bot reads it too): the Mini App may decode for the
+  // web wallet; paying from it is still refused
+  @ReadsWallet()
   async decodeInvoice(
     @CurrentUser() user: RequestUser,
     @Body() dto: P2pInvoiceDecodeDto,

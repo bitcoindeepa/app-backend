@@ -53,15 +53,24 @@ interface WalletList {
   selected_wallet_id: string | null;
 }
 
+/** How far freeWebAccountId looks (each step is one join that took one) */
+const WEB_ACCOUNT_ID_ATTEMPTS = 10;
+
 /**
  * The account ID of a member's web wallet: their own `user.id` for a member
  * who joined on the web (a v4 account ID, as before), else one worked out
  * from their `user.id` (version 4 bits, never 5: those are Telegram
  * wallets'), so asking twice, even at once, names the same wallet.
+ * `attempt` > 0 gives the next one in a fixed sequence, for when an earlier
+ * one is another member's (their web wallet went with them in a join).
  */
-export function webAccountIdFor(memberId: string): string {
-  if (isAppAccountId(memberId)) return memberId;
-  const b = createHash('sha256').update(`web-wallet:${memberId}`).digest();
+export function webAccountIdFor(memberId: string, attempt = 0): string {
+  if (attempt === 0 && isAppAccountId(memberId)) return memberId;
+  const seed =
+    attempt === 0
+      ? `web-wallet:${memberId}`
+      : `web-wallet:${memberId}:${attempt}`;
+  const b = createHash('sha256').update(seed).digest();
   b[6] = (b[6] & 0x0f) | 0x40; // version 4
   b[8] = (b[8] & 0x3f) | 0x80; // RFC variant
   const hex = b.subarray(0, 16).toString('hex');
@@ -147,7 +156,8 @@ export class WalletController {
       });
     }
     const existing = await this.wallets.webWalletOf(user.id);
-    const accountId = existing?.app_account_id ?? webAccountIdFor(user.id);
+    const accountId =
+      existing?.app_account_id ?? (await this.freeWebAccountId(user.id));
     try {
       // 201 new, 200 when the bot has it already (repairs a missing one)
       await this.p2p.createAppWallet(accountId);
@@ -171,6 +181,27 @@ export class WalletController {
     }
     if (!existing) this.logger.log(`Web wallet ${accountId} for ${user.id}`);
     return this.listFor(user, wallet.id);
+  }
+
+  /**
+   * The first account ID in the member's sequence no other member's wallet
+   * row holds (a web wallet they had before a join stays with the member it
+   * went to). Chosen before the bot is asked, so it never names someone
+   * else's wallet; the same answer each time, so a repeat or a second tab
+   * names the same wallet.
+   */
+  private async freeWebAccountId(memberId: string): Promise<string> {
+    for (let attempt = 0; attempt < WEB_ACCOUNT_ID_ATTEMPTS; attempt++) {
+      const accountId = webAccountIdFor(memberId, attempt);
+      if (!(await this.wallets.appAccountIdTaken(accountId, memberId))) {
+        return accountId;
+      }
+    }
+    this.logger.error(`No free web wallet account ID for ${memberId}`);
+    throw new ServiceUnavailableException({
+      code: 'wallet_unavailable',
+      message: "Your wallet isn't ready yet. Try again in a minute.",
+    });
   }
 
   private async listFor(

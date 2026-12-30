@@ -40,7 +40,7 @@ import { KycStatus } from './enums/kyc-status.enum';
 import { TelegramLinkHintService } from './telegram-link-hint.service';
 import type { RequestWithUser } from '../auth/conditional-auth.guard';
 import { requestWallet, walletView } from '../member-wallet/member-wallet';
-import { WalletGuard } from '../member-wallet/wallet.guard';
+import { ReadsWallet, WalletGuard } from '../member-wallet/wallet.guard';
 
 @Controller('user')
 export class UserController {
@@ -158,6 +158,8 @@ export class UserController {
   @Post('telegram-question')
   // Answers /user/me, which shows the request's wallet
   @UseGuards(ConditionalAuthGuard, WalletGuard)
+  // Answers /user/me; moves no sats, so the Mini App's web wallet may be picked
+  @ReadsWallet()
   @HttpCode(HttpStatus.OK)
   async answerTelegramQuestion(
     @CurrentUser() user: JwtPayload,
@@ -196,6 +198,8 @@ export class UserController {
   @Patch('avatar')
   // Answers /user/me, which shows the request's wallet
   @UseGuards(ConditionalAuthGuard, WalletGuard)
+  // Answers /user/me; moves no sats, so the Mini App's web wallet may be picked
+  @ReadsWallet()
   async setAvatar(@CurrentUser() user: JwtPayload, @Body() body: SetAvatarDto) {
     await this.userService.getUserOrThrow(user.id);
     await this.userService.setAvatarSeed(user.id, body.seed);
@@ -216,6 +220,8 @@ export class UserController {
   @Post('username')
   // Answers /user/me, which shows the request's wallet
   @UseGuards(ConditionalAuthGuard, WalletGuard)
+  // Answers /user/me; moves no sats, so the Mini App's web wallet may be picked
+  @ReadsWallet()
   async claimUsername(
     @CurrentUser() user: JwtPayload,
     @Body() body: ClaimUsernameDto,

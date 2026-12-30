@@ -537,6 +537,18 @@ export class CeyPassSwitchoverService {
             .where('user_id', retiring.id)
             .update({ user_id: keeping.id });
         }
+        // Their inbox too (its pushes stop with their sessions below). A
+        // notice the kept member already has for the same thing stays put:
+        // (user_id, kind, source_id) is unique
+        await trx.raw(
+          `UPDATE notification n SET user_id = ?
+            WHERE n.user_id = ?
+              AND NOT EXISTS (
+                SELECT 1 FROM notification k
+                 WHERE k.user_id = ? AND k.kind = n.kind
+                   AND k.source_id = n.source_id)`,
+          [keeping.id, retiring.id, keeping.id],
+        );
         // What CeyPass said about T's Telegram accounts was about another link
         await this.memberWallets.forgetCeyPassTelegram(t.id, trx);
         await forgetImports(trx, t.id);
