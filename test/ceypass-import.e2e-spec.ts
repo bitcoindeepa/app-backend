@@ -9,6 +9,7 @@ import {
 import { CeyPassImportService } from '../src/modules/ceypass/ceypass-import.service';
 import { CeyPassApiService } from '../src/modules/ceypass/ceypass-api.service';
 import { CeyPassKycService } from '../src/modules/ceypass/ceypass-kyc.service';
+import { UserService } from '../src/modules/user/user.service';
 import { asUser } from './support/bank-account-helpers';
 import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 import { DiditShareError } from '../src/modules/didit/didit.service';
@@ -192,6 +193,64 @@ describe('CeyPass import push: bank accounts, picker, backfill (e2e)', () => {
     await push();
     expect(sent('/v1/import/kyc')).toHaveLength(1);
     expect(sent('/v1/import/bank-account')).toHaveLength(1);
+  });
+
+  it('another CeyPass account gets them too once support took the old one off', async () => {
+    const id = await addVerifiedAccount();
+    answers['POST /v1/import/bank-account'] = [
+      { body: { status: 'attached', bank_account_id: 'bac_old' } },
+      { body: { status: 'attached', bank_account_id: 'bac_new' } },
+    ];
+    answers['POST /v1/import/kyc'].push({ body: { kyc: 'attached' } });
+    await push();
+    const users = ctx.app.get(UserService);
+    expect(await users.disconnectCeyPass(USER)).toMatchObject({
+      sessionsEnded: expect.any(Number) as number,
+    });
+    // Nothing goes to the one taken off
+    await push();
+    expect(sent('/v1/import/kyc')).toHaveLength(1);
+    expect(await bankRow(id)).toMatchObject({
+      ceypass_import: null,
+      ceypass_bank_account_id: null,
+      status: 'VERIFIED',
+      is_active: true,
+    });
+
+    expect(await users.connectCeyPass(USER, OTHER_LINK)).toBe('connected');
+    await push();
+    expect(sent('/v1/import/kyc')[1].body.link_id).toBe(OTHER_LINK);
+    expect(sent('/v1/import/bank-account')[1].body).toMatchObject({
+      link_id: OTHER_LINK,
+      external_id: id,
+    });
+    expect((await bankRow(id)).ceypass_bank_account_id).toBe('bac_new');
+  });
+
+  it('a link taken off while a push runs: nothing more is sent or recorded', async () => {
+    const id = await addVerifiedAccount();
+    const users = ctx.app.get(UserService);
+    // During the Didit call: the KYC isn't handed over
+    ctx.didit.createShareToken.mockImplementationOnce(async () => {
+      await users.disconnectCeyPass(USER);
+      return 'didit.share.token';
+    });
+    await push();
+    expect(calls).toEqual([]);
+
+    // After the KYC, while the statement is read: the account isn’t sent
+    await ctx.knex('user').where('id', USER).update({ ceypass_link_id: LINK });
+    ctx.storage.getObject.mockImplementationOnce(async () => {
+      await users.disconnectCeyPass(USER);
+      return { body: STATEMENT, contentType: 'application/pdf' };
+    });
+    await push();
+    expect(sent('/v1/import/bank-account')).toEqual([]);
+    expect(await bankRow(id)).toMatchObject({
+      ceypass_import: null,
+      ceypass_bank_account_id: null,
+    });
+    expect((await member(USER)).ceypass_kyc_import).toBeNull();
   });
 
   it('skips what it can’t send: no review date, statement gone, too large', async () => {

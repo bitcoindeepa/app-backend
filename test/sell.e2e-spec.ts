@@ -1317,6 +1317,7 @@ describe('Sell flow (e2e)', () => {
       it.each([
         [{ status: 'rejected' }, 'rejected'],
         [{ status: 'expired' }, 'expired'],
+        [{ status: 'failed' }, 'failed'],
         ['NOT_FOUND', 'unknown to the bot'],
       ])('hands it to a human when the send is %p', async (answer, outcome) => {
         const id = await refundAwaitingApproval();

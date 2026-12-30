@@ -1,12 +1,11 @@
 import { toApiNumber, toApiNumberOrNull, toMoney } from '../../common/money';
 import {
   BadRequestException,
-  HttpException,
-  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import type { Knex } from 'knex';
@@ -109,7 +108,12 @@ export class BuyService {
     await this.knex.transaction(async (trx) => {
       // Two checkouts at the same moment are limit-checked one after the
       // other (each sees the other's reservation)
-      await trx('user').where('id', userId).forNoKeyUpdate().first();
+      const member = await trx('user')
+        .where('id', userId)
+        .forNoKeyUpdate()
+        .first<{ retired_at: Date | null } | undefined>('retired_at');
+      // Joined into another member a moment ago: signed out, sign in again
+      if (member?.retired_at) throw new UnauthorizedException();
       await assertLinkRate(trx, userId, 'ONE_TIME');
       await this.assertWithinDailyLimit(trx, userId, amountLkr);
       await trx('buy_order').insert({

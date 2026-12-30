@@ -146,6 +146,7 @@ export class ConditionalAuthGuard implements CanActivate {
     // the member by Telegram ID (their user.id before the re-key). A hold
     // on their CeyPass account stops it like any session
     const member = await this.sessions.legacyMember(payload.id);
+    if (!member) return null;
     return {
       id: member.id,
       tgUsername: payload.username,

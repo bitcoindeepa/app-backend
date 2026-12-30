@@ -3,6 +3,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Length,
   Matches,
   Max,
@@ -40,6 +41,24 @@ export class P2pSendDto {
   memo?: string;
 
   /** A new UUID per payment, reused on every retry of that payment */
+  @IsString()
+  @Length(8, 128)
+  idempotency_key!: string;
+}
+
+/** POST /wallets/move: from the request's wallet to another of the member's */
+export class WalletMoveDto {
+  @IsUUID()
+  to_wallet_id!: string;
+
+  /** Sats */
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(2_100_000_000_000_000)
+  amount!: number;
+
+  /** A new UUID per move, reused on every retry of that move */
   @IsString()
   @Length(8, 128)
   idempotency_key!: string;

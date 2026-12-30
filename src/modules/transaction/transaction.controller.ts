@@ -282,6 +282,7 @@ export class TransactionController {
             history.transactions,
           ),
         ),
+        user.id,
       ),
     };
   }

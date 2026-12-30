@@ -81,9 +81,9 @@ export class TelegramUnlinkService implements OnModuleInit {
     for (const wallet of await this.wallets.walletsOf(userId)) {
       if (wallet.kind !== 'telegram' || !wallet.telegram_id) continue;
       if (listed.has(wallet.telegram_id)) {
-        await this.set(wallet.id, 'linked');
+        await this.set(wallet.id, linkId, 'linked');
       } else if (wallet.ceypass_telegram === 'linked') {
-        await this.set(wallet.id, 'unlinked');
+        await this.set(wallet.id, linkId, 'unlinked');
       }
     }
   }
@@ -120,7 +120,7 @@ export class TelegramUnlinkService implements OnModuleInit {
       // (read by link ID) still says whether it is theirs
       if ((await this.listedOn(linkId, telegramId)) === true) {
         if (wallet.ceypass_telegram !== 'linked') {
-          await this.set(wallet.id, 'linked');
+          await this.set(wallet.id, linkId, 'linked');
         }
         return 'linked';
       }
@@ -128,12 +128,12 @@ export class TelegramUnlinkService implements OnModuleInit {
     }
     if (now.linkId === linkId) {
       if (wallet.ceypass_telegram !== 'linked') {
-        await this.set(wallet.id, 'linked');
+        await this.set(wallet.id, linkId, 'linked');
       }
       return 'linked';
     }
     if (wallet.ceypass_telegram === 'linked') {
-      await this.set(wallet.id, 'unlinked');
+      await this.set(wallet.id, linkId, 'unlinked');
       this.logger.log(
         `Telegram wallet ${wallet.id} of ${userId} removed from their CeyPass`,
       );
@@ -159,7 +159,7 @@ export class TelegramUnlinkService implements OnModuleInit {
     const listed = await this.listedOn(linkId, telegramId);
     if (listed === true) {
       if (wallet.ceypass_telegram !== 'linked') {
-        await this.set(wallet.id, 'linked');
+        await this.set(wallet.id, linkId, 'linked');
       }
       return 'linked';
     }
@@ -213,13 +213,22 @@ export class TelegramUnlinkService implements OnModuleInit {
     }
   }
 
+  /** Only while they still have the link CeyPass was asked about */
   private async set(
     walletId: string,
+    linkId: string,
     state: 'linked' | 'unlinked',
   ): Promise<void> {
     await this.knexService
       .knex('member_wallet')
       .where('id', walletId)
+      .whereExists((q) => {
+        void q
+          .from('user as u')
+          .select(this.knexService.knex.raw('1'))
+          .whereRaw('u.id = member_wallet.user_id')
+          .where('u.ceypass_link_id', linkId);
+      })
       .update({ ceypass_telegram: state });
   }
 }
