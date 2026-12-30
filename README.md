@@ -291,7 +291,8 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 
 **Sign-in** (`/auth`)
 
-- `GET /auth/telegram/start`, `GET /auth/telegram/callback`: web login (Telegram OIDC), sets the session cookie
+- `GET /auth/ceypass/start`, `GET /auth/ceypass/callback`: web login (Sign in with CeyPass), sets the session cookie
+- `GET /auth/telegram/start`, `GET /auth/telegram/callback`: the removed web Telegram login; only redirect to the app with `login_error=telegram_web_login_removed`
 - `POST /auth/telegram/miniapp`: `{ initData }` from the Mini App, returns a session token
 - `GET /auth/me`, `POST /auth/logout`, `POST /auth/logout-all`
 - Legacy `POST /auth/telegram` and `POST /auth/telegram-oidc`: 7-day JWTs, 410 once `LEGACY_JWT_ISSUE=false`
