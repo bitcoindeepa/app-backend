@@ -117,6 +117,20 @@ describe('Passkeys (e2e)', () => {
   });
 
   describe('lock and settings', () => {
+    it('receiving needs no passkey: a web session without one can create an invoice', async () => {
+      const web = await webSession();
+      ctx.p2pBot.isConfigured.mockReturnValue(true);
+      ctx.p2pBot.request.mockResolvedValueOnce({
+        status: 200,
+        body: { payment_hash: 'cd'.repeat(32), invoice: 'lnbc1', amount: 10 },
+      });
+      await http()
+        .post('/p2p/invoice/create')
+        .set(web)
+        .send({ amount: 10 })
+        .expect(200);
+    });
+
     it('is off by default; without one the web app can read but not send', async () => {
       const web = await webSession();
       const res = await http().get('/passkey').set(web).expect(200);

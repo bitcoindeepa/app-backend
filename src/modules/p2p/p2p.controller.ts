@@ -19,9 +19,14 @@ import {
 import { CurrentUser } from '../auth/user.decorator';
 import type { RequestWithUser } from '../auth/conditional-auth.guard';
 import { requestBotUser } from '../member-wallet/member-wallet';
-import { ReadsWallet, WalletGuard } from '../member-wallet/wallet.guard';
+import {
+  PaysIntoWallet,
+  ReadsWallet,
+  WalletGuard,
+} from '../member-wallet/wallet.guard';
 import { P2pEnabledGuard } from '../../common/p2p-enabled';
 import {
+  P2pInvoiceCreateDto,
   P2pInvoiceDecodeDto,
   P2pInvoicePayDto,
   P2pResolveDto,
@@ -29,6 +34,7 @@ import {
 } from './dto/p2p.dto';
 import { P2pService, type P2pResult } from './p2p.service';
 import { TransferIdPipe } from './transfer-id.pipe';
+import { PaymentHashPipe } from './payment-hash.pipe';
 import { AllowWithoutCeyPass } from '../auth/ceypass-required';
 
 type RequestUser = RequestWithUser['user'];
@@ -113,6 +119,40 @@ export class P2pController {
     return reply(
       res,
       await this.p2p.payInvoice(user.id, dto, requestBotUser(user)),
+    );
+  }
+
+  /**
+   * An invoice that pays into the request's wallet (receiving). Nothing
+   * leaves the wallet, so no passkey approval; in the Mini App it may name
+   * the member's web wallet, like a card buy.
+   */
+  @Post('invoice/create')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(WalletGuard)
+  @PaysIntoWallet()
+  async createInvoice(
+    @CurrentUser() user: RequestUser,
+    @Body() dto: P2pInvoiceCreateDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return reply(
+      res,
+      await this.p2p.createReceiveInvoice(requestBotUser(user), dto),
+    );
+  }
+
+  /** pending | paid | expired for one of the request wallet's invoices */
+  @Get('invoice/:paymentHash')
+  @UseGuards(WalletGuard)
+  async invoiceStatus(
+    @CurrentUser() user: RequestUser,
+    @Param('paymentHash', PaymentHashPipe) paymentHash: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return reply(
+      res,
+      await this.p2p.receiveStatus(user.id, requestBotUser(user), paymentHash),
     );
   }
 
