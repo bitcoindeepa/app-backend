@@ -31,6 +31,7 @@ Members' accounts move to CeyPass (the shared Ceylon Cash account): sign-in, ide
 
 ### Changed
 
+- **`GET /user/me` returns the member's CeyPass email**, read live like their name. While CeyPass can't be read the email is null, never an old copy of ours (#237)
 - **Ops logs and alerts name members the same way everywhere**: `Telegram:` (their Telegram username, linked, no `@`), `App user:` (their Bitcoin Deepa @username) and `#UID<id>`. Alerts carry the member as a field (`userField(userId)`), the 3-hourly reminder uses the same label. A member with no stored Telegram username is looked up once with the bot's `getChat` and stored in `user.tg_username` (failures are retried after a while, not on every log). Where the ops log isn't configured (`TELEGRAM_BOT_TOKEN` or `LOG_GROUP_ID` unset, e.g. local dev and tests) only our DB is read: no `getChat` calls and nothing stored (#174)
 
 ### Removed
