@@ -247,6 +247,93 @@ describe('P2P sends (e2e)', () => {
     expect(ctx.p2pBot.request).toHaveBeenCalledTimes(2);
   });
 
+  describe('receiving: invoices into the session wallet', () => {
+    const hash = 'ab'.repeat(32);
+
+    it('creates one with only amount and memo, and reads its status', async () => {
+      ctx.p2pBot.request.mockResolvedValueOnce({
+        status: 200,
+        body: {
+          payment_hash: hash,
+          invoice: 'lnbc21u1preceive',
+          amount: 2100,
+          memo: 'tea',
+          expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        },
+      });
+      const created = await http()
+        .post('/p2p/invoice/create')
+        .set(auth())
+        .send({ amount: 2100, memo: 'tea', to_telegram_id: 7 })
+        .expect(200);
+      expect(created.body).toMatchObject({
+        payment_hash: hash,
+        invoice: 'lnbc21u1preceive',
+        amount: 2100,
+      });
+      expect(ctx.p2pBot.request).toHaveBeenLastCalledWith(
+        'POST',
+        '/api/v1/p2p/invoice/create',
+        { kind: 'user', userId: USER },
+        { amount: 2100, memo: 'tea' },
+      );
+
+      ctx.p2pBot.request.mockResolvedValueOnce({
+        status: 200,
+        body: { payment_hash: hash, status: 'paid', amount: 2100 },
+      });
+      const status = await http()
+        .get(`/p2p/invoice/${hash.toUpperCase()}`)
+        .set(auth())
+        .expect(200);
+      expect(status.body).toMatchObject({ status: 'paid', amount: 2100 });
+      expect(ctx.p2pBot.request).toHaveBeenLastCalledWith(
+        'GET',
+        `/api/v1/p2p/invoice/${hash}`,
+        { kind: 'user', userId: USER },
+        undefined,
+      );
+    });
+
+    it('validates before calling the bot; no answer is 503, an older bot 503 receive_unavailable', async () => {
+      for (const body of [
+        {},
+        { amount: 0 },
+        { amount: 1.5 },
+        { amount: 'x' },
+      ]) {
+        await http()
+          .post('/p2p/invoice/create')
+          .set(auth())
+          .send(body)
+          .expect(400);
+      }
+      await http().get('/p2p/invoice/not-a-hash').set(auth()).expect(400);
+      expect(ctx.p2pBot.request).not.toHaveBeenCalled();
+
+      ctx.p2pBot.request.mockRejectedValueOnce(new Error('timeout'));
+      const down = await http()
+        .post('/p2p/invoice/create')
+        .set(auth())
+        .send({ amount: 10 })
+        .expect(503);
+      expect(down.body).toMatchObject({
+        code: 'p2p_unavailable',
+        message: 'Receiving is not available right now. Try again later.',
+      });
+
+      ctx.p2pBot.request.mockResolvedValueOnce({
+        status: 404,
+        body: '404 page not found',
+      });
+      const old = await http()
+        .get(`/p2p/invoice/${hash}`)
+        .set(auth())
+        .expect(503);
+      expect(old.body.code).toBe('receive_unavailable');
+    });
+  });
+
   it('validates bodies and ids before calling the bot', async () => {
     const h = auth();
     await http()

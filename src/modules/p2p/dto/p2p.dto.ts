@@ -71,6 +71,21 @@ export class P2pInvoiceDecodeDto {
   invoice!: string;
 }
 
+/** An invoice that pays into the request's wallet (receiving) */
+export class P2pInvoiceCreateDto {
+  /** Whole sats; the bot caps it at its P2P max_amount */
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(2_100_000_000_000_000)
+  amount!: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(280)
+  memo?: string;
+}
+
 export class P2pInvoicePayDto extends P2pInvoiceDecodeDto {
   @IsOptional()
   @IsString()
