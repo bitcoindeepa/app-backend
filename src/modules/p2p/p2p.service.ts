@@ -18,6 +18,7 @@ import {
 } from './p2p-bot.client';
 import type {
   P2pInitDto,
+  P2pInvoiceCreateDto,
   P2pInvoiceDecodeDto,
   P2pInvoicePayDto,
   P2pResolveDto,
@@ -328,6 +329,71 @@ export class P2pService {
       await this.redis.del(CacheKeys.transaction.dcaSummary(userId, botUserId));
     }
     return this.withValueAtSend(result);
+  }
+
+  /**
+   * An invoice that pays into the wallet the bot names `botUserId`
+   * (receiving: nothing leaves it). When it is paid, lnbits calls the bot's
+   * webhook, which counts it once and messages a Telegram member; the app
+   * polls receiveStatus.
+   */
+  async createReceiveInvoice(
+    botUserId: string,
+    dto: P2pInvoiceCreateDto,
+  ): Promise<P2pResult> {
+    return this.receiveCall(() =>
+      this.call('POST', `${P2P_PATH}/invoice/create`, user(botUserId), 'read', {
+        amount: dto.amount,
+        ...(dto.memo?.trim() ? { memo: dto.memo.trim() } : {}),
+      }),
+    );
+  }
+
+  /**
+   * pending | paid | expired for one of the wallet's own invoices (the bot
+   * asks lnbits with that wallet's key; another wallet's is 404). Paid
+   * clears the wallet's cached summary so the balance shows it at once.
+   */
+  async receiveStatus(
+    userId: string,
+    botUserId: string,
+    paymentHash: string,
+  ): Promise<P2pResult> {
+    const result = await this.receiveCall(() =>
+      this.call(
+        'GET',
+        `${P2P_PATH}/invoice/${encodeURIComponent(paymentHash.toLowerCase())}`,
+        user(botUserId),
+        'read',
+      ),
+    );
+    if (result.body.status === 'paid') {
+      await this.redis.del(CacheKeys.transaction.dcaSummary(userId));
+      await this.redis.del(CacheKeys.transaction.dcaSummary(userId, botUserId));
+    }
+    return result;
+  }
+
+  /**
+   * A bot from before receiving answers its router's plain-text 404 for
+   * these routes (mapped to p2p_error): receiving isn't available yet.
+   */
+  private async receiveCall(run: () => Promise<P2pResult>): Promise<P2pResult> {
+    try {
+      return await run();
+    } catch (error) {
+      if (
+        error instanceof HttpException &&
+        error.getStatus() === 404 &&
+        asObject(error.getResponse()).code === 'p2p_error'
+      ) {
+        throw new ServiceUnavailableException({
+          code: 'receive_unavailable',
+          message: 'Receiving with an invoice is not available yet.',
+        });
+      }
+      throw error;
+    }
   }
 
   /**

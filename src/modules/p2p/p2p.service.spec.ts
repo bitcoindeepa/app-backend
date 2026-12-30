@@ -468,6 +468,96 @@ describe('P2pService', () => {
     });
   });
 
+  describe('receiving: invoices into the request wallet', () => {
+    const hash = 'ab'.repeat(32);
+
+    it('asks the bot for an invoice with only amount and a trimmed memo, as that wallet', async () => {
+      bot.request.mockResolvedValue({
+        status: 200,
+        body: { payment_hash: hash, invoice: 'lnbc1', amount: 2100 },
+      });
+      await expect(
+        service.createReceiveInvoice('wallet-7', {
+          amount: 2100,
+          memo: ' tea ',
+        }),
+      ).resolves.toEqual({
+        status: 200,
+        body: { payment_hash: hash, invoice: 'lnbc1', amount: 2100 },
+      });
+      expect(bot.request).toHaveBeenCalledWith(
+        'POST',
+        '/api/v1/p2p/invoice/create',
+        { kind: 'user', userId: 'wallet-7' },
+        { amount: 2100, memo: 'tea' },
+      );
+      bot.request.mockClear();
+      await service.createReceiveInvoice('wallet-7', { amount: 5, memo: '  ' });
+      expect(bot.request.mock.calls[0][3]).toEqual({ amount: 5 });
+    });
+
+    it('a bot without the route (plain 404) is 503 receive_unavailable', async () => {
+      bot.request.mockResolvedValue({
+        status: 404,
+        body: '404 page not found',
+      });
+      expect(
+        await errorOf(service.createReceiveInvoice('42', { amount: 5 })),
+      ).toEqual({
+        status: 503,
+        body: expect.objectContaining({ code: 'receive_unavailable' }),
+      });
+    });
+
+    it("the bot's own refusals pass through (amount_too_large, not_found)", async () => {
+      bot.request.mockResolvedValue({
+        status: 400,
+        body: { code: 'amount_too_large', message: 'Too much.' },
+      });
+      expect(
+        await errorOf(service.createReceiveInvoice('42', { amount: 10 ** 9 })),
+      ).toEqual({
+        status: 400,
+        body: { code: 'amount_too_large', message: 'Too much.' },
+      });
+      bot.request.mockResolvedValue({
+        status: 404,
+        body: { code: 'not_found', message: 'Invoice not found.' },
+      });
+      expect(await errorOf(service.receiveStatus('42', '42', hash))).toEqual({
+        status: 404,
+        body: { code: 'not_found', message: 'Invoice not found.' },
+      });
+    });
+
+    it('status asks for the lower-case hash; paid clears both wallet summaries', async () => {
+      bot.request.mockResolvedValue({
+        status: 200,
+        body: { payment_hash: hash, status: 'pending', amount: 5 },
+      });
+      await service.receiveStatus('42', 'wallet-7', hash.toUpperCase());
+      expect(bot.request).toHaveBeenCalledWith(
+        'GET',
+        `/api/v1/p2p/invoice/${hash}`,
+        { kind: 'user', userId: 'wallet-7' },
+        undefined,
+      );
+      expect(redis.del).not.toHaveBeenCalled();
+
+      bot.request.mockResolvedValue({
+        status: 200,
+        body: { payment_hash: hash, status: 'paid', amount: 5 },
+      });
+      await service.receiveStatus('42', 'wallet-7', hash);
+      expect(redis.del).toHaveBeenCalledWith(
+        CacheKeys.transaction.dcaSummary('42'),
+      );
+      expect(redis.del).toHaveBeenCalledWith(
+        CacheKeys.transaction.dcaSummary('42', 'wallet-7'),
+      );
+    });
+  });
+
   it('503 when the bot key or bot URL is missing', async () => {
     bot.isConfigured.mockReturnValue(false);
     expect(await errorOf(send())).toMatchObject({
