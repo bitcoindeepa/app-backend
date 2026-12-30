@@ -579,6 +579,18 @@ describe('Settlement (e2e)', () => {
       expect(await tx()).toMatchObject({ retry_count: 1 });
     });
 
+    it('is refused in production while no secret is set', async () => {
+      const env = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      try {
+        await callback().expect(401);
+        await callback().set('X-Callback-Secret', 'anything').expect(401);
+      } finally {
+        process.env.NODE_ENV = env;
+      }
+      expect(await tx()).toMatchObject({ settlement_failure: 'LOW_BALANCE' });
+    });
+
     describe('with BITCOINDEEPA_CALLBACK_SECRET set', () => {
       const SECRET = 'callback-secret-0123456789';
       beforeEach(() => {

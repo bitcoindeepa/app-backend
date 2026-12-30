@@ -5,6 +5,7 @@ import {
   Logger,
   UnauthorizedException,
 } from '@nestjs/common';
+import { assertLinkRate } from '../../common/buy-limits';
 import { KnexService } from '../knex/knex.service';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
 import { PayHereService } from '../payhere/payhere.service';
@@ -66,6 +67,7 @@ export class SubscriptionService {
         .first<{ retired_at: Date | null } | undefined>('retired_at');
       // Joined into another member a moment ago: signed out, sign in again
       if (member?.retired_at) throw new UnauthorizedException();
+      await assertLinkRate(trx, user_id, 'RECURRING');
       await trx('buy_order').insert({
         order_id,
         user_id,

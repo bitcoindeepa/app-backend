@@ -29,6 +29,7 @@ const prodSecrets = {
   BITCOINDEEPA_API_URL: 'https://bitcoindeepa.com',
   BITCOINDEEPA_WALLET_ID: 'wallet',
   BITCOINDEEPA_PRIVATE_KEY_PEM: ED25519_PEM,
+  BITCOINDEEPA_CALLBACK_SECRET: 'callback-secret-0123456789',
   APP_URL: 'https://app.example.com',
   TELEGRAM_OIDC_CLIENT_ID: '8219648988',
   TRUST_PROXY: '1',
@@ -118,6 +119,18 @@ describe('validateEnv', () => {
     ).not.toThrow();
   });
 
+  it('requires the bot callback secret in production, not only when set', () => {
+    const prod = { ...base, NODE_ENV: 'production', ...prodSecrets };
+    const { BITCOINDEEPA_CALLBACK_SECRET: _unset, ...missing } = prod;
+    expect(() => validateEnv(missing)).toThrow(/BITCOINDEEPA_CALLBACK_SECRET/);
+    // Outside production it stays optional
+    const { BITCOINDEEPA_CALLBACK_SECRET: _alsoUnset, ...dev } = {
+      ...base,
+      ...prodSecrets,
+    };
+    expect(() => validateEnv(dev)).not.toThrow();
+  });
+
   it('requires the BitcoinDeepa bot settings in production (no HMAC fallback)', () => {
     const prod = { ...base, NODE_ENV: 'production', ...prodSecrets };
     expect(() => validateEnv(prod)).not.toThrow();
@@ -125,6 +138,8 @@ describe('validateEnv', () => {
       'BITCOINDEEPA_API_URL',
       'BITCOINDEEPA_WALLET_ID',
       'BITCOINDEEPA_PRIVATE_KEY_PEM',
+      // Without it every deposit callback is refused (#234)
+      'BITCOINDEEPA_CALLBACK_SECRET',
     ]) {
       expect(() => validateEnv({ ...prod, [name]: '' })).toThrow(
         new RegExp(name),

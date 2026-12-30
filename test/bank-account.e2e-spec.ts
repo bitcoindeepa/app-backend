@@ -82,6 +82,10 @@ describe('Bank account verification (e2e)', () => {
         expect.stringContaining(`${ADMIN_ORIGIN}/bank-reviews`),
         { fields: [userField(USER)] },
       );
+      // no names in the ops group (#96)
+      const text = alert.mock.calls[0][1];
+      expect(text).not.toContain('T. User');
+      expect(text).not.toContain('Test User');
       alert.mockRestore();
       const row = await account(id);
       expect(row).toMatchObject({

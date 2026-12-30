@@ -154,10 +154,11 @@ export class TransactionController {
 
   /**
    * Called by the BitcoinDeepa bot (empty body) when the DCA wallet receives
-   * sats: payments that failed for low wallet balance are retried now. When
-   * BITCOINDEEPA_CALLBACK_SECRET is set, the X-Callback-Secret header must
-   * match; until the bot can send one, it is open but harmless to repeat
-   * (see resetLowBalanceRetries). Never moves funds.
+   * sats: payments that failed for low wallet balance are retried now. The
+   * X-Callback-Secret header must match BITCOINDEEPA_CALLBACK_SECRET (the
+   * bot's dca.callback_secret), which production can't boot without (env
+   * validation). Harmless to repeat (see resetLowBalanceRetries); never moves
+   * funds.
    */
   @Post('reset-retry-counts')
   @HttpCode(HttpStatus.OK)
