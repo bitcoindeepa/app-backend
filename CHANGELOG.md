@@ -6,6 +6,16 @@ To release: add the version's section below, bump `version` in `package.json`, a
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-30
+
+### New
+
+- **Receive with a Lightning invoice** into the request's wallet: `POST /p2p/invoice/create { amount, memo? }` returns `{ payment_hash, invoice, amount, memo, expires_at }` for a QR code, and `GET /p2p/invoice/:paymentHash` says `pending`, `paid` or `expired` (the app polls it while the QR is shown; `paid` refreshes the wallet's `dca-summary`). No passkey approval, since nothing leaves the wallet; the Mini App can receive into the member's web wallet. Same bot key and signing as every `/p2p` call, no new env (#239)
+
+### Upgrading
+
+- Needs the bot's release with `/api/v1/p2p/invoice/*` (bot #253). Until it is live, these routes answer 503 `receive_unavailable`; nothing else changes, so the order doesn't matter. No migration.
+
 ## [3.0.0] - 2026-12-30
 
 Members' accounts move to CeyPass (the shared Ceylon Cash account): sign-in, identity verification and payout banks. A major version because the web's Log In with Telegram and some endpoints are gone, and because it can't be rolled back once it has new members. **Read Upgrading before deploying: the bot's release has to be live first.**
