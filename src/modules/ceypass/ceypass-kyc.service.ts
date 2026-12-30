@@ -1,15 +1,33 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { errorMessage } from '../../common/error-message';
+import { safeReturnTo } from '../auth/login-redirect';
 import { KnexService } from '../knex/knex.service';
+import { InboxService } from '../notification/inbox.service';
 import { RedisService } from '../redis/redis.service';
 import { KycStatus } from '../user/enums/kyc-status.enum';
 import {
+  CeyPassApiError,
   CeyPassApiService,
-  type CeyPassKyc,
   type CeyPassKycStatus,
 } from './ceypass-api.service';
+import { liveCeyPassLink } from './ceypass-state';
+import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 
-/** How often a status read may ask CeyPass (the webhook keeps us current between) */
-const SYNC_EVERY_SECONDS = 10;
+/**
+ * How long a member's CeyPass KYC read is reused (a request reads it a few
+ * times: guard, service, profile). CeyPass's kyc.updated webhook clears it.
+ */
+const CACHE_SECONDS = 10;
+
+/** kyc.updated for an approval older than this tells the member nothing */
+const APPROVAL_NEWS_DAYS = 3;
+
+/** Where the member comes back to after verifying, unless the app says */
+const DEFAULT_RETURN_TO = '/verification';
 
 const STATUS_MAP: Record<CeyPassKycStatus, KycStatus> = {
   NOT_STARTED: KycStatus.NOT_STARTED,
@@ -19,118 +37,206 @@ const STATUS_MAP: Record<CeyPassKycStatus, KycStatus> = {
   FAILED: KycStatus.DECLINED,
 };
 
+/** The KYC-related columns we used to keep (read only while CeyPass is off) */
+export interface StoredKyc {
+  id: string;
+  ceypass_link_id?: string | null;
+  ceypass_state?: string | null;
+  kyc_status?: string | null;
+  kyc_verified_at?: Date | string | null;
+  kyc_rejection_reason?: string | null;
+  kyc_full_name?: string | null;
+}
+
+/** A member's KYC as every gate reads it */
+export interface MemberKyc {
+  status: KycStatus;
+  verified_at: Date | null;
+  rejection_reason: string | null;
+  /** The name on their ID, once approved (bank account name check) */
+  full_name: string | null;
+}
+
+/** What we cache of a CeyPass read: never the address or document */
+interface CachedKyc {
+  status: KycStatus;
+  verifiedAt: string | null;
+  fullName: string | null;
+}
+
 /**
- * KYC through CeyPass (on with CEYPASS_CLIENT_ID + CEYPASS_API_KEY). CeyPass
- * runs the verification; we copy its status (and the verified name, for the
- * bank name check) into `user`, so KycVerifiedGuard and everything reading
- * `kyc_status` work unchanged. The ID number is never stored: CeyPay's
- * originator record reads it from CeyPass when needed.
+ * KYC through CeyPass (on with CEYPASS_CLIENT_ID + CEYPASS_API_KEY): CeyPass
+ * runs the verification and is the only answer. Every gate (KycVerifiedGuard,
+ * the bank checks, `/user/me`, admin) reads it live with `kycFor`, cached
+ * for 10 s in Redis (`dca:ceypass-kyc:<link id>`; status, verified time and
+ * ID name only). Not linked, or linked without the KYC scopes, = NOT_STARTED;
+ * a Didit approval no longer counts. Nothing is written to `user.kyc_*`.
+ * While CeyPass is off, the stored columns.
  */
 @Injectable()
 export class CeyPassKycService {
   private readonly logger = new Logger(CeyPassKycService.name);
+  private warnedNoAppUrl = false;
 
   constructor(
     private readonly api: CeyPassApiService,
     private readonly knexService: KnexService,
     private readonly redis: RedisService,
+    private readonly telegramLogger: TelegramLoggerService,
+    private readonly inbox: InboxService,
   ) {}
 
   isEnabled(): boolean {
     return this.api.isEnabled();
   }
 
-  /**
-   * Read the member's KYC from CeyPass and store it. Throws CeyPass errors.
-   * Didit stays in charge of a member who started there (`kyc_provider`
-   * 'didit') until CeyPass has a status of its own: CeyPass's NOT_STARTED
-   * changes nothing (a Didit review in progress goes on), and a Didit
-   * approval is kept until CeyPass verifies them.
-   */
-  async sync(userId: string, linkId: string): Promise<CeyPassKyc> {
-    const kyc = await this.api.getKyc(linkId);
-    const status = STATUS_MAP[kyc.status];
-    if (!status) {
-      this.logger.warn(
-        `Unknown CeyPass KYC status "${String(kyc.status)}" for ${userId}: read as NOT_STARTED`,
+  /** The member's KYC. CeyPass not answering is 503 `ceypass_unavailable`. */
+  async kycFor(member: StoredKyc): Promise<MemberKyc> {
+    if (!this.api.isEnabled()) return storedKyc(member);
+    // A dead link (they must connect again) is not asked
+    const linkId = liveCeyPassLink(member);
+    if (!linkId) return notStarted();
+    let cached: CachedKyc | null;
+    try {
+      cached = await this.redis.getOrSet<CachedKyc>(
+        cacheKey(linkId),
+        CACHE_SECONDS,
+        () => this.read(linkId),
       );
-    }
-    const known = status ?? KycStatus.NOT_STARTED;
-    await this.write(userId, linkId, known, kyc);
-    return kyc;
-  }
-
-  private async write(
-    userId: string,
-    linkId: string,
-    status: KycStatus,
-    kyc: CeyPassKyc,
-  ): Promise<void> {
-    const approved = status === KycStatus.APPROVED;
-    await this.knexService
-      .knex('user')
-      .where({ id: userId, ceypass_link_id: linkId })
-      .modify((q) => {
-        if (status === KycStatus.NOT_STARTED) {
-          void q.where('kyc_provider', 'ceypass');
-        } else if (!approved) {
-          void q.where((w) => {
-            void w
-              .whereNot('kyc_status', KycStatus.APPROVED)
-              .orWhere('kyc_provider', 'ceypass');
-          });
-        }
-      })
-      .update({
-        kyc_status: status,
-        kyc_verified_at: approved
-          ? kyc.verifiedAt
-            ? new Date(kyc.verifiedAt)
-            : new Date()
-          : null,
-        kyc_provider: 'ceypass',
-        kyc_rejection_reason:
-          status === KycStatus.DECLINED
-            ? 'Verification failed. Please try again.'
-            : null,
-        // The name on the ID, for the bank account name check (kyc.profile)
-        kyc_full_name: approved ? (kyc.profile?.fullName ?? null) : null,
+    } catch (error) {
+      this.logger.error(
+        `CeyPass KYC read failed for ${member.id}: ${errorMessage(error)}`,
+      );
+      throw new ServiceUnavailableException({
+        code: 'ceypass_unavailable',
+        message: 'Verification is not available right now. Try again soon.',
       });
+    }
+    if (!cached) return notStarted();
+    const approved = cached.status === KycStatus.APPROVED;
+    return {
+      status: cached.status,
+      verified_at:
+        approved && cached.verifiedAt ? new Date(cached.verifiedAt) : null,
+      rejection_reason:
+        cached.status === KycStatus.DECLINED
+          ? 'Verification failed. Please try again.'
+          : null,
+      full_name: approved ? cached.fullName : null,
+    };
   }
 
-  /** sync, at most every 10 s per member; a CeyPass failure keeps what we have */
-  async refresh(userId: string, linkId: string): Promise<void> {
+  /** CeyPass changed something (kyc.updated): read it fresh next time */
+  async forget(linkId: string): Promise<void> {
+    await this.redis.del(cacheKey(linkId));
+  }
+
+  /**
+   * CeyPass's kyc.updated: read the member's KYC fresh (cached for the next
+   * gate) and tell them when it reached a result (verified, failed, in
+   * review). A read that fails throws, so CeyPass sends the event again;
+   * a dead link is not read.
+   * An approval older than APPROVAL_NEWS_DAYS isn't news (e.g. an event
+   * about something else for a member verified long ago).
+   */
+  async changed(userId: string, linkId: string): Promise<void> {
+    await this.forget(linkId);
+    this.logger.log(`CeyPass KYC changed for ${userId}`);
+    if (!this.api.isEnabled()) return;
+    // A dead link (they must connect again) is not asked
+    const member = await this.knexService
+      .knex('user')
+      .where('id', userId)
+      .first<{ ceypass_state: string | null } | undefined>('ceypass_state');
+    if (!liveCeyPassLink({ ceypass_link_id: linkId, ...member })) return;
+    const kyc = await this.redis.getOrSet<CachedKyc>(
+      cacheKey(linkId),
+      CACHE_SECONDS,
+      () => this.read(linkId),
+    );
+    if (!kyc) return;
+    const status = kyc.status;
     if (
-      !(await this.redis.setIfAbsent(
-        `dca:ceypass-kyc-sync:${userId}`,
-        SYNC_EVERY_SECONDS,
-      ))
+      status !== KycStatus.APPROVED &&
+      status !== KycStatus.DECLINED &&
+      status !== KycStatus.IN_REVIEW
     ) {
       return;
     }
-    await this.sync(userId, linkId).catch((error: unknown) =>
-      this.logger.warn(
-        `CeyPass KYC sync failed for ${userId}: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    if (
+      status === KycStatus.APPROVED &&
+      kyc.verifiedAt &&
+      Date.now() - new Date(kyc.verifiedAt).getTime() >
+        APPROVAL_NEWS_DAYS * 24 * 60 * 60 * 1000
+    ) {
+      return;
+    }
+    await this.inbox.kycChanged(userId, status);
   }
 
-  /** Start (or resume) verification on CeyPass; the URL is the member's only */
+  /**
+   * Start (or resume) verification on CeyPass; the URL is the member's only.
+   * Once they finish, Didit sends them back to `APP_URL` + `returnTo`
+   * (a same-app path, else `/verification`) with `?kyc=done`.
+   */
   async start(
-    userId: string,
     linkId: string,
+    returnTo?: string,
   ): Promise<{ session_id: string; url: string }> {
-    const session = await this.api.createKycSession(linkId);
-    await this.knexService
-      .knex('user')
-      .where({ id: userId, ceypass_link_id: linkId })
-      .whereNot('kyc_status', KycStatus.APPROVED)
-      .update({
-        kyc_status: STATUS_MAP[session.status] ?? KycStatus.IN_PROGRESS,
-        kyc_rejection_reason: null,
-        kyc_provider: 'ceypass',
-      });
+    let session: Awaited<ReturnType<CeyPassApiService['createKycSession']>>;
+    try {
+      session = await this.api.createKycSession(
+        linkId,
+        this.callbackUrl(returnTo),
+      );
+    } catch (error) {
+      if (isOutOfKycCredit(error)) await this.alertOutOfCredit();
+      throw error;
+    }
+    await this.forget(linkId);
     return { session_id: session.sessionId, url: session.url };
+  }
+
+  /**
+   * CeyPass refused a new verification because Bitcoin Deepa's KYC credit on
+   * CeyPass ran out: every member's KYC start fails until someone tops it up.
+   * One alert an hour (best effort).
+   */
+  private async alertOutOfCredit(): Promise<void> {
+    try {
+      if (
+        await this.redis.setIfAbsent('dca:alert:ceypass-kyc-credit', 60 * 60)
+      ) {
+        await this.telegramLogger.logAlert(
+          'CeyPass',
+          "CeyPass refused to start a verification: Bitcoin Deepa's KYC credit on CeyPass has run out. No member can start KYC until it is topped up on the app's CeyPass page. (Reported at most hourly.)",
+          { level: 'config', title: 'Out of KYC credit' },
+        );
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Could not alert about KYC credit: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /** Where Didit sends the member when they finish; none without APP_URL */
+  private callbackUrl(returnTo?: string): string | undefined {
+    const appUrl = process.env.APP_URL?.replace(/\/$/, '');
+    if (!appUrl) {
+      if (!this.warnedNoAppUrl) {
+        this.warnedNoAppUrl = true;
+        this.logger.warn(
+          'APP_URL is not set: members are not sent back after verifying',
+        );
+      }
+      return undefined;
+    }
+    const path =
+      returnTo === undefined ? DEFAULT_RETURN_TO : safeReturnTo(returnTo);
+    const url = new URL(`${appUrl}${path === '/' ? DEFAULT_RETURN_TO : path}`);
+    url.searchParams.set('kyc', 'done');
+    return url.toString();
   }
 
   /** The member linked to this CeyPass link, if any */
@@ -141,4 +247,57 @@ export class CeyPassKycService {
       .first<{ id: string } | undefined>('id');
     return row?.id ?? null;
   }
+
+  /** null = nothing to cache (not allowed to read it: not started) */
+  private async read(linkId: string): Promise<CachedKyc | null> {
+    try {
+      const kyc = await this.api.getKyc(linkId);
+      const status = STATUS_MAP[kyc.status];
+      if (!status) {
+        this.logger.warn(
+          `Unknown CeyPass KYC status "${String(kyc.status)}" for ${linkId}: read as NOT_STARTED`,
+        );
+      }
+      return {
+        status: status ?? KycStatus.NOT_STARTED,
+        verifiedAt: kyc.verifiedAt,
+        fullName: kyc.profile?.fullName ?? null,
+      };
+    } catch (error) {
+      // Linked before KYC was asked for: starting it asks for the consent
+      if (error instanceof CeyPassApiError && error.status === 403) return null;
+      throw error;
+    }
+  }
+}
+
+const cacheKey = (linkId: string) => `dca:ceypass-kyc:${linkId}`;
+
+const notStarted = (): MemberKyc => ({
+  status: KycStatus.NOT_STARTED,
+  verified_at: null,
+  rejection_reason: null,
+  full_name: null,
+});
+
+function storedKyc(member: StoredKyc): MemberKyc {
+  const status = (member.kyc_status as KycStatus) || KycStatus.NOT_STARTED;
+  return {
+    status,
+    verified_at: member.kyc_verified_at
+      ? new Date(member.kyc_verified_at)
+      : null,
+    rejection_reason: member.kyc_rejection_reason ?? null,
+    full_name:
+      status === KycStatus.APPROVED ? (member.kyc_full_name ?? null) : null,
+  };
+}
+
+/** CeyPass's 402: the app's KYC credit doesn't cover a new verification */
+export function isOutOfKycCredit(error: unknown): boolean {
+  return (
+    error instanceof CeyPassApiError &&
+    error.status === 402 &&
+    error.code === 'insufficient_credit'
+  );
 }

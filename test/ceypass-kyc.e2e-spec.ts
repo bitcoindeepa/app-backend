@@ -8,6 +8,7 @@ import {
   USER,
 } from './support/test-app';
 import { CeyPayOriginatorService } from '../src/modules/ceypay/ceypay-originator.service';
+import { TelegramLoggerService } from '../src/modules/telegram-logger/telegram-logger.service';
 
 const CEYPASS = 'https://pass.example.test';
 const KEY_ID = 'ak_live_0123456789abcdef';
@@ -62,6 +63,16 @@ describe('KYC through CeyPass (e2e)', () => {
       .knex('user')
       .where('id', USER)
       .update({ ceypass_link_id: LINK, kyc_status: 'NOT_STARTED' });
+  /** The member's inbox kinds, oldest first */
+  const notices = async () =>
+    (
+      await ctx
+        .knex('notification')
+        .where({ user_id: USER })
+        .orderBy('created_at', 'asc')
+        .orderBy('id', 'asc')
+        .select<{ kind: string }[]>('kind')
+    ).map((n) => n.kind);
   /** A webhook signed the way CeyPass signs it */
   const webhook = (body: Record<string, unknown>, secret = WEBHOOK_SECRET) => {
     const raw = JSON.stringify(body);
@@ -90,9 +101,11 @@ describe('KYC through CeyPass (e2e)', () => {
       'CEYPASS_CLIENT_ID',
       'CEYPASS_API_KEY',
       'CEYPASS_WEBHOOK_SECRET',
+      'APP_URL',
     ]) {
       env[key] = process.env[key];
     }
+    delete process.env.APP_URL;
     process.env.CEYPASS_URL = CEYPASS;
     process.env.CEYPASS_CLIENT_ID = 'bd-client';
     process.env.CEYPASS_API_KEY = `${KEY_ID}.${KEY_SECRET}`;
@@ -166,7 +179,8 @@ describe('KYC through CeyPass (e2e)', () => {
       session_id: 'kyc_1',
       url: 'https://verify.test/s',
     });
-    expect((await member())?.kyc_status).toBe('IN_PROGRESS');
+    // Nothing is copied here: CeyPass is read live
+    expect((await member())?.kyc_status).toBe('NOT_STARTED');
     expect(ctx.didit.createVerificationSession).not.toHaveBeenCalled();
 
     // The GET is signed over its path and query, with no body
@@ -180,7 +194,55 @@ describe('KYC through CeyPass (e2e)', () => {
       .update(`v2\n${read.headers['x-timestamp']}\nGET\n${read.path}\n`)
       .digest('hex');
     expect(read.headers['x-signature']).toBe(`v2=${expected}`);
+    // No APP_URL: nowhere to send them back to, so no callback
     expect(JSON.parse(calls[1].raw)).toEqual({ link_id: LINK });
+  });
+
+  it('sends the member back to the app once they finish verifying', async () => {
+    await link();
+    process.env.APP_URL = 'https://app.example.test/';
+    const session = {
+      body: {
+        result: 'resumed',
+        kyc_status: 'PENDING',
+        workflow: 'id_liveness',
+        session: { id: 'kyc_1', url: 'https://verify.test/s' },
+      },
+    };
+    const notStarted = { body: { link_id: LINK, status: 'NOT_STARTED' } };
+    answers['GET /v1/kyc'] = [notStarted, notStarted, notStarted];
+    answers['POST /v1/kyc/session'] = [session, session, session];
+    const sent = () =>
+      JSON.parse(calls.filter((c) => c.method === 'POST').at(-1)!.raw) as {
+        callback_url?: string;
+      };
+
+    // Left out: the verification page
+    await http().post('/user/kyc/initiate').set(auth()).send({}).expect(201);
+    expect(sent()).toEqual({
+      link_id: LINK,
+      callback_url: 'https://app.example.test/verification?kyc=done',
+    });
+
+    // A same-app path, its own query kept
+    await http()
+      .post('/user/kyc/initiate')
+      .set(auth())
+      .send({ returnTo: '/dashboard?tab=wallet' })
+      .expect(201);
+    expect(sent().callback_url).toBe(
+      'https://app.example.test/dashboard?tab=wallet&kyc=done',
+    );
+
+    // Another host is never a way out of the app: the verification page
+    await http()
+      .post('/user/kyc/initiate')
+      .set(auth())
+      .send({ returnTo: '//evil.test/x' })
+      .expect(201);
+    expect(sent().callback_url).toBe(
+      'https://app.example.test/verification?kyc=done',
+    );
   });
 
   it('refuses to start again once verified or in review', async () => {
@@ -206,7 +268,47 @@ describe('KYC through CeyPass (e2e)', () => {
     expect(res.body.code).toBe('ceypass_consent_required');
   });
 
-  it('keeps an approval Didit gave until the member verifies on CeyPass', async () => {
+  it('says verification is paused, and alerts support once, when our KYC credit on CeyPass ran out', async () => {
+    await link();
+    const alert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined);
+    const outOfCredit = {
+      status: 402,
+      body: {
+        error: { code: 'insufficient_credit', message: 'Not enough credit' },
+      },
+    };
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'NOT_STARTED' } },
+    ];
+    answers['POST /v1/kyc/session'] = [outOfCredit, outOfCredit];
+    for (let i = 0; i < 2; i++) {
+      const res = await http()
+        .post('/user/kyc/initiate')
+        .set(auth())
+        .expect(503);
+      expect(res.body.code).toBe('kyc_paused');
+    }
+    const credit = alert.mock.calls.filter(
+      (c) =>
+        (c[2] as { title?: string } | undefined)?.title === 'Out of KYC credit',
+    );
+    expect(credit).toHaveLength(1);
+    expect(credit[0][2]).toMatchObject({ level: 'config' });
+
+    // Any other refusal is still "not available right now"
+    answers['POST /v1/kyc/session'] = [
+      { status: 500, body: { error: { code: 'server_error' } } },
+    ];
+    const other = await http()
+      .post('/user/kyc/initiate')
+      .set(auth())
+      .expect(503);
+    expect(other.body.code).toBe('ceypass_unavailable');
+  });
+
+  it('no longer counts a Didit approval: not in CeyPass means unverified', async () => {
     await link();
     await ctx.knex('user').where('id', USER).update({
       kyc_status: 'APPROVED',
@@ -218,14 +320,21 @@ describe('KYC through CeyPass (e2e)', () => {
       { body: { link_id: LINK, status: 'NOT_STARTED' } },
     ];
     const res = await http().get('/user/kyc/status').set(auth()).expect(200);
-    expect(res.body.status).toBe('APPROVED');
-    expect(await member()).toMatchObject({
-      kyc_status: 'APPROVED',
-      kyc_full_name: 'TEST USER',
+    expect(res.body.status).toBe('NOT_STARTED');
+    // KycVerifiedGuard reads the same (cached) answer
+    await http()
+      .post('/buy/payhere-link')
+      .set(auth())
+      .send({ amount_lkr: 1000 })
+      .expect(403);
+    const me = await http().get('/user/me').set(auth()).expect(200);
+    expect(me.body).toMatchObject({
+      kyc_status: 'NOT_STARTED',
+      kyc_full_name: null,
     });
   });
 
-  it("registers a Didit-approved member with CeyPay from Didit's decision", async () => {
+  it('never registers a member with CeyPay from Didit once CeyPass runs KYC', async () => {
     await link();
     await ctx.knex('user').where('id', USER).update({
       kyc_status: 'APPROVED',
@@ -236,63 +345,122 @@ describe('KYC through CeyPass (e2e)', () => {
       { body: { link_id: LINK, status: 'NOT_STARTED' } },
     ];
     const originator = ctx.app.get(CeyPayOriginatorService);
-    await originator.post(USER);
-    expect(ctx.didit.getDecision).toHaveBeenCalledWith('sess-didit');
-    expect(ctx.ceyPay.upsertUser).toHaveBeenCalledWith(
-      USER,
-      expect.objectContaining({ cddReference: 'sess-didit' }),
+    await expect(originator.post(USER)).rejects.toThrow(
+      'KYC on CeyPass is NOT_STARTED',
     );
+    expect(ctx.didit.getDecision).not.toHaveBeenCalled();
+    expect(ctx.ceyPay.upsertUser).not.toHaveBeenCalled();
   });
 
-  it('reads the status from CeyPass, keeps the ID name, and asks at most every 10 s', async () => {
+  it('reads the status live from CeyPass, copies nothing, and reuses it for 10 s', async () => {
     await link();
+    await ctx.knex('user').where('id', USER).update({ kyc_full_name: null });
     answers['GET /v1/kyc'] = [verified()];
     const res = await http().get('/user/kyc/status').set(auth()).expect(200);
     expect(res.body).toMatchObject({
       status: 'APPROVED',
+      verified_at: '2026-12-01T00:00:00.000Z',
       session_id: null,
       url: null,
     });
+    const me = await http().get('/user/me').set(auth()).expect(200);
+    expect(me.body).toMatchObject({
+      kyc_status: 'APPROVED',
+      kyc_full_name: 'NIMAL PERERA',
+    });
+    // Nothing written here, and never the ID number
     const row = await member();
-    expect(row?.kyc_full_name).toBe('NIMAL PERERA');
-    expect(row?.kyc_verified_at?.toISOString()).toBe(
-      '2026-12-01T00:00:00.000Z',
-    );
-    // The ID number is never stored
+    expect(row).toMatchObject({
+      kyc_status: 'NOT_STARTED',
+      kyc_full_name: null,
+    });
     expect(JSON.stringify(row)).not.toContain('199012345678');
-
-    await http().get('/user/kyc/status').set(auth()).expect(200);
-    expect(calls).toHaveLength(1);
+    // KYC read once (/user/me also reads their name)
+    expect(
+      calls.filter((call) => call.path.startsWith('/v1/kyc')),
+    ).toHaveLength(1);
   });
 
-  it('keeps the last status when CeyPass is down', async () => {
+  it('says so when CeyPass is down, never falling back to the stored status', async () => {
     await link();
     await ctx.knex('user').where('id', USER).update({ kyc_status: 'APPROVED' });
-    answers['GET /v1/kyc'] = [new TypeError('fetch failed')];
-    const res = await http().get('/user/kyc/status').set(auth()).expect(200);
-    expect(res.body.status).toBe('APPROVED');
+    answers['GET /v1/kyc'] = [
+      new TypeError('fetch failed'),
+      new TypeError('fetch failed'),
+      new TypeError('fetch failed'),
+    ];
+    const res = await http().get('/user/kyc/status').set(auth()).expect(503);
+    expect(res.body.code).toBe('ceypass_unavailable');
+    await http()
+      .post('/buy/payhere-link')
+      .set(auth())
+      .send({ amount_lkr: 1000 })
+      .expect(503);
+    // The profile still loads (the app needs it), with no KYC fields
+    const me = await http().get('/user/me').set(auth()).expect(200);
+    expect(me.body.kyc_status).toBeNull();
   });
 
   it('follows kyc.updated: verified, then failed', async () => {
     await link();
-    answers['GET /v1/kyc'] = [
-      verified(),
-      { body: { link_id: LINK, status: 'FAILED', verified_at: null } },
-    ];
+    const failed = {
+      body: { link_id: LINK, status: 'FAILED', verified_at: null },
+    };
+    answers['GET /v1/kyc'] = [verified(), failed, failed];
     const event = {
       id: 'evt_1',
       type: 'kyc.updated',
       link_id: LINK,
       created_at: new Date().toISOString(),
     };
-    await webhook(event).expect(200);
-    expect((await member())?.kyc_status).toBe('APPROVED');
+    const status = async () =>
+      (await http().get('/user/kyc/status').set(auth()).expect(200)).body as {
+        status: string;
+        rejection_reason: string | null;
+      };
+    expect((await status()).status).toBe('APPROVED');
+    // Cached: the next read doesn't ask until the webhook says it changed
+    expect((await status()).status).toBe('APPROVED');
+    expect(calls).toHaveLength(1);
 
-    await webhook({ ...event, id: 'evt_2' }).expect(200);
-    const row = await member();
-    expect(row?.kyc_status).toBe('DECLINED');
-    expect(row?.kyc_full_name).toBeNull();
-    expect(row?.kyc_rejection_reason).toContain('Verification failed');
+    await webhook(event).expect(200);
+    const now = await status();
+    expect(now.status).toBe('DECLINED');
+    expect(now.rejection_reason).toContain('Verification failed');
+    // Still nothing copied
+    expect((await member())?.kyc_status).toBe('NOT_STARTED');
+    // The member is told, once
+    await webhook(event).expect(200);
+    expect(await notices()).toEqual(['KYC_DECLINED']);
+  });
+
+  it('tells the member a fresh result once, and not an old approval', async () => {
+    await link();
+    const event = { id: 'evt_2', type: 'kyc.updated', link_id: LINK };
+    const now = new Date().toISOString();
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'IN_REVIEW', verified_at: null } },
+      verified({ verified_at: now }),
+      verified({ verified_at: now }),
+    ];
+    await webhook(event).expect(200);
+    await webhook(event).expect(200);
+    await webhook(event).expect(200);
+    expect(await notices()).toEqual(['KYC_IN_REVIEW', 'KYC_APPROVED']);
+
+    // Verified weeks ago: an event about something else tells them nothing
+    await ctx.knex('notification').delete();
+    answers['GET /v1/kyc'] = [verified()];
+    await webhook(event).expect(200);
+    expect(await notices()).toEqual([]);
+  });
+
+  it('answers 503 so CeyPass retries when the KYC read after kyc.updated fails', async () => {
+    await link();
+    answers['GET /v1/kyc'] = [{ status: 500, body: { error: 'down' } }];
+    await webhook({ id: 'evt_3', type: 'kyc.updated', link_id: LINK }).expect(
+      503,
+    );
   });
 
   it('refuses a webhook it cannot verify, and ignores what it does not handle', async () => {
@@ -309,50 +477,12 @@ describe('KYC through CeyPass (e2e)', () => {
     await webhook({ ...event, link_id: 'lnk_unknown_member' }).expect(200);
     expect(calls).toHaveLength(0);
 
-    // CeyPass down: 503 so it sends the event again
-    answers['GET /v1/kyc'] = [new TypeError('fetch failed')];
-    await webhook(event).expect(503);
-  });
-
-  it('keeps Didit in charge until CeyPass has a status: a review goes on, an expiry applies', async () => {
-    await link();
-    await ctx.knex('user').where('id', USER).update({
-      kyc_status: 'IN_REVIEW',
-      kyc_provider: 'didit',
-      kyc_session_id: 'sess-didit',
-    });
-    // CeyPass knows nothing yet: the Didit review stays
-    answers['GET /v1/kyc'] = [
-      { body: { link_id: LINK, status: 'NOT_STARTED' } },
-    ];
-    await http().get('/user/kyc/status').set(auth()).expect(200);
-    expect((await member())?.kyc_status).toBe('IN_REVIEW');
-
-    // Didit's reviewer approves: applied
-    const approved = diditWebhook({
-      session_id: 'sess-didit',
-      status: 'Approved',
-      webhook_type: 'status.updated',
-    });
-    await http()
-      .post('/didit/webhook')
-      .set(approved.headers)
-      .send(approved.raw)
-      .expect(201);
-    expect((await member())?.kyc_status).toBe('APPROVED');
-
-    // Later the ID expires on Didit: applied too, not kept approved
-    const expired = diditWebhook({
-      session_id: 'sess-didit',
-      status: 'Kyc Expired',
-      webhook_type: 'status.updated',
-    });
-    await http()
-      .post('/didit/webhook')
-      .set(expired.headers)
-      .send(expired.raw)
-      .expect(201);
-    expect((await member())?.kyc_status).not.toBe('APPROVED');
+    // kyc.updated reads it again, once
+    answers['GET /v1/kyc'] = [verified()];
+    await webhook(event).expect(200);
+    expect(calls.map((c) => `${c.method} ${c.path.split('?')[0]}`)).toEqual([
+      'GET /v1/kyc',
+    ]);
   });
 
   it('ignores a late Didit result once CeyPass runs their KYC', async () => {

@@ -69,6 +69,9 @@ export class KnexService implements OnModuleInit, OnModuleDestroy {
 
     // Log when connections open or close for debugging
     this.knex.on('query-error', (error: Error, query: { sql: string }) => {
+      // The app's logger writes to the log table: logging a failed log insert
+      // would fail the same way, forever (DatabaseLoggerService reports it)
+      if (query.sql.startsWith(`insert into "log" `)) return;
       this.logger.error(`Query error: ${errorMessage(error)}`, {
         error,
         query: query.sql,

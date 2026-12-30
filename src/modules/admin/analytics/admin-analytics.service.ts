@@ -1,18 +1,28 @@
 import { toApiNumber } from '../../../common/money';
 import { Injectable } from '@nestjs/common';
 import { KnexService } from '../../knex/knex.service';
+import type { AnalyticsRange } from './dto/analytics-query.dto';
 
 /** Days are bucketed in Sri Lanka time. */
 const TZ = 'Asia/Colombo';
 
 export interface AnalyticsSummary {
-  users: { total: number; kycApproved: number; newLast30Days: number };
+  users: {
+    total: number;
+    /** Stored (pre-CeyPass) KYC status: no longer updated. Use ceypassConnected */
+    kycApproved: number;
+    /** Linked to CeyPass and fine (not needs_reconnect / on_hold) */
+    ceypassConnected: number;
+    newLast30Days: number;
+  };
   subscriptions: { active: number; total: number };
   payments: {
     successful: number;
     grossLkr: number;
     netLkr: number;
     bitcoindeepaFeesLkr: number;
+    /** Platform fees of payments made in the last 30 days */
+    bitcoindeepaFeesLkrLast30Days: number;
     satoshis: number;
     grossLkrLast30Days: number;
   };
@@ -27,6 +37,8 @@ export interface AnalyticsSummary {
     paidOutLkrLast30Days: number;
     grossLkr: number;
     feesLkr: number;
+    /** Fees of sales completed in the last 30 days */
+    feesLkrLast30Days: number;
     /** Sats collected by completed sales */
     satoshis: number;
     /** Collecting, sats collected, payout pending, refunding */
@@ -49,8 +61,13 @@ export interface DailyPoint {
 }
 
 export interface AnalyticsBreakdowns {
-  /** Every member, per KYC status */
+  /** Every member, per stored (pre-CeyPass) KYC status: no longer updated */
   kyc: { status: string; count: number }[];
+  /**
+   * Every member, per CeyPass status (connected, not_connected,
+   * needs_reconnect, on_hold: as on the members list)
+   */
+  ceypass: { status: string; count: number }[];
   /** Active subscriptions, per package */
   activePlans: {
     packageId: string | null;
@@ -92,6 +109,7 @@ export class AdminAnalyticsService {
       select
         (select count(*) from "user" where retired_at is null) as users_total,
         (select count(*) from "user" where retired_at is null and kyc_status = 'APPROVED') as users_kyc_approved,
+        (select count(*) from "user" where retired_at is null and ceypass_link_id is not null and ceypass_state is null) as users_ceypass_connected,
         (select count(*) from "user" where retired_at is null and created_at >= now() - interval '30 days') as users_new_30d,
         (select count(*) from subscription where is_active) as subs_active,
         (select count(*) from subscription) as subs_total,
@@ -104,6 +122,7 @@ export class AdminAnalyticsService {
           coalesce(sum(amount_lkr) filter (where status = 'COMPLETED' and completed_at >= now() - interval '30 days'), 0) as sells_paid_out_30d,
           coalesce(sum(gross_lkr) filter (where status = 'COMPLETED'), 0) as sells_gross,
           coalesce(sum(fee_lkr) filter (where status = 'COMPLETED'), 0) as sells_fees,
+          coalesce(sum(fee_lkr) filter (where status = 'COMPLETED' and completed_at >= now() - interval '30 days'), 0) as sells_fees_30d,
           coalesce(sum(sats) filter (where status = 'COMPLETED'), 0) as sells_sats,
           count(*) filter (where status in ('COLLECTING', 'SATS_COLLECTED', 'PAYOUT_PENDING', 'REFUNDING')) as sells_in_flight,
           count(*) filter (where status = 'NEEDS_REVIEW') as sells_needs_review
@@ -114,6 +133,7 @@ export class AdminAnalyticsService {
           coalesce(sum(gross_amount) filter (where settled), 0) as gross,
           coalesce(sum(net_amount) filter (where settled), 0) as net,
           coalesce(sum(bitcoindeepa_fee_amount) filter (where settled), 0) as bitcoindeepa_fees,
+          coalesce(sum(bitcoindeepa_fee_amount) filter (where settled and created_at >= now() - interval '30 days'), 0) as bitcoindeepa_fees_30d,
           coalesce(sum(satoshis_purchased) filter (where settled), 0) as satoshis,
           coalesce(sum(gross_amount) filter (where settled and created_at >= now() - interval '30 days'), 0) as gross_30d,
           count(*) filter (where not settled and refunded_at is null) as unsettled,
@@ -129,6 +149,7 @@ export class AdminAnalyticsService {
       users: {
         total: num(r.users_total),
         kycApproved: num(r.users_kyc_approved),
+        ceypassConnected: num(r.users_ceypass_connected),
         newLast30Days: num(r.users_new_30d),
       },
       subscriptions: {
@@ -140,6 +161,7 @@ export class AdminAnalyticsService {
         grossLkr: amount(r.gross),
         netLkr: amount(r.net),
         bitcoindeepaFeesLkr: amount(r.bitcoindeepa_fees),
+        bitcoindeepaFeesLkrLast30Days: amount(r.bitcoindeepa_fees_30d),
         satoshis: amount(r.satoshis),
         grossLkrLast30Days: amount(r.gross_30d),
       },
@@ -154,11 +176,32 @@ export class AdminAnalyticsService {
         paidOutLkrLast30Days: amount(r.sells_paid_out_30d),
         grossLkr: amount(r.sells_gross),
         feesLkr: amount(r.sells_fees),
+        feesLkrLast30Days: amount(r.sells_fees_30d),
         satoshis: amount(r.sells_sats),
         inFlight: num(r.sells_in_flight),
         needsReview: num(r.sells_needs_review),
       },
     };
+  }
+
+  /**
+   * A range in days. 'all' runs from the day (Sri Lanka time) of the first
+   * member, payment or sale to today, so the daily series starts with the
+   * first activity; 1 when there is none yet.
+   */
+  async rangeDays(range: AnalyticsRange): Promise<number> {
+    if (range !== 'all') return range;
+    const { rows } = await this.knex.raw<{ rows: { days: string | null }[] }>(
+      `
+      select greatest(1, (now() at time zone :tz)::date - (least(
+        (select min(created_at) from "user"),
+        (select min(created_at) from "transaction"),
+        (select min(completed_at) from sell_order)
+      ) at time zone :tz)::date + 1) as days
+      `,
+      { tz: TZ },
+    );
+    return num(rows[0]?.days ?? 1);
   }
 
   /** One row per day (zero-filled) for the last `days` days, today included. */
@@ -242,10 +285,21 @@ export class AdminAnalyticsService {
    */
   async breakdowns(days: number): Promise<AnalyticsBreakdowns> {
     const knex = this.knex;
-    const [kyc, plans, sells] = await Promise.all([
+    const [kyc, ceypass, plans, sells] = await Promise.all([
       knex('user')
         .whereNull('retired_at')
         .select(knex.raw("coalesce(kyc_status::text, 'NOT_STARTED') as status"))
+        .count('* as count')
+        .groupByRaw('1') as unknown as Promise<
+        { status: string; count: string }[]
+      >,
+      knex('user')
+        .whereNull('retired_at')
+        .select(
+          knex.raw(
+            `coalesce(ceypass_state::text, case when ceypass_link_id is null then 'not_connected' else 'connected' end) as status`,
+          ),
+        )
         .count('* as count')
         .groupByRaw('1') as unknown as Promise<
         { status: string; count: string }[]
@@ -283,6 +337,10 @@ export class AdminAnalyticsService {
 
     return {
       kyc: kyc.map((r) => ({
+        status: r.status,
+        count: num(r.count),
+      })),
+      ceypass: ceypass.map((r) => ({
         status: r.status,
         count: num(r.count),
       })),

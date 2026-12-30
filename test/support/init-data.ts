@@ -2,10 +2,14 @@ import { createHmac } from 'crypto';
 import { USER } from './test-app';
 
 /** Mini App initData signed the way Telegram does */
-export function signedInitData(userId = USER): string {
-  const fields = {
+export function signedInitData(
+  userId = USER,
+  extra: Record<string, string> = {},
+): string {
+  const fields: Record<string, string> = {
     auth_date: String(Math.floor(Date.now() / 1000) - 5),
     user: JSON.stringify({ id: Number(userId), first_name: 'Mini' }),
+    ...extra,
   };
   const dcs = Object.entries(fields)
     .map(([k, v]) => `${k}=${v}`)

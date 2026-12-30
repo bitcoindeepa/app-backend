@@ -1,4 +1,4 @@
-import { isAccountId } from '../user/member-id';
+import { accountIdOf, isAccountId } from '../user/member-id';
 import {
   BadRequestException,
   Injectable,
@@ -27,6 +27,14 @@ import {
 } from '../bitcoin-price/bitcoin-price.service';
 import { RedisService } from '../redis/redis.service';
 import { CacheKeys } from '../redis/utils/cache-keys.util';
+import { MemberWalletService } from '../member-wallet/member-wallet.service';
+import {
+  botUserOf,
+  walletLabel,
+  type MemberWallet,
+  type MemberWalletKind,
+  type SelectedWallet,
+} from '../member-wallet/member-wallet';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
   BitcoinDeepaService,
@@ -76,6 +84,8 @@ export interface Transaction {
   payhere_sub_id: string | null;
   kind?: PurchaseKind;
   user_id?: string | null;
+  /** The wallet its sats go to (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   /** One-time buys: the checkout order this payment paid */
   payhere_order_id?: string | null;
   /** Set = settlement skips it until a human releases it */
@@ -233,6 +243,8 @@ type Activation =
 interface BuyOrderRow {
   order_id: string;
   user_id: string;
+  /** The wallet it pays into (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   package_id: string | null;
   kind: PurchaseKind;
   amount: string | null;
@@ -274,6 +286,7 @@ export class TransactionService {
     private readonly telegramLoggerService: TelegramLoggerService,
     private readonly bitcoinDeepaService: BitcoinDeepaService,
     private readonly payHereService: PayHereService,
+    private readonly memberWallets: MemberWalletService,
   ) {}
 
   /**
@@ -356,12 +369,13 @@ export class TransactionService {
   private lastDepositResetAt = 0;
 
   /**
-   * True when the request carries the bot's callback secret, or no secret is
-   * configured (the bot can't send one yet). Constant-time compare.
+   * True when the request carries the bot's callback secret. With none
+   * configured: refused in production (anyone could call it), allowed
+   * elsewhere for local setups. Constant-time compare.
    */
   static isBotCallbackAuthorized(header: string | undefined): boolean {
     const secret = process.env.BITCOINDEEPA_CALLBACK_SECRET;
-    if (!secret) return true;
+    if (!secret) return process.env.NODE_ENV !== 'production';
     if (!header) return false;
     const digest = (v: string) => createHash('sha256').update(v).digest();
     return timingSafeEqual(digest(header), digest(secret));
@@ -889,6 +903,7 @@ export class TransactionService {
 
     const trx = await this.knexService.knex.transaction();
     try {
+      await this.lockOwner(trx, order_id, subscription_id);
       let link: PaymentLink;
       let subscription: Subscription | null = null;
       let order: BuyOrderRow | null = null;
@@ -968,6 +983,8 @@ export class TransactionService {
             gross_amount: grossAmount,
             bitcoinData,
             user_id: userId,
+            // The wallet of the plan or checkout it paid
+            wallet_id: (order ?? subscription)?.wallet_id ?? null,
             link,
             alerts,
           });
@@ -1184,6 +1201,7 @@ export class TransactionService {
       gross_amount: number | string;
       bitcoinData: BitcoinData | null;
       user_id: string;
+      wallet_id: string | null;
       link: PaymentLink;
       alerts: string[];
     },
@@ -1204,6 +1222,7 @@ export class TransactionService {
         payhere_pay_id: payment_id,
         ...link,
         user_id: p.user_id,
+        wallet_id: p.wallet_id,
         status,
         retry_count: 0,
         gross_amount: p.gross_amount,
@@ -1364,6 +1383,8 @@ export class TransactionService {
       payhere_sub_id: subscription_id,
       payhere_order_id: order_id,
       user_id,
+      // The plan pays into the wallet its checkout was for, for good
+      wallet_id: order.wallet_id ?? null,
       package_id,
       // Always created inactive. activateIfFirstSuccess (run for SUCCESS)
       // activates it, unless the user already has another active plan - e.g.
@@ -1376,6 +1397,33 @@ export class TransactionService {
       `Created subscription ${subscription_id} for user ${user_id}, package ${package_id} (first status: ${status})`,
     );
     return { subscription, created: true };
+  }
+
+  /**
+   * Holds off a switchover joining this payment's member into another one
+   * (it locks the member, then moves these records) until this commits; or
+   * waits for it, so the records read next name the member who was kept.
+   * Always the member first: the two can't deadlock. NO KEY UPDATE, as
+   * activateIfFirstSuccess: no waiting on inserts' FK share locks.
+   */
+  private async lockOwner(
+    trx: Knex.Transaction,
+    order_id: string,
+    subscription_id: string | undefined,
+  ): Promise<void> {
+    type Owner = { user_id: string | null } | undefined;
+    const owner =
+      (subscription_id
+        ? await trx('subscription')
+            .where('payhere_sub_id', subscription_id)
+            .first<Owner>('user_id')
+        : undefined) ??
+      (await trx('buy_order')
+        .where('order_id', order_id)
+        .first<Owner>('user_id'));
+    if (owner?.user_id) {
+      await trx('user').where('id', owner.user_id).forNoKeyUpdate().first('id');
+    }
   }
 
   private async assertOrderIdUnused(
@@ -1776,19 +1824,60 @@ export class TransactionService {
    * so a buy shows the moment the member is back from PayHere instead of when
    * its webhook lands. Opt-in: builds that predate the item type would read
    * it as a purchase.
+   *
+   * `wallet`: the request's (member-wallet.ts): only what was paid into or
+   * sold from it (records without a wallet are the member's primary
+   * wallet's); null = none yet (an empty history); undefined = the whole
+   * member, as before.
    */
   async getTransactionsByUserIdPaginated(
     user_id: string,
     page: number,
     limit: number,
     includePending = false,
+    wallet?: SelectedWallet | null,
   ): Promise<PaginatedTransactions> {
+    if (wallet === null) {
+      return {
+        transactions: [],
+        total_count: 0,
+        total_pages: 0,
+        current_page: page,
+        has_more: false,
+      };
+    }
     const result = await this.redisService.getOrSet(
-      CacheKeys.transaction.list(user_id, page, limit, includePending),
+      CacheKeys.transaction.list(
+        user_id,
+        page,
+        limit,
+        includePending,
+        wallet?.id,
+      ),
       120,
-      () => this.loadTransactionsPage(user_id, page, limit, includePending),
+      async () =>
+        this.loadTransactionsPage(
+          user_id,
+          page,
+          limit,
+          includePending,
+          await this.walletScope(user_id, wallet),
+        ),
     );
     return result!;
+  }
+
+  /**
+   * Narrows a query to one wallet's records: its own, and (for the member's
+   * primary wallet) the ones without a wallet, written before wallets
+   */
+  private async walletScope(
+    user_id: string,
+    wallet: SelectedWallet | undefined,
+  ): Promise<WalletScope | undefined> {
+    if (!wallet) return undefined;
+    const primaryId = await this.memberWallets.primaryWalletIdFor(user_id);
+    return { id: wallet.id, withUnassigned: primaryId === wallet.id };
   }
 
   private async loadTransactionsPage(
@@ -1796,6 +1885,7 @@ export class TransactionService {
     page: number,
     limit: number,
     includePending: boolean,
+    scope?: WalletScope,
   ): Promise<PaginatedTransactions> {
     const knex = this.knexService.knex;
     // Purchases and sales as one list, so a page is cut across both
@@ -1803,6 +1893,7 @@ export class TransactionService {
       const sources = knex('transaction')
         .select(knex.raw("'BUY' as type"), 'payhere_pay_id as id', 'created_at')
         .where('user_id', user_id)
+        .where((w) => inWallet(w, 'wallet_id', scope))
         .unionAll(
           knex('sell_order')
             .select(
@@ -1811,6 +1902,7 @@ export class TransactionService {
               'created_at',
             )
             .where('user_id', user_id)
+            .where((w) => inWallet(w, 'wallet_id', scope))
             .whereNotIn('status', NOT_IN_HISTORY_SELL_STATUSES),
         );
       if (includePending) {
@@ -1824,6 +1916,7 @@ export class TransactionService {
               'o.created_at',
             )
             .where('o.user_id', user_id)
+            .where((w) => inWallet(w, 'o.wallet_id', scope))
             .where('o.kind', 'ONE_TIME')
             .where('o.expires_at', '>', knex.raw('now()'))
             .whereNotExists((q) => {
@@ -2009,10 +2102,13 @@ export class TransactionService {
     },
   >(
     rows: T[],
+    /** Whose history it is: the other side may be another of their wallets */
+    userId?: string,
   ): Promise<
     (T & {
       counterparty_username: string | null;
       counterparty_avatar_seed: string | null;
+      counterparty_wallet: { kind: MemberWalletKind; label: string } | null;
     })[]
   > {
     // The other side: their account ID when the bot gives one (a wallet
@@ -2069,6 +2165,17 @@ export class TransactionService {
               'username',
               'avatar_seed',
             );
+    // Also one closed since: it was theirs when the sats moved
+    const own = new Map<string, MemberWallet>();
+    if (userId && rows.length > 0) {
+      const wallets = await this.knexService
+        .knex<MemberWallet>('member_wallet')
+        .where('user_id', userId);
+      for (const w of wallets) {
+        own.set(accountIdOf(botUserOf(w)), w);
+        if (w.telegram_id) own.set(String(w.telegram_id), w);
+      }
+    }
     const byAccount = new Map<string, Member>();
     const byTelegram = new Map<string, Member>();
     for (const m of members) {
@@ -2082,8 +2189,14 @@ export class TransactionService {
       const m =
         (account ? byAccount.get(account) : undefined) ??
         (telegram ? byTelegram.get(telegram) : undefined);
+      const wallet =
+        (account ? own.get(account) : undefined) ??
+        (telegram ? own.get(telegram) : undefined);
       return {
         ...row,
+        counterparty_wallet: wallet
+          ? { kind: wallet.kind, label: walletLabel(wallet) }
+          : null,
         counterparty_username: m?.username ?? null,
         counterparty_avatar_seed: m?.avatar_seed ?? null,
       };
@@ -2128,22 +2241,35 @@ export class TransactionService {
     }));
   }
 
+  /**
+   * The latest charge of the member's active plan. `wallet`: the request's:
+   * null when the plan pays into another wallet (or there is none yet);
+   * undefined = the member's plan, as before.
+   */
   async getLatestTransactionForUser(
     user_id: string,
+    wallet?: SelectedWallet | null,
   ): Promise<Record<string, unknown> | null> {
+    if (wallet === null) return null;
     return this.redisService.getOrSet(
-      CacheKeys.transaction.latest(user_id),
+      CacheKeys.transaction.latest(user_id, wallet?.id),
       60,
-      () => this.loadLatestTransaction(user_id),
+      async () =>
+        this.loadLatestTransaction(
+          user_id,
+          await this.walletScope(user_id, wallet),
+        ),
     );
   }
 
   private async loadLatestTransaction(
     user_id: string,
+    scope?: WalletScope,
   ): Promise<Record<string, unknown> | null> {
     const activeSubscription: Subscription | undefined = await this.knexService
       .knex<Subscription>('subscription')
       .where('user_id', user_id)
+      .where((w) => inWallet(w, 'wallet_id', scope))
       .where('is_active', true)
       .orderBy('created_at', 'desc')
       .first();
@@ -2181,11 +2307,23 @@ export class TransactionService {
     };
   }
 
-  async getDCASummaryForUser(user_id: string): Promise<DcaSummary> {
-    const key = CacheKeys.transaction.dcaSummary(user_id);
+  /**
+   * `wallet`: the request's (member-wallet.ts). Its bot balance and the
+   * purchases paid into it (records without a wallet are the member's
+   * primary wallet's); null = none yet (nothing bought, no balance read);
+   * undefined = the whole member, as before.
+   */
+  async getDCASummaryForUser(
+    user_id: string,
+    wallet?: SelectedWallet | null,
+  ): Promise<DcaSummary> {
+    const key = CacheKeys.transaction.dcaSummary(
+      user_id,
+      wallet === null ? 'none' : wallet?.botUserId,
+    );
     const cached = await this.redisService.get<DcaSummary>(key);
     if (cached) return cached;
-    const summary = await this.computeDcaSummary(user_id);
+    const summary = await this.computeDcaSummary(user_id, wallet);
     // Short on purpose: the wallet balance and savings pots change in the bot
     // (deposits, pot moves) without telling us, so a refresh should show them
     // within seconds. This only absorbs bursts of requests (one bot call per
@@ -2196,13 +2334,28 @@ export class TransactionService {
     return summary;
   }
 
-  private async computeDcaSummary(user_id: string): Promise<DcaSummary> {
+  private async computeDcaSummary(
+    user_id: string,
+    wallet?: SelectedWallet | null,
+  ): Promise<DcaSummary> {
+    const primaryId =
+      wallet && (await this.memberWallets.primaryWalletIdFor(user_id));
     // Subscription charges and one-time buys alike
-    const transactions: Transaction[] = await this.knexService
-      .knex<Transaction>('transaction')
-      .where('user_id', user_id)
-      .whereNotNull('satoshis_purchased')
-      .where('status', 'SUCCESS');
+    let transactions: Transaction[] = [];
+    if (wallet !== null) {
+      const query = this.knexService
+        .knex<Transaction>('transaction')
+        .where('user_id', user_id)
+        .whereNotNull('satoshis_purchased')
+        .where('status', 'SUCCESS');
+      transactions = await (wallet
+        ? query.where((w) => {
+            void w.where('wallet_id', wallet.id);
+            // Records without a wallet are the primary wallet's
+            if (primaryId === wallet.id) void w.orWhereNull('wallet_id');
+          })
+        : query);
+    }
 
     let totalSatoshis = toMoney(0);
     // "Invested" excludes fees so Current Value vs Invested shows market
@@ -2234,7 +2387,9 @@ export class TransactionService {
         ? totalBtcCost.div(totalSatoshis.div(SATOSHIS_PER_BTC))
         : toMoney(0);
 
-    const market = await this.fetchBalanceAndMarket(user_id);
+    const market = await this.fetchBalanceAndMarket(
+      wallet === null ? null : (wallet?.botUserId ?? user_id),
+    );
 
     return {
       dca: {
@@ -2262,7 +2417,8 @@ export class TransactionService {
 
   /** Wallet balance (BitcoinDeepa) + BTC price and 24h change. Never throws. */
   private async fetchBalanceAndMarket(
-    user_id: string,
+    /** How the bot names the wallet; null: none yet (no balance) */
+    user_id: string | null,
   ): Promise<Omit<DcaSummary, 'dca' | 'currency'>> {
     let total_balance = 0;
     let botLkr = '0.00';
@@ -2270,7 +2426,7 @@ export class TransactionService {
     let spendable_balance = 0;
     let pot_balance = 0;
     let pots: UserBalancePot[] = [];
-    if (this.bitcoinDeepaService.isConfigured()) {
+    if (user_id !== null && this.bitcoinDeepaService.isConfigured()) {
       const balance = await this.bitcoinDeepaService.getUserBalance(user_id);
       if (balance.success) {
         total_balance = balance.balance ?? 0;
@@ -2320,12 +2476,36 @@ export class TransactionService {
   /** Clear every per-user cache that a payment can change. Never throws. */
   async invalidateUserCaches(user_id: string): Promise<void> {
     await this.redisService.del(CacheKeys.transaction.latest(user_id));
+    await this.redisService.delByPattern(
+      CacheKeys.transaction.latestWallets(user_id),
+    );
     await this.redisService.del(CacheKeys.transaction.dcaSummary(user_id));
+    await this.redisService.delByPattern(
+      CacheKeys.transaction.dcaSummaryWallets(user_id),
+    );
     await this.redisService.del(CacheKeys.user.subscription(user_id));
     await this.redisService.delByPattern(
       CacheKeys.patterns.userTransactionLists(user_id),
     );
   }
+}
+
+/** One wallet's records (TransactionService.walletScope) */
+interface WalletScope {
+  id: string;
+  /** Records without a wallet count too: this is the primary wallet */
+  withUnassigned: boolean;
+}
+
+/** `column` is the scope's wallet (no scope: every record, as before) */
+function inWallet(
+  q: Knex.QueryBuilder,
+  column: string,
+  scope: WalletScope | undefined,
+): void {
+  if (!scope) return;
+  void q.where(column, scope.id);
+  if (scope.withUnassigned) void q.orWhereNull(column);
 }
 
 /** How long a member's dca-summary (wallet balance included) is cached */

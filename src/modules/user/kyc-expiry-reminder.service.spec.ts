@@ -3,7 +3,9 @@ import {
   expiryReminderMessage,
 } from './kyc-expiry-reminder.service';
 
-function setup(opts: { claimed?: boolean; delivered?: boolean[] } = {}) {
+function setup(
+  opts: { claimed?: boolean; delivered?: boolean[]; ceypass?: boolean } = {},
+) {
   const redis = {
     setIfAbsent: jest.fn().mockResolvedValue(opts.claimed ?? true),
   };
@@ -15,6 +17,7 @@ function setup(opts: { claimed?: boolean; delivered?: boolean[] } = {}) {
     {} as never,
     redis as never,
     telegramLogger as never,
+    { isEnabled: () => opts.ceypass ?? false } as never,
   );
   const findDue = jest.spyOn(service, 'findDue').mockResolvedValue([
     { id: 'u1', expires_on: '2027-01-12', days_left: 30 },
@@ -52,6 +55,13 @@ describe('KycExpiryReminderService', () => {
   it('runs once a day across instances', async () => {
     const { service, findDue } = setup({ claimed: false });
     await service.run();
+    expect(findDue).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing while CeyPass runs KYC (the stored Didit result is stale)', async () => {
+    const { service, redis, findDue } = setup({ ceypass: true });
+    await service.run();
+    expect(redis.setIfAbsent).not.toHaveBeenCalled();
     expect(findDue).not.toHaveBeenCalled();
   });
 

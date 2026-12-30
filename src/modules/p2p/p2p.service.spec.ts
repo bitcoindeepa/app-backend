@@ -6,6 +6,7 @@ import type { P2pBotClient } from './p2p-bot.client';
 import type { RedisService } from '../redis/redis.service';
 import type { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import type { UserService } from '../user/user.service';
+import type { MemberWalletService } from '../member-wallet/member-wallet.service';
 import type { BitcoinPriceService } from '../bitcoin-price/bitcoin-price.service';
 
 /** Login only: the fresh Telegram credential for /api/v1/init */
@@ -37,12 +38,15 @@ describe('P2pService', () => {
     findTelegramMember: jest.fn().mockResolvedValue(undefined),
   };
   const prices = { getLoggedRateAt: jest.fn() };
+  // Every app wallet in these tests is a web wallet we have a row for
+  const memberWallets = { isWebWallet: jest.fn().mockResolvedValue(true) };
   const service = new P2pService(
     bot as unknown as P2pBotClient,
     redis as unknown as RedisService,
     telegramLogger as unknown as TelegramLoggerService,
     users as unknown as UserService,
     prices as unknown as BitcoinPriceService,
+    memberWallets as unknown as MemberWalletService,
   );
   const send = (extra = {}) =>
     service.send('42', {

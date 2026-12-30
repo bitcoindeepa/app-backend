@@ -1,6 +1,7 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, forwardRef } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import * as dayjs from 'dayjs';
+import { CeyPassKycService } from '../ceypass/ceypass-kyc.service';
 import { KnexService } from '../knex/knex.service';
 import { RedisService } from '../redis/redis.service';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
@@ -46,7 +47,8 @@ export function expiryReminderMessage(
  * expires within KYC_EXPIRY_REMINDER_DAYS, once per document (Didit only
  * tells us after it has expired, as "Kyc Expired"). One instance per day
  * (Redis claim). A failed DM (member blocked the bot) is tried again the
- * next day, until the document expires.
+ * next day, until the document expires. Only while CeyPass is off: once it
+ * runs KYC, the stored Didit approval and its expiry date no longer count.
  */
 @Injectable()
 export class KycExpiryReminderService {
@@ -56,10 +58,13 @@ export class KycExpiryReminderService {
     private readonly knexService: KnexService,
     private readonly redis: RedisService,
     private readonly telegramLogger: TelegramLoggerService,
+    @Inject(forwardRef(() => CeyPassKycService))
+    private readonly ceypassKyc: CeyPassKycService,
   ) {}
 
   @Cron('17 10 * * *', { timeZone: TIME_ZONE })
   async run(): Promise<void> {
+    if (this.ceypassKyc.isEnabled()) return;
     const day = dayjs().format('YYYY-MM-DD');
     if (
       !(await this.redis.setIfAbsent(

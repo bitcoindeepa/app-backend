@@ -2,12 +2,25 @@ import { safeReturnTo } from './login-redirect';
 import { trustProxySetting } from '../../app.setup';
 
 describe('safeReturnTo', () => {
-  it.each(['/', '/wallet', '/wallet?tab=send#x', '/a/b'])(
-    'keeps %s',
-    (path) => {
-      expect(safeReturnTo(path)).toBe(path);
-    },
-  );
+  it.each([
+    '/',
+    '/wallet',
+    '/wallet?tab=send#x',
+    '/a/b',
+    '/wallet?q=a%20b',
+    '/wallet?new_members=1',
+  ])('keeps %s', (path) => {
+    expect(safeReturnTo(path)).toBe(path);
+  });
+
+  it.each([
+    ['/wallet?new_member=1', '/wallet'],
+    ['/wallet?tab=send&new_member=1#x', '/wallet?tab=send#x'],
+    ['/wallet?new_member=1&new_member=2', '/wallet'],
+    ['/.//evil.example?new_member=1', '/'],
+  ])('drops the new-member marker: %s', (path, clean) => {
+    expect(safeReturnTo(path)).toBe(clean);
+  });
 
   it.each([
     '//evil.example',

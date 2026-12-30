@@ -78,24 +78,21 @@ export class BankAccountController {
     return this.bankAccounts.createCeyPassSession(user.id, body.returnTo);
   }
 
-  /** Accounts CeyPass verified for the member (for another app) that they can use here */
-  @Get('ceypass-options')
-  @UseGuards(SellEnabledGuard)
-  ceypassOptions(@CurrentUser() user: JwtPayload) {
-    return this.bankAccounts.ceypassOptions(user.id);
-  }
-
-  /** Use one of them: verified here at once (registered with CeyPay) */
+  /**
+   * Choose where payouts go (a member linked to CeyPass): one of their
+   * verified CeyPass accounts from `GET /bank-accounts`, registered with
+   * CeyPay the first time.
+   */
   @Post('ceypass/:ceypassId')
   @UseGuards(SellEnabledGuard, KycVerifiedGuard, PasskeyUnlockedGuard)
-  useCeyPassAccount(
+  chooseCeyPassAccount(
     @CurrentUser() user: JwtPayload,
     @Param('ceypassId') ceypassId: string,
   ) {
     return this.telegramLogger.trackAction(
-      '🏦 Bank account from CeyPass',
+      '🏦 Payout account chosen',
       user,
-      () => this.bankAccounts.useCeyPassAccount(user.id, ceypassId),
+      () => this.bankAccounts.chooseCeyPassAccount(user.id, ceypassId),
     );
   }
 

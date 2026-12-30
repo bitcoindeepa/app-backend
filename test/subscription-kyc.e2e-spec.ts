@@ -181,19 +181,11 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
         .send({ package_id: PACKAGE_WEEKLY })
         .expect(403);
 
-      ctx.didit.createVerificationSession.mockResolvedValue({
-        session_id: 'sess-1',
-        url: 'https://verify.test/s',
-        status: 'Not Started',
-      });
-      const init = await http()
-        .post('/user/kyc/initiate')
-        .set(auth(OTHER_USER))
-        .expect(201);
-      expect(init.body).toEqual({
-        session_id: 'sess-1',
-        url: 'https://verify.test/s',
-      });
+      // A session started before Didit's start was switched off
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'IN_PROGRESS', kyc_session_id: 'sess-1' });
 
       // unsigned webhook is refused
       await http()
@@ -271,73 +263,14 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
         .expect(401);
     });
 
-    it('resumes an open Didit session instead of creating a new one', async () => {
-      await ctx
-        .knex('user')
-        .where({ id: OTHER_USER })
-        .update({ kyc_status: 'IN_PROGRESS', kyc_session_id: 'sess-open' });
-      ctx.didit.getSession.mockResolvedValue({
-        status: 'In Progress',
-        url: 'https://verify.test/open',
-      });
+    it('no longer starts a Didit verification: it runs on CeyPass', async () => {
       const res = await http()
         .post('/user/kyc/initiate')
         .set(auth(OTHER_USER))
-        .expect(201);
-      expect(res.body).toEqual({
-        session_id: 'sess-open',
-        url: 'https://verify.test/open',
-      });
+        .expect(410);
+      expect(res.body.code).toBe('kyc_moved_to_ceypass');
       expect(ctx.didit.createVerificationSession).not.toHaveBeenCalled();
-    });
-
-    it.each([
-      ['Approved', 'APPROVED'],
-      ['In Review', 'IN_REVIEW'],
-    ])(
-      'restarting KYC records a missed "%s" result instead of replacing the session',
-      async (diditStatus, stored) => {
-        await ctx
-          .knex('user')
-          .where({ id: OTHER_USER })
-          .update({ kyc_status: 'IN_PROGRESS', kyc_session_id: 'sess-done' });
-        ctx.didit.getSession.mockResolvedValueOnce({
-          status: diditStatus,
-          url: 'https://verify.test/done',
-        });
-
-        await http()
-          .post('/user/kyc/initiate')
-          .set(auth(OTHER_USER))
-          .expect(400);
-        expect(ctx.didit.createVerificationSession).not.toHaveBeenCalled();
-        expect(
-          await ctx.knex('user').where({ id: OTHER_USER }).first(),
-        ).toMatchObject({ kyc_status: stored, kyc_session_id: 'sess-done' });
-      },
-    );
-
-    it('restarting after a Declined session starts a new one', async () => {
-      await ctx
-        .knex('user')
-        .where({ id: OTHER_USER })
-        .update({ kyc_status: 'IN_PROGRESS', kyc_session_id: 'sess-old' });
-      ctx.didit.getSession.mockResolvedValueOnce({
-        status: 'Declined',
-        url: null,
-      });
-      ctx.didit.createVerificationSession.mockResolvedValueOnce({
-        session_id: 'sess-new',
-        url: 'https://verify.test/new',
-      });
-      await http().post('/user/kyc/initiate').set(auth(OTHER_USER)).expect(201);
-      expect(
-        await ctx.knex('user').where({ id: OTHER_USER }).first(),
-      ).toMatchObject({ kyc_session_id: 'sess-new' });
-    });
-
-    it('cannot start KYC again once approved', async () => {
-      await http().post('/user/kyc/initiate').set(auth(USER)).expect(400);
+      expect(ctx.didit.getSession).not.toHaveBeenCalled();
     });
   });
 
@@ -384,13 +317,17 @@ describe('Auth, KYC, subscriptions and read endpoints (e2e)', () => {
       ).toMatchObject({ user_id: USER });
     });
 
-    it('requires a complete profile', async () => {
-      await ctx.knex('user').where({ id: USER }).update({ email: null });
-      await http()
+    it('asks for missing checkout details', async () => {
+      await ctx.knex('user').where({ id: USER }).update({ phone: null });
+      const res = await http()
         .post('/subscription/payhere-link')
         .set(auth())
         .send({ package_id: PACKAGE_WEEKLY })
-        .expect(400);
+        .expect(409);
+      expect(res.body).toMatchObject({
+        code: 'checkout_details_required',
+        missing: ['phone'],
+      });
     });
 
     it('one active plan at a time; current + cancel work', async () => {

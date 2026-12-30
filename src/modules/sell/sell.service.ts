@@ -24,9 +24,15 @@ import {
 } from '../../common/money';
 import type { Knex } from 'knex';
 import { KnexService } from '../knex/knex.service';
+import {
+  MemberWalletService,
+  type WalletSession,
+} from '../member-wallet/member-wallet.service';
+import { botUserOf, walletRequired } from '../member-wallet/member-wallet';
 import { RedisService } from '../redis/redis.service';
 import {
   BitcoinDeepaService,
+  SEND_NOT_SENT,
   type CollectRequest,
   type CollectResult,
   potSats,
@@ -52,6 +58,7 @@ import {
   TelegramLoggerService,
   userField,
 } from '../telegram-logger/telegram-logger.service';
+import { InboxService } from '../notification/inbox.service';
 import {
   BankAccountService,
   maskAccountNumber,
@@ -119,6 +126,8 @@ export function payoutAttemptDue(qb: Knex.QueryBuilder): void {
 export interface SellOrderRow {
   id: string;
   user_id: string;
+  /** The wallet its sats come from (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   user_bank_account_id: string;
   status: SellStatus;
   sats: string;
@@ -168,6 +177,12 @@ export interface SellOrderView {
   failureReason: string | null;
   createdAt: string;
   completedAt: string | null;
+  /**
+   * The wallet the sale is from (member_wallet.id); null for a sale from
+   * before wallets (the member's primary wallet). /sell/orders lists every
+   * wallet's sales: the app filters by this to show one wallet's.
+   */
+  walletId: string | null;
   /**
    * While COLLECTING: the user must approve the payment (in the bot chat, or
    * in the app when payInApp) before expiresAt. state: requesting (asking the
@@ -225,6 +240,7 @@ export const toSellOrderView = (row: SellOrderRow): SellOrderView => ({
   completedAt: row.completed_at
     ? new Date(row.completed_at).toISOString()
     : null,
+  walletId: row.wallet_id ?? null,
   collect:
     row.status === SellStatus.COLLECTING && row.collect_expires_at
       ? {
@@ -340,7 +356,22 @@ export class SellService {
     private readonly telegramLogger: TelegramLoggerService,
     private readonly p2p: P2pService,
     private readonly originator: CeyPayOriginatorService,
+    private readonly memberWallets: MemberWalletService,
+    private readonly inbox: InboxService,
   ) {}
+
+  /**
+   * How the bot names the wallet an order collects from (and refunds to):
+   * its wallet's, or the member's own for orders without one
+   */
+  private async botUserOfOrder(order: SellOrderRow): Promise<string> {
+    if (!order.wallet_id) return order.user_id;
+    const wallet = await this.memberWallets.walletById(order.wallet_id);
+    // Only ever one of the order's member
+    return wallet && wallet.user_id === order.user_id
+      ? botUserOf(wallet)
+      : order.user_id;
+  }
 
   private get knex(): Knex {
     return this.knexService.knex;
@@ -426,7 +457,15 @@ export class SellService {
     };
   }
 
-  async quote(userId: string, sats: number): Promise<SellOrderView> {
+  /**
+   * `walletId`: the wallet the sale collects from (the request's; undefined:
+   * the member's primary wallet)
+   */
+  async quote(
+    userId: string,
+    sats: number,
+    walletId?: string,
+  ): Promise<SellOrderView> {
     if (sats < SellService.minSats()) {
       throw new BadRequestException(
         `Minimum sale is ${SellService.minSats()} sats`,
@@ -442,7 +481,16 @@ export class SellService {
     const account = await this.bankAccounts.getVerifiedAccount(userId);
     if (!account) throw new BadRequestException('No verified bank account');
 
-    const balance = await this.bitcoinDeepa.getUserBalance(userId);
+    // The sale collects from that wallet, only ever one of the member's
+    const wallet = walletId
+      ? await this.memberWallets.openWalletOf(userId, walletId)
+      : await this.memberWallets
+          .primaryWalletIdFor(userId)
+          .then((id) => (id ? this.memberWallets.walletById(id) : undefined));
+    if (walletId && !wallet) throw walletRequired();
+    const balance = await this.bitcoinDeepa.getUserBalance(
+      wallet ? botUserOf(wallet) : userId,
+    );
     const spendable = spendableSats(balance);
     if (!balance.success || spendable === undefined) {
       throw new ServiceUnavailableException(
@@ -479,6 +527,7 @@ export class SellService {
       const [inserted] = await trx<SellOrderRow>('sell_order')
         .insert({
           user_id: userId,
+          wallet_id: wallet?.id ?? null,
           user_bank_account_id: account.id,
           status: SellStatus.QUOTED,
           sats: String(sats),
@@ -500,9 +549,22 @@ export class SellService {
     return toSellOrderView(row);
   }
 
-  async listOrders(userId: string, limit = 50): Promise<SellOrderView[]> {
+  async listOrders(
+    userId: string,
+    walletId?: string,
+    limit = 50,
+  ): Promise<SellOrderView[]> {
+    // A sale without a wallet (from before wallets) is the primary wallet's
+    const primary = walletId
+      ? await this.memberWallets.primaryWalletIdFor(userId)
+      : null;
     const rows = await this.knex<SellOrderRow>('sell_order')
       .where('user_id', userId)
+      .where((q) => {
+        if (!walletId) return;
+        void q.where('wallet_id', walletId.toLowerCase());
+        if (primary === walletId.toLowerCase()) void q.orWhereNull('wallet_id');
+      })
       .whereNot('status', SellStatus.EXPIRED)
       .orderBy('created_at', 'desc')
       .limit(limit);
@@ -545,7 +607,16 @@ export class SellService {
    * asking again (syncCollect). Nothing moves until the user approves, in the
    * bot chat or in the app (payInApp).
    */
-  async confirm(userId: string, id: string): Promise<SellOrderView> {
+  async confirm(
+    userId: string,
+    id: string,
+    session: WalletSession = { id: userId },
+  ): Promise<SellOrderView> {
+    // Asks the order's wallet to pay: only a session that may spend from it
+    await this.memberWallets.assertMaySpendFrom(
+      session,
+      await this.memberWallets.walletOfSale(userId, id),
+    );
     type Claim =
       | { kind: 'claimed'; order: SellOrderRow }
       | { kind: 'expired' }
@@ -604,7 +675,7 @@ export class SellService {
     // No lock held while the bot works
     const order = claim.order;
     const result = await this.bitcoinDeepa.createCollect(
-      userId,
+      await this.botUserOfOrder(order),
       toApiNumber(order.sats), // whole sats: exact
       collectMemo(order),
       order.id,
@@ -642,7 +713,7 @@ export class SellService {
     const result: CollectResult = order.bot_collect_id
       ? await this.bitcoinDeepa.getCollect(order.bot_collect_id)
       : await this.bitcoinDeepa.createCollect(
-          order.user_id,
+          await this.botUserOfOrder(order),
           toApiNumber(order.sats), // whole sats: exact
           collectMemo(order),
           order.id,
@@ -718,8 +789,19 @@ export class SellService {
    * /p2p/collect/{id}/approve as the signed-in user. Bot errors come back as
    * the P2P relay's (relogin_required, ...).
    */
-  async payInApp(userId: string, id: string): Promise<SellOrderView> {
+  async payInApp(
+    userId: string,
+    id: string,
+    session: WalletSession = { id: userId },
+  ): Promise<SellOrderView> {
     const order = await this.findOrder(userId, id);
+    // The Mini App has no passkey approval: it can't pay from the web
+    // wallet (400 web_only) or another Telegram account's (404), as on
+    // the routes WalletGuard picks a wallet for
+    await this.memberWallets.assertMaySpendFrom(
+      session,
+      await this.memberWallets.walletOfSale(userId, id),
+    );
     if (order.status !== SellStatus.COLLECTING || !order.bot_collect_id) {
       throw new ConflictException('This sale is not waiting for a payment.');
     }
@@ -730,7 +812,11 @@ export class SellService {
       await this.syncCollect(order);
       throw new GoneException('The time to pay has passed. Nothing was sold.');
     }
-    await this.p2p.approveCollect(userId, order.bot_collect_id);
+    // From the wallet the sale collects from (the order's, not the selected)
+    await this.p2p.approveCollect(
+      await this.botUserOfOrder(order),
+      order.bot_collect_id,
+    );
     // Not getOrder: its read throttle could skip the sync the user waits for
     await this.syncCollect(await this.findOrder(userId, id));
     return toSellOrderView(await this.findOrder(userId, id));
@@ -881,6 +967,9 @@ export class SellService {
     if (!collected) return;
     await this.redisService.del(
       CacheKeys.transaction.dcaSummary(order.user_id),
+    );
+    await this.redisService.delByPattern(
+      CacheKeys.transaction.dcaSummaryWallets(order.user_id),
     );
     await this.sendPayout(collected);
   }
@@ -1170,7 +1259,7 @@ export class SellService {
 
     const result = await this.bitcoinDeepa.transferFunds(
       toApiNumber(order.sats), // whole sats: exact
-      order.user_id,
+      await this.botUserOfOrder(order),
       `sell-refund:${order.id}`,
     );
     if (
@@ -1254,6 +1343,7 @@ export class SellService {
       row.user_id,
       `↩️ <b>Sale cancelled</b>\nWe couldn't pay out ${row.amount_lkr} LKR, so ${toApiNumber(row.sats).toLocaleString('en-US')} sats were returned to your wallet.`,
     );
+    await this.inbox.sellRefunded(row);
     return true;
   }
 
@@ -1279,14 +1369,14 @@ export class SellService {
         }
         return;
       }
-      if (status.status !== 'rejected' && status.status !== 'expired') {
+      if (!SEND_NOT_SENT.includes(status.status)) {
         return this.alertIfRefundOverdue(row); // pending / approved / in_flight
       }
     } else if (status === null) {
       return this.alertIfRefundOverdue(row); // unreadable now: next minute
     }
 
-    // rejected, expired, or the bot doesn't know it: nothing was returned
+    // rejected, expired, failed, or the bot doesn't know it: nothing was returned
     const outcome =
       status === 'NOT_FOUND' ? 'unknown to the bot' : status.status;
     const parked = await this.setStatus(
@@ -1344,6 +1434,11 @@ export class SellService {
       `💸 <b>Sale complete</b>\n${order.amount_lkr} LKR was sent to ` +
         `${account ? `${account.bank_name} ${maskAccountNumber(account.account_number)}` : 'your bank account'}.`,
     );
+    await this.inbox.sellCompleted({
+      ...order,
+      bank_name: account?.bank_name,
+      account_number: account?.account_number,
+    });
   }
 
   /** The rate we buy at (see BitcoinPriceService). 503 when unavailable. */

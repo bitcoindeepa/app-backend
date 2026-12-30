@@ -7,6 +7,8 @@ export interface Subscription {
   payhere_sub_id: string; // Primary key
   payhere_order_id?: string | null; // PayHere order_id the subscription was created with
   user_id: string;
+  /** The wallet its sats go to (member_wallet; null = the member's own) */
+  wallet_id?: string | null;
   package_id: string;
   is_active: boolean;
   payment_processor: PaymentProcessor;
@@ -37,6 +39,8 @@ export interface SubscriptionDetails {
   package_id: string;
   is_active: boolean;
   payment_processor: PaymentProcessor;
+  /** The wallet the plan is bound to (member_wallet.id); null for old rows */
+  wallet_id: string | null;
   created_at?: Date;
   updated_at?: Date;
   subscription_start_date: Date;
@@ -44,4 +48,9 @@ export interface SubscriptionDetails {
   next_billing_date: Date;
   package_name: string;
   frequency: 'weekly' | 'monthly';
+  /**
+   * When this plan last paid out (its latest successful charge), whichever
+   * wallet the request works with; null before the first one
+   */
+  last_reward_at: Date | null;
 }

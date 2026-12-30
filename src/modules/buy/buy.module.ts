@@ -1,3 +1,4 @@
+import { CeyPassModule } from '../ceypass/ceypass.module';
 import { Module } from '@nestjs/common';
 import { KnexModule } from '../knex/knex.module';
 import { AuthModule } from '../auth/auth.module';
@@ -17,6 +18,7 @@ import { BuyController } from './buy.controller';
     KnexModule,
     AuthModule,
     UserModule,
+    CeyPassModule,
     PayHereModule,
     BitcoinPriceModule,
     TelegramLoggerModule,

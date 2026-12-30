@@ -15,6 +15,7 @@ import {
   asUser,
   submitBankAccount,
 } from './support/bank-account-helpers';
+import { CeyPassKycService } from '../src/modules/ceypass/ceypass-kyc.service';
 import {
   TelegramLoggerService,
   userField,
@@ -81,6 +82,10 @@ describe('Bank account verification (e2e)', () => {
         expect.stringContaining(`${ADMIN_ORIGIN}/bank-reviews`),
         { fields: [userField(USER)] },
       );
+      // no names in the ops group (#96)
+      const text = alert.mock.calls[0][1];
+      expect(text).not.toContain('T. User');
+      expect(text).not.toContain('Test User');
       alert.mockRestore();
       const row = await account(id);
       expect(row).toMatchObject({
@@ -322,6 +327,47 @@ describe('Bank account verification (e2e)', () => {
       expect(count.body).toEqual({ pending: 1 });
     });
 
+    it('still lists the page when CeyPass fails for one member', async () => {
+      await ctx
+        .knex('user')
+        .where({ id: OTHER_USER })
+        .update({ kyc_status: 'APPROVED', kyc_full_name: 'Test User' });
+      const mine = await submitBankAccount(ctx, USER);
+      const theirs = await submitBankAccount(ctx, OTHER_USER);
+      const kyc: CeyPassKycService = ctx.app.get(CeyPassKycService);
+      const real: CeyPassKycService['kycFor'] = kyc.kycFor.bind(kyc);
+      const spy = jest
+        .spyOn(kyc, 'kycFor')
+        .mockImplementation((member) =>
+          member.id === OTHER_USER
+            ? Promise.reject(new Error('CeyPass down'))
+            : real(member),
+        );
+      try {
+        const res = await asAdmin(ctx, cookies)
+          .get('/admin/bank-reviews')
+          .expect(200);
+        const byId = new Map(
+          (res.body.items as Record<string, unknown>[]).map((item) => [
+            item.id,
+            item,
+          ]),
+        );
+        expect(byId.get(mine)).toMatchObject({
+          kycStatus: 'APPROVED',
+          verifiedName: 'Test User',
+          liveUnavailable: false,
+        });
+        expect(byId.get(theirs)).toMatchObject({
+          kycStatus: null,
+          verifiedName: null,
+          liveUnavailable: true,
+        });
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('gives a temporary link to the statement', async () => {
       const id = await submitBankAccount(ctx, USER);
       const row = await account(id);
@@ -519,12 +565,8 @@ describe('Bank account verification (e2e)', () => {
         accountNumber: string;
         accountName: string;
       };
-      // supertest closes a server it started itself once a request ends, and
-      // that close waits for B, which is still open: listen here instead
-      const server = ctx.app.getHttpServer();
       let releaseB!: () => void;
       const bGate = new Promise<void>((r) => (releaseB = r));
-      await new Promise<void>((r) => server.listen(0, r));
       try {
         const id = await submitBankAccount(ctx, USER);
         let enteredB!: () => void;
@@ -565,7 +607,6 @@ describe('Bank account verification (e2e)', () => {
         expect(b.body).toEqual({ id, status: 'VERIFIED' });
       } finally {
         releaseB(); // so a failed assertion doesn't leave B open
-        await new Promise((r) => server.close(r));
       }
     });
 

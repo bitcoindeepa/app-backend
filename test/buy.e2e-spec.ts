@@ -158,6 +158,24 @@ describe('One-time buy (e2e)', () => {
         .expect(429);
     });
 
+    // Every plan link stores a buy_order row too (#92)
+    it('limits plan checkouts per hour too, apart from buys (429)', async () => {
+      const planLink = () =>
+        http()
+          .post('/subscription/payhere-link')
+          .set(auth())
+          .send({ package_id: PACKAGE_WEEKLY });
+      for (let i = 0; i < 10; i++) await planLink().expect(201);
+      await planLink().expect(429);
+      const plans = await ctx
+        .knex('buy_order')
+        .where({ user_id: USER, kind: 'RECURRING' })
+        .count<{ count: string }[]>('* as count');
+      expect(Number(plans[0].count)).toBe(10);
+      // one-time buys keep their own budget
+      await newBuy(100);
+    });
+
     it('is allowed while a subscription is active', async () => {
       const res = await http()
         .post('/subscription/payhere-link')

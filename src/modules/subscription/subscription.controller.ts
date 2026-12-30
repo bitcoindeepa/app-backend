@@ -6,17 +6,22 @@ import {
   Post,
   Body,
   ConflictException,
-  BadRequestException,
   Logger,
 } from '@nestjs/common';
 import { SubscriptionService } from './subscription.service';
 import { SubscriptionDetails } from '../../models/subscription';
-import { ConditionalAuthGuard } from '../auth/conditional-auth.guard';
+import {
+  ConditionalAuthGuard,
+  type RequestWithUser,
+} from '../auth/conditional-auth.guard';
+import { requireWallet } from '../member-wallet/member-wallet';
+import { PaysIntoWallet, WalletGuard } from '../member-wallet/wallet.guard';
 import { KycVerifiedGuard } from '../auth/kyc-verified.guard';
 import { CurrentUser } from '../auth/user.decorator';
 import { JwtPayload } from '../auth/auth.service';
 import { PayHereService } from '../payhere/payhere.service';
 import { PackageService } from '../package/package.service';
+import { MemberContactService } from '../ceypass/member-contact.service';
 import { UserService } from '../user/user.service';
 import { randomUUID } from 'crypto';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
@@ -31,6 +36,7 @@ export class SubscriptionController {
     private readonly subscriptionService: SubscriptionService,
     private readonly packageService: PackageService,
     private readonly userService: UserService,
+    private readonly memberContact: MemberContactService,
     private readonly payHereService: PayHereService,
     private readonly telegramLoggerService: TelegramLoggerService,
   ) {}
@@ -53,11 +59,15 @@ export class SubscriptionController {
   }
 
   @Post('payhere-link')
-  @UseGuards(ConditionalAuthGuard, KycVerifiedGuard)
+  @UseGuards(ConditionalAuthGuard, WalletGuard, KycVerifiedGuard)
+  @PaysIntoWallet()
   async getPayHereLink(
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: RequestWithUser['user'],
     @Body() body: PayHereLinkDto,
   ): Promise<{ link: string }> {
+    // The plan pays into the request's wallet, for good (409 wallet_required
+    // without one)
+    const walletId = requireWallet(user)?.id;
     this.payHereService.checkoutUrls(); // 503 before storing an order nobody can pay
     return this.telegramLoggerService.trackAction(
       body.switch ? '🛒 Plan switch checkout link' : '🛒 Plan checkout link',
@@ -87,11 +97,8 @@ export class SubscriptionController {
         }
 
         const _user = await this.userService.getUserOrThrow(user.id);
-        if (!this.userService.isProfileComplete(_user)) {
-          throw new BadRequestException(
-            'Please complete your profile before subscribing',
-          );
-        }
+        // 409 checkout_details_required: the app asks for them and tries again
+        const contact = await this.memberContact.forCheckout(_user);
 
         const orderId = randomUUID();
         await this.subscriptionService.createPayHereOrder(
@@ -99,6 +106,7 @@ export class SubscriptionController {
           user.id,
           _package.id,
           replaces?.payhere_sub_id,
+          walletId,
         );
         const link = this.payHereService.getLink({
           user_id: user.id,
@@ -106,13 +114,13 @@ export class SubscriptionController {
           order_id: orderId,
           amount: String(_package.amount),
           currency: _package.currency,
-          first_name: _user.first_name,
-          last_name: _user.last_name ?? '',
-          email: _user.email,
-          phone: _user.phone,
-          address: _user.address,
-          city: _user.city,
-          country: _user.country,
+          first_name: contact.first_name,
+          last_name: contact.last_name,
+          email: contact.email,
+          phone: contact.phone,
+          address: contact.address,
+          city: contact.city,
+          country: contact.country,
           items: _package.name,
           recurrence: _package.frequency === 'weekly' ? '1 Week' : '1 Month',
           duration: 'Forever',

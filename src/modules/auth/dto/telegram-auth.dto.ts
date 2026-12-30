@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsNotEmpty,
   IsObject,
   IsOptional,
@@ -58,4 +59,21 @@ export class CeyPassConnectDto {
   @IsString()
   @MaxLength(4096)
   init_data?: string;
+
+  /**
+   * Sign in to CeyPass again (`prompt=login`) instead of going on as the
+   * account this browser is signed in to: "Use a different CeyPass account"
+   */
+  @IsOptional()
+  @IsBoolean()
+  switch_account?: boolean;
+
+  /**
+   * Mini App only: its link opens in the phone's browser, not the webview
+   * (Telegram's webview can't use passkeys), so it ends on the app's
+   * "go back to Telegram" page instead of `return_to`
+   */
+  @IsOptional()
+  @IsBoolean()
+  in_browser?: boolean;
 }
