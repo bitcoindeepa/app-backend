@@ -64,7 +64,7 @@ export interface PasskeyStatus {
   available: boolean;
   /**
    * The web app asks for the passkey each time it opens (the member's
-   * setting: on when they add their first passkey, PATCH /passkey/settings
+   * setting: off by default, PATCH /passkey/settings
    * changes it). Always false without a passkey. Sends and sale payments
    * need an approval either way, and bank account changes an unlock.
    */
