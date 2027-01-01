@@ -78,7 +78,10 @@ import {
 import { CeyPassImportService } from '../ceypass/ceypass-import.service';
 import { sendConnectConfirmPage } from './connect-confirm-page';
 import { AdminKeyGuard } from './admin-key.guard';
-import { TelegramLinkHintService } from '../user/telegram-link-hint.service';
+import {
+  TelegramLinkHintService,
+  WEB_LINK_PREFIX,
+} from '../user/telegram-link-hint.service';
 import { CeyPassSwitchoverService } from './ceypass-switchover.service';
 import { AllowWithoutCeyPass, isCeyPassRequired } from './ceypass-required';
 import { MemberWalletService } from '../member-wallet/member-wallet.service';
@@ -144,6 +147,11 @@ const MINIAPP_CONNECT_TICKET_TTL_SECONDS = 120;
  * page they started from would only show the sign-in screen.
  */
 export const MINIAPP_BROWSER_DONE_PATH = '/ceypass-connected';
+/**
+ * The same page for a member who opened the Mini App from the web's "Link your
+ * Telegram wallet": it sends them back to the web app instead of Telegram
+ */
+const WEB_BROWSER_DONE_PATH = `${MINIAPP_BROWSER_DONE_PATH}?from=web`;
 
 const sha256 = (value: string): string =>
   createHash('sha256').update(value).digest('hex');
@@ -350,11 +358,17 @@ export class AuthController {
       const ticket = randomBytes(24).toString('base64url');
       const browser = randomBytes(24).toString('base64url');
       const inBrowser = body.in_browser === true;
+      // initData was verified just above (assertSameMiniAppUser)
+      const fromWeb = !!new URLSearchParams(body.init_data)
+        .get('start_param')
+        ?.startsWith(WEB_LINK_PREFIX);
       const pending: MiniAppConnectTicket = {
         userId: user.id,
         sessionId: user.sessionId,
         returnTo: inBrowser
-          ? MINIAPP_BROWSER_DONE_PATH
+          ? fromWeb
+            ? WEB_BROWSER_DONE_PATH
+            : MINIAPP_BROWSER_DONE_PATH
           : safeReturnTo(body.return_to),
         codeVerifier: await this.telegramLinkTicket(body.init_data),
         switchAccount: body.switch_account === true,
@@ -371,9 +385,9 @@ export class AuthController {
         ttl: MINIAPP_CONNECT_TICKET_TTL_SECONDS,
       });
       if (inBrowser) {
-        // `browser=1`: an expired link still ends on the browser's done page
+        // `browser`: an expired link still ends on the browser's done page
         return {
-          url: `${base}/auth/ceypass/miniapp-start?ticket=${ticket}&browser=1`,
+          url: `${base}/auth/ceypass/miniapp-start?ticket=${ticket}&browser=${fromWeb ? 'web' : '1'}`,
         };
       }
       res.cookie(
@@ -436,7 +450,7 @@ export class AuthController {
           );
           sendConnectConfirmPage(res, {
             telegram: asked.askIn,
-            continueUrl: `?ticket=${ticket as string}${asked.inBrowser ? '&browser=1' : ''}&ok=${confirmationOf(ticket as string, fresh)}`,
+            continueUrl: `?ticket=${ticket as string}${asked.inBrowser ? `&browser=${inBrowser === 'web' ? 'web' : '1'}` : ''}&ok=${confirmationOf(ticket as string, fresh)}`,
           });
           return;
         }
@@ -448,7 +462,11 @@ export class AuthController {
       if (!pending || !(confirmed || sameWebview(pending))) {
         throw new CeyPassConnectError(
           'attempt_expired',
-          inBrowser === '1' ? MINIAPP_BROWSER_DONE_PATH : '/',
+          inBrowser === 'web'
+            ? WEB_BROWSER_DONE_PATH
+            : inBrowser === '1'
+              ? MINIAPP_BROWSER_DONE_PATH
+              : '/',
         );
       }
       if (!(await this.sessions.isLive(pending.sessionId, pending.userId))) {
@@ -1386,7 +1404,7 @@ export class AuthController {
     if (
       error instanceof CeyPassConnectError &&
       (error.code !== 'signed_out' ||
-        error.returnTo === MINIAPP_BROWSER_DONE_PATH)
+        error.returnTo.startsWith(MINIAPP_BROWSER_DONE_PATH))
     ) {
       res.redirect(
         HttpStatus.FOUND,
