@@ -291,6 +291,8 @@ export class UserController {
         HttpStatus.BAD_REQUEST,
       );
     }
+    // CeyPass would start one anyway, and we would never see the result
+    if (kyc?.not_shared) throw consentRequired();
     return this.telegramLoggerService.trackAction(
       '🪪 KYC started (CeyPass)',
       user,
@@ -303,12 +305,16 @@ export class UserController {
             error.status === 403 &&
             error.code === 'insufficient_scope'
           ) {
-            // Linked before KYC was asked for: connecting again asks for it
-            throw new ConflictException({
-              code: 'ceypass_consent_required',
-              message:
-                'Allow Bitcoin Deepa on CeyPass to verify your identity.',
-            });
+            throw consentRequired();
+          }
+          if (
+            error instanceof CeyPassApiError &&
+            error.code === 'already_verified'
+          ) {
+            throw new HttpException(
+              'KYC already verified',
+              HttpStatus.BAD_REQUEST,
+            );
           }
           if (isOutOfKycCredit(error)) {
             // Ours to fix (support was alerted), not the member's
@@ -327,3 +333,13 @@ export class UserController {
     );
   }
 }
+
+/**
+ * They don't share their verification with us (linked before it was asked
+ * for, or Not now in the login dialog): connecting again asks for it
+ */
+const consentRequired = () =>
+  new ConflictException({
+    code: 'ceypass_consent_required',
+    message: 'Allow Bitcoin Deepa on CeyPass to verify your identity.',
+  });

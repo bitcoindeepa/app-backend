@@ -86,13 +86,18 @@ import { telegramWalletLabel } from '../member-wallet/member-wallet';
 import { TelegramLoggerService } from '../telegram-logger/telegram-logger.service';
 import {
   CeyPassConnectError,
+  CeyPassDialogError,
   CeyPassOidcService,
+  dialogTripOfState,
+  type DialogTrip,
   codeChallengeOf,
   newCodeVerifier,
   withQueryParam,
 } from './ceypass-oidc.service';
 import { accountIdOf, isMemberId, telegramIdOfMember } from '../user/member-id';
 import { TelegramUnlinkService } from './telegram-unlink.service';
+import { CeyPassWebLoginService } from './ceypass-web-login.service';
+import { liveCeyPassLink } from '../ceypass/ceypass-state';
 
 interface TelegramUser {
   id: number;
@@ -213,6 +218,7 @@ export class AuthController {
     private readonly telegramLinkHint: TelegramLinkHintService,
     private readonly memberWallets: MemberWalletService,
     private readonly telegramUnlink: TelegramUnlinkService,
+    private readonly ceypassWebLogin: CeyPassWebLoginService,
   ) {}
 
   // ---- Web: Log In with Telegram (removed) ----
@@ -264,16 +270,29 @@ export class AuthController {
     };
   }
 
-  /** Sends the browser to CeyPass to sign in */
+  /**
+   * Sends the browser to CeyPass to sign in. With `method` the login dialog
+   * (a second factor is needed) or the profile box ("Show my details":
+   * `details`) asked, and the browser goes back to the app with `?ceypass=`.
+   */
   @Get('ceypass/start')
   async ceypassStart(
     @Query('return_to') returnTo: unknown,
+    @Query('method') method: unknown,
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
+    const dialog: DialogTrip | undefined = method
+      ? { detailsFor: null }
+      : undefined;
     try {
       await this.rateLimiter.hit('start', clientIp(req));
-      const { attempt, url } = this.ceypass.start({ returnTo });
+      if (dialog && method === 'details') {
+        const current = await this.webSession(req);
+        if (!current) throw new LoginError('signed_out');
+        dialog.detailsFor = current.id;
+      }
+      const { attempt, url } = this.ceypass.start({ returnTo, dialog });
       res.cookie(
         ceypassAttemptCookieName(),
         attempt,
@@ -281,7 +300,7 @@ export class AuthController {
       );
       res.redirect(HttpStatus.FOUND, url);
     } catch (error) {
-      this.loginFailed(res, error);
+      this.loginFailed(res, error, dialog);
     }
   }
 
@@ -592,6 +611,8 @@ export class AuthController {
     // A connect goes back to where it started, whatever goes wrong after
     // CeyPass answered (e.g. the database down): not to the sign-in screen
     let connectReturnTo: string | undefined;
+    // Until the attempt is opened: a trip that took too long has none
+    let dialog = dialogTripOfState(state);
     try {
       await this.rateLimiter.hit('callback', clientIp(req));
       const login = await this.ceypass.callback({
@@ -601,6 +622,27 @@ export class AuthController {
         error,
       });
       const linkId = login.claims.link_id;
+      dialog = login.dialog ?? undefined;
+
+      if (dialog?.detailsFor) {
+        // Only adds what they share with us: the session goes on as it is,
+        // and someone else's CeyPass changes nothing
+        const current = await this.webSession(req);
+        const member =
+          current?.id === dialog.detailsFor
+            ? await this.userService.getUserOrThrow(current.id)
+            : null;
+        if (!member || liveCeyPassLink(member) !== linkId) {
+          throw new LoginError('ceypass_other_account');
+        }
+        await this.ceypassWebLogin.detailsShared(
+          member.id,
+          linkId,
+          login.claims.name,
+        );
+        res.redirect(HttpStatus.FOUND, dialogReturn(dialog, 'signed_in'));
+        return;
+      }
 
       if (login.linkUserId) {
         connectReturnTo = login.returnTo;
@@ -708,7 +750,7 @@ export class AuthController {
           );
         }
         this.logger.log(`CeyPass connected to user ${memberId}`);
-        await this.adoptCeyPassName(memberId, login.claims.name);
+        await this.ceypassWebLogin.adoptName(memberId, login.claims.name);
         // Push what we verified for this member to CeyPass (never blocks)
         void this.ceypassImport.push(memberId);
         if (!alreadyLinked || memberId !== login.linkUserId) {
@@ -760,50 +802,17 @@ export class AuthController {
         return;
       }
 
-      const known = await this.userService.getUserByCeyPassLink(linkId);
-      // This sign-in is their sign-up: the app counts it (`sign_up`)
-      let isNewMember = false;
-      // Signed in with it again: the link works (CeyPass brought it back)
-      if (known) await this.userService.clearReconnect(known.id, linkId);
-      let signedIn = known;
-      if (!signedIn) {
-        ({ member: signedIn, created: isNewMember } =
-          await this.userService.createCeyPassMember({
-            linkId,
-            name: login.claims.name,
-          }));
-        // Push what we verified for this member to CeyPass (never blocks)
-        void this.ceypassImport.push(signedIn.id);
+      const { isNewMember } = await this.ceypassWebLogin.signIn(req, res, {
+        linkId,
+        name: login.claims.name,
+      });
+      if (dialog) {
+        res.redirect(
+          HttpStatus.FOUND,
+          dialogReturn(dialog, 'signed_in', isNewMember),
+        );
+        return;
       }
-      await this.adoptCeyPassName(signedIn.id, login.claims.name);
-      // No wallet is made or added here: a member without one sets it up in
-      // the app (Link Telegram, or Use a web wallet: POST /wallets/web), and
-      // the Telegram accounts CeyPass says are theirs are offered to them
-      // there (GET /wallets/telegram-offers), never added without asking
-
-      // This browser's previous session ends here, as with a CeyPass sign-in
-      const previous = readCookie(req, sessionCookieName());
-      if (previous) await this.sessions.revokeToken(previous);
-      const session = await this.sessions.createIf(
-        (m) => Promise.resolve(m.ceypass_link_id === linkId),
-        signedIn.id,
-        'web',
-        { userAgent: req.header('user-agent'), ip: req.ip },
-      );
-      // The link was taken off them while they signed in
-      if (!session) throw new LoginError('exchange_failed');
-      res.cookie(
-        sessionCookieName(),
-        session.token,
-        cookieOptions(SESSION_POLICY.web.absoluteMs),
-      );
-      this.logger.log(`CeyPass web login for user ${signedIn.id}`);
-      await this.knownBrowsers.afterWebSignIn(
-        req,
-        res,
-        signedIn.id,
-        session.sessionId,
-      );
       const returnTo = isNewMember
         ? withQueryParam(login.returnTo, NEW_MEMBER_PARAM, '1')
         : login.returnTo;
@@ -817,7 +826,7 @@ export class AuthController {
         );
         return;
       }
-      this.loginFailed(res, err);
+      this.loginFailed(res, err, dialog);
     }
   }
 
@@ -1120,8 +1129,8 @@ export class AuthController {
     };
   }
 
-  /** Revokes this session (this device) */
-  @Post('logout')
+  /** Revokes this session (this device); the second path is the profile box's */
+  @Post(['logout', 'ceypass/logout'])
   @AllowWithoutCeyPass()
   @UseGuards(ConditionalAuthGuard)
   @HttpCode(HttpStatus.NO_CONTENT)
@@ -1183,15 +1192,6 @@ export class AuthController {
   }
 
   // ---- helpers ----
-
-  /** The CeyPass name for a member still on the default one; never fails a login */
-  private async adoptCeyPassName(memberId: string, name?: string) {
-    await this.userService.adoptCeyPassName(memberId, name).catch((err) => {
-      this.logger.warn(
-        `CeyPass name not saved for ${memberId}: ${errorMessage(err)}`,
-      );
-    });
-  }
 
   /**
    * A Mini App connect: this launch's initData, for the session's member
@@ -1380,7 +1380,30 @@ export class AuthController {
     }
   }
 
-  private loginFailed(res: Response, error: unknown): void {
+  /** This browser's live web session */
+  private async webSession(req: Request) {
+    const token = readCookie(req, sessionCookieName());
+    const current = token ? await this.sessions.validate(token) : null;
+    return current?.sessionKind === 'web' ? current : null;
+  }
+
+  private loginFailed(
+    res: Response,
+    error: unknown,
+    dialog?: DialogTrip,
+  ): void {
+    const trip = error instanceof CeyPassDialogError ? error.trip : dialog;
+    if (trip) {
+      const denied = error instanceof LoginError && error.code === 'cancelled';
+      if (!denied) {
+        this.logger.warn(`CeyPass dialog trip failed: ${errorMessage(error)}`);
+      }
+      res.redirect(
+        HttpStatus.FOUND,
+        dialogReturn(trip, denied ? 'denied' : 'failed'),
+      );
+      return;
+    }
     // Signed out: back to the sign-in screen, the settings page would bounce
     // there (the browser's done page says it instead)
     if (
@@ -1451,5 +1474,16 @@ export class AuthController {
     };
   }
 }
+
+/** Back to the page with the login dialog, or the one with the profile box */
+const dialogReturn = (
+  trip: DialogTrip,
+  result: 'signed_in' | 'denied' | 'failed',
+  isNewMember = false,
+): string => {
+  const page = trip.detailsFor ? '/dashboard/profile' : '/';
+  const path = withQueryParam(page, 'ceypass', result);
+  return `${appUrl()}${isNewMember ? withQueryParam(path, NEW_MEMBER_PARAM, '1') : path}`;
+};
 
 const clientIp = (req: Request): string => req.ip ?? 'unknown';

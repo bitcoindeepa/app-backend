@@ -28,6 +28,10 @@ export const attemptCookieName = (): string =>
 export const ceypassAttemptCookieName = (): string =>
   isProduction() ? '__Host-ceypass_attempt' : 'ceypass_attempt';
 
+/** The login dialog's step in progress (ceypass-dialog.controller.ts) */
+export const ceypassDialogCookieName = (): string =>
+  isProduction() ? '__Host-ceypass_dialog' : 'ceypass_dialog';
+
 /** Signed tags of the members who signed in on this browser (KnownBrowserService) */
 export const browserCookieName = (): string =>
   isProduction() ? '__Host-bd_browser' : 'bd_browser';

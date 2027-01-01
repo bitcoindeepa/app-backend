@@ -256,16 +256,27 @@ describe('KYC through CeyPass (e2e)', () => {
     expect(calls.filter((c) => c.method === 'POST')).toHaveLength(0);
   });
 
+  it('says so when CeyPass finds them verified already', async () => {
+    await link();
+    answers['GET /v1/kyc'] = [
+      { body: { link_id: LINK, status: 'NOT_STARTED' } },
+    ];
+    answers['POST /v1/kyc/session'] = [
+      { status: 409, body: { error: { code: 'already_verified' } } },
+    ];
+    const res = await http().post('/user/kyc/initiate').set(auth()).expect(400);
+    expect(res.body.message).toBe('KYC already verified');
+  });
+
   it('a member who has not allowed KYC on CeyPass is sent back to connect', async () => {
     await link();
     answers['GET /v1/kyc'] = [
       { status: 403, body: { error: 'insufficient_scope', message: 'No' } },
     ];
-    answers['POST /v1/kyc/session'] = [
-      { status: 403, body: { error: 'insufficient_scope', message: 'No' } },
-    ];
     const res = await http().post('/user/kyc/initiate').set(auth()).expect(409);
     expect(res.body.code).toBe('ceypass_consent_required');
+    // CeyPass would start it all the same, and we would never see the result
+    expect(calls.some((c) => c.method === 'POST')).toBe(false);
   });
 
   it('says verification is paused, and alerts support once, when our KYC credit on CeyPass ran out', async () => {

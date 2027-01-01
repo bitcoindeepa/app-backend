@@ -74,10 +74,10 @@ export type CeyPassConflict =
 
 /**
  * CeyPass's answer to the Mini App's initData (`POST /v1/auth/telegram`):
- * - signed_in: CeyPass knows this Telegram account and the member allowed
- *   every scope we ask for: their link
- * - connect_required: unknown to CeyPass, or allowed less (its consent page
- *   asks for the rest)
+ * - signed_in: CeyPass knows this Telegram account, and its link is a
+ *   member's here already, or allowed every scope we ask for: their link
+ * - connect_required: unknown to CeyPass, or new here and allowed less (its
+ *   consent page asks for the rest)
  * - unavailable: no answer
  */
 export type CeyPassTelegramSignIn =
@@ -147,9 +147,16 @@ export class CeyPassMiniAppService {
       return { kind: 'unavailable' };
     }
     if (result.status !== 'signed_in') return { kind: 'connect_required' };
-    // Allowed less than we ask for: CeyPass's consent page asks for the rest
+    // Allowed less than we ask for: CeyPass's consent page asks for the rest.
+    // Not when the link is a member's here already (the web login dialog asks
+    // for less): they are that member, and the rest is asked when it's needed
     const missing = ceypassScopes().filter((s) => !result.scopes.includes(s));
-    if (missing.length > 0) return { kind: 'connect_required' };
+    if (
+      missing.length > 0 &&
+      !(await this.userService.getUserByCeyPassLink(result.linkId))
+    ) {
+      return { kind: 'connect_required' };
+    }
     return { kind: 'signed_in', linkId: result.linkId };
   }
 

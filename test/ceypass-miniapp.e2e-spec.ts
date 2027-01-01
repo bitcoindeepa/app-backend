@@ -31,7 +31,11 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
 
   const launch = async (initData = signedInitData()) =>
     (await http().post('/auth/telegram/miniapp').send({ initData }).expect(200))
-      .body as { token: string; ceypass: Record<string, unknown> };
+      .body as {
+      token: string;
+      user: { telegram_id: string };
+      ceypass: Record<string, unknown>;
+    };
   const linkOf = async (userId: string) =>
     (
       await ctx
@@ -362,6 +366,22 @@ describe('Mini App launch: link members CeyPass already knows (e2e)', () => {
     });
     expect((await launch()).ceypass).toEqual({ status: 'connect_required' });
     expect(await linkOf(USER)).toBeNull();
+  });
+
+  it('knows a member who joined in the web login dialog, which asks for less', async () => {
+    process.env.CEYPASS_SCOPE = 'openid contact kyc.status bank.read';
+    const webMember = '0b6f0f5e-6c57-4a53-9d2f-3a5f1f0c7a11';
+    await ctx.knex('user').insert({
+      id: webMember,
+      account_id: webMember,
+      first_name: 'Web',
+      ceypass_link_id: LINK,
+    });
+    // They only logged in (openid), then linked Telegram on CeyPass
+    answers.push(signedIn(['openid']));
+    const login = await launch(signedInitData('7700112233'));
+    expect(login.ceypass).toEqual({ status: 'connected' });
+    expect(login.user.telegram_id).toBe(webMember);
   });
 
   it("never links a CeyPass account that is another member's", async () => {

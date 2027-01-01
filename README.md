@@ -292,6 +292,7 @@ web login). Webhooks are public and signed. "KYC" means the member's KYC must be
 **Sign-in** (`/auth`)
 
 - `GET /auth/ceypass/start`, `GET /auth/ceypass/callback`: web login (Sign in with CeyPass), sets the session cookie
+- `POST /auth/ceypass/email`, `/code`, `/allow`: the web login dialog (a code by email); `GET /auth/ceypass/profile`: the profile box in settings
 - `GET /auth/telegram/start`, `GET /auth/telegram/callback`: the removed web Telegram login; only redirect to the app with `login_error=telegram_web_login_removed`
 - `POST /auth/telegram/miniapp`: `{ initData }` from the Mini App, returns a session token
 - `GET /auth/me`, `POST /auth/logout`, `POST /auth/logout-all`

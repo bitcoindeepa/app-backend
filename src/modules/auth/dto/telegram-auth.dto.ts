@@ -77,3 +77,17 @@ export class CeyPassConnectDto {
   @IsBoolean()
   in_browser?: boolean;
 }
+
+/** POST /auth/ceypass/email (the login dialog); CeyPass checks the address */
+export class CeyPassEmailDto {
+  @IsString()
+  @MaxLength(254)
+  email!: string;
+}
+
+/** POST /auth/ceypass/code */
+export class CeyPassCodeDto {
+  @IsString()
+  @MaxLength(16)
+  code!: string;
+}
