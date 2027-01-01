@@ -64,7 +64,7 @@ export interface PasskeyStatus {
   available: boolean;
   /**
    * The web app asks for the passkey each time it opens (the member's
-   * setting: on when they add their first passkey, PATCH /passkey/settings
+   * setting: off by default, PATCH /passkey/settings
    * changes it). Always false without a passkey. Sends and sale payments
    * need an approval either way, and bank account changes an unlock.
    */
@@ -279,13 +279,9 @@ export class PasskeyService {
         });
       }
 
-      // The first passkey locks every other session of the member and turns
-      // the prompt on open back on (the default, whatever it was before)
+      // The first passkey locks every other session of the member
       if (count === 0) {
         await this.sessions.lockOtherSessions(user.id, user.sessionId!, trx);
-        await trx('user')
-          .where('id', user.id)
-          .update({ passkey_lock_on_open: true });
       }
       await this.sessions.markUnlocked(user.sessionId!, trx);
     });
@@ -570,7 +566,7 @@ export class PasskeyService {
       .first<
         { passkey_lock_on_open: boolean } | undefined
       >('passkey_lock_on_open');
-    return row?.passkey_lock_on_open ?? true;
+    return row?.passkey_lock_on_open ?? false;
   }
 
   private list(userId: string): Promise<PasskeyRow[]> {
