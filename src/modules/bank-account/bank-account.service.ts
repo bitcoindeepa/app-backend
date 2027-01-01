@@ -173,8 +173,7 @@ const lastFour = (masked: string) => masked.replace(/\D/g, '').slice(-4);
 const ceypassRequired = (message: string) =>
   new ConflictException({ code: 'ceypass_required', message });
 
-export const maskAccountNumber = (n: string) =>
-  n.length <= 4 ? n : `${'•'.repeat(Math.min(n.length - 4, 6))}${n.slice(-4)}`;
+export const maskAccountNumber = (n: string) => `••••${n.slice(-4)}`;
 
 const toUserView = (row: BankAccountRow): UserBankAccountView => ({
   id: row.id,

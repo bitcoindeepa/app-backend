@@ -249,7 +249,7 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     ]);
     expect(first[0]).toMatchObject({
       status: 'VERIFIED',
-      accountNumber: '7890',
+      accountNumber: '••••7890',
       accountName: 'TEST USER',
       fellBack: false,
     });
