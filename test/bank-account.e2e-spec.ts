@@ -104,7 +104,7 @@ describe('Bank account verification (e2e)', () => {
         expect.objectContaining({
           id,
           status: 'PENDING_REVIEW',
-          accountNumber: '••••••7890',
+          accountNumber: '••••7890',
         }),
       ]);
     });

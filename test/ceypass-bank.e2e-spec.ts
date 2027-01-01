@@ -17,7 +17,8 @@ const APP = 'https://app.example.test';
 
 type Answer = { status?: number; body: Record<string, unknown> } | Error;
 
-const kyc: Answer = {
+const kyc = {
+  status: 200,
   body: {
     link_id: LINK,
     status: 'VERIFIED',
@@ -248,7 +249,7 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     ]);
     expect(first[0]).toMatchObject({
       status: 'VERIFIED',
-      accountNumber: '7890',
+      accountNumber: '••••7890',
       accountName: 'TEST USER',
       fellBack: false,
     });
@@ -594,6 +595,76 @@ describe('Bank accounts through CeyPass (e2e)', () => {
       .post('/bank-accounts/ceypass/bac_4')
       .expect(422);
     expect(res.body.code).toBe('holder_name_mismatch');
+  });
+
+  it('registers a Sri Lankan identity card without a nationality code, and answers plainly for a passport without one', async () => {
+    await link();
+    const withoutCode = (type: string) => ({
+      body: {
+        ...kyc.body,
+        profile: { ...kyc.body.profile, nationality_code: null },
+        document: { type, number: '199012345678' },
+      },
+    });
+    const prepare = (type: string) => {
+      answers['GET /v1/kyc'] = Array.from({ length: 5 }, () =>
+        withoutCode(type),
+      );
+      answers['GET /v1/bank-account/list'] = [list(BAC_1()), list(BAC_1())];
+      answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+        detail('bac_1', '1234567890'),
+      ];
+    };
+    const alert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined);
+    prepare('Passport');
+    const refused = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_1')
+      .expect(422);
+    expect(refused.body.message).toBe(
+      "We couldn't set up payouts with your verified ID. Please contact support.",
+    );
+    expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+
+    // Support hears about it once, though every read of the list tries again
+    prepare('Passport');
+    await picker();
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert).toHaveBeenCalledWith(
+      'Bank account',
+      expect.stringContaining('nationality'),
+      expect.objectContaining({ level: 'stopped' }),
+    );
+    alert.mockRestore();
+
+    // Just reading the list chooses it: the app's home step ticks by itself
+    prepare('Identity Card');
+    expect(await picker()).toMatchObject([
+      { ceypassId: 'bac_1', chosen: true },
+    ]);
+    expect(ctx.ceyPay.upsertUser).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ nationality: 'LK', idType: 'NIC' }),
+    );
+  });
+
+  it("doesn't show the member CeyPay's own error", async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = [list(BAC_1())];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    ctx.ceyPay.addBankAccount.mockRejectedValueOnce(
+      new Error('CeyPay request failed: internal detail (HTTP 500)'),
+    );
+    const res = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_1')
+      .expect(502);
+    expect(res.body.message).toBe(
+      "We couldn't set up this account right now. Try again in a few minutes, or contact support if it keeps happening.",
+    );
+    expect(await rows()).toHaveLength(0);
   });
 
   it("never registers a payout detail that isn't the account CeyPass lists", async () => {

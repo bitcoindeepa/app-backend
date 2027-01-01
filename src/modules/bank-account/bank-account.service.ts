@@ -173,8 +173,7 @@ const lastFour = (masked: string) => masked.replace(/\D/g, '').slice(-4);
 const ceypassRequired = (message: string) =>
   new ConflictException({ code: 'ceypass_required', message });
 
-export const maskAccountNumber = (n: string) =>
-  n.length <= 4 ? n : `${'•'.repeat(Math.min(n.length - 4, 6))}${n.slice(-4)}`;
+export const maskAccountNumber = (n: string) => `••••${n.slice(-4)}`;
 
 const toUserView = (row: BankAccountRow): UserBankAccountView => ({
   id: row.id,
@@ -860,12 +859,43 @@ export class BankAccountService implements OnModuleInit {
       id: string;
       ceypay_user_id: string | null;
     }>('id', 'ceypay_user_id');
-    const bank = await this.ceyPayBankFor(user, {
-      bankCode: account.bankCode,
-      accountNumber: detail.accountNumber,
-      accountName: account.holderName,
-    });
-    return bank.userBankId;
+    try {
+      const bank = await this.ceyPayBankFor(user, {
+        bankCode: account.bankCode,
+        accountNumber: detail.accountNumber,
+        accountName: account.holderName,
+      });
+      return bank.userBankId;
+    } catch (error) {
+      // Why is for us (the log), not for the member
+      this.logger.warn(
+        `CeyPass account ${account.id} of ${userId} not registered: ${errorMessage(error)}`,
+      );
+      if (error instanceof UnprocessableEntityException) {
+        // Every read of their list tries again, so once a day per member
+        if (
+          await this.redisService.setIfAbsent(
+            `dca:alert:payout-id:${userId}`,
+            24 * 60 * 60,
+          )
+        ) {
+          await this.telegramLogger.logAlert(
+            'Bank account',
+            `A member can't set a payout account, so they can't sell. ${errorMessage(error)}`,
+            { level: 'stopped', fields: [userField(userId)] },
+          );
+        }
+        throw new UnprocessableEntityException(
+          "We couldn't set up payouts with your verified ID. Please contact support.",
+        );
+      }
+      if (error instanceof BadGatewayException) {
+        throw new BadGatewayException(
+          "We couldn't set up this account right now. Try again in a few minutes, or contact support if it keeps happening.",
+        );
+      }
+      throw error;
+    }
   }
 
   /** No verified account left on CeyPass: nothing is chosen (unless a sale on it is in flight). */
