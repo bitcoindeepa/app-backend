@@ -3,6 +3,8 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from './auth.module';
 import { AuthController } from './auth.controller';
 import { AuthRateLimiter } from './auth-rate-limiter';
+import { CeyPassDialogController } from './ceypass-dialog.controller';
+import { CeyPassWebLoginService } from './ceypass-web-login.service';
 import { CeyPassOidcService } from './ceypass-oidc.service';
 import { CeyPassModule } from '../ceypass/ceypass.module';
 import { CeyPassMiniAppService } from './ceypass-miniapp.service';
@@ -28,9 +30,14 @@ import { TelegramUnlinkService } from './telegram-unlink.service';
     CeyPassModule,
     BitcoinDeepaModule,
   ],
-  controllers: [AuthController, TelegramOffersController],
+  controllers: [
+    AuthController,
+    CeyPassDialogController,
+    TelegramOffersController,
+  ],
   providers: [
     CeyPassOidcService,
+    CeyPassWebLoginService,
     CeyPassMiniAppService,
     CeyPassSwitchoverService,
     TelegramOffersService,

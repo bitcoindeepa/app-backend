@@ -16,8 +16,11 @@ export type CeyPassSignIn =
       status: 'signed_in';
       linkId: string;
       scopes: string[];
-      /** For grantConsent when we need more than `scopes`: 10 min, once */
-      consentToken: string;
+      /**
+       * For grantConsent when we need more than `scopes`: 10 min, once. After
+       * a typed code only when CeyPass trusts us to show Allow ourselves
+       */
+      consentToken?: string;
     }
   | { status: 'email_required'; loginToken: string; expiresIn: number }
   | { status: 'consent_required'; consentToken: string };
@@ -111,6 +114,10 @@ export interface CeyPassUser {
   email: string | null;
   /** The name they asked to be called (scope profile) */
   name: string | null;
+  /** Their CeyPass picture (both scopes) */
+  picture: string | null;
+  /** Whether they let us see both: a null above may just mean "none yet" */
+  sharesProfile: boolean;
   /**
    * Scope telegram: the Telegram accounts they verified on CeyPass, oldest
    * first (username may be out of date). Undefined without the scope.
@@ -218,7 +225,36 @@ export class CeyPassApiService {
     return { expiresIn: Number(body.expires_in) };
   }
 
-  /** The member's KYC status and the details they allowed */
+  /** The login dialog: emails a code that works only for a login here */
+  async startEmailLogin(email: string): Promise<string> {
+    const body = await this.post('/v1/auth/email', { email });
+    if (typeof body.login_token !== 'string') throw unexpected('the login');
+    return body.login_token;
+  }
+
+  /** Checks that code. Typing it allows `openid` only (400 `wrong_code`, ...) */
+  async verifyEmailLogin(
+    loginToken: string,
+    code: string,
+  ): Promise<Extract<CeyPassSignIn, { status: 'signed_in' }>> {
+    const result = signInResult(
+      await this.post('/v1/auth/email/verify', {
+        login_token: loginToken,
+        code,
+      }),
+    );
+    if (result.status !== 'signed_in') throw unexpected('the login');
+    return result;
+  }
+
+  /** The member pressed Allow in our own dialog, for these scopes */
+  async grantConsent(consentToken: string, scopes: string[]): Promise<void> {
+    await this.post('/v1/auth/consent', {
+      consent_token: consentToken,
+      scopes,
+    });
+  }
+
   /**
    * GET /v1/user: the member's verified email (scope `contact`; null until
    * they proved it to CeyPass) and display name (scope `profile`). No phone:
@@ -236,12 +272,15 @@ export class CeyPassApiService {
       linkId: String(body.link_id),
       email: textOrNull(body.email),
       name: textOrNull(body.name),
+      picture: textOrNull(body.picture),
+      sharesProfile: 'email' in body && 'name' in body,
       ...(Array.isArray(body.telegram)
         ? { telegram: telegramAccounts(body.telegram) }
         : {}),
     };
   }
 
+  /** The member's KYC status and the details they allowed */
   async getKyc(linkId: string): Promise<CeyPassKyc> {
     const body = await this.linkRequest(
       linkId,
@@ -672,7 +711,9 @@ function signInResult(body: Json): CeyPassSignIn {
     scopes: Array.isArray(body.scopes)
       ? body.scopes.filter((s): s is string => typeof s === 'string')
       : [],
-    consentToken: String(body.consent_token),
+    ...(typeof body.consent_token === 'string'
+      ? { consentToken: body.consent_token }
+      : {}),
   };
 }
 

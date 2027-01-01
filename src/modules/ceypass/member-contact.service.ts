@@ -136,6 +136,11 @@ export class MemberContactService {
     }
   }
 
+  /** What they share changed: read it fresh next time */
+  async forget(linkId: string): Promise<void> {
+    await this.redis.del(profileCacheKey(linkId));
+  }
+
   /**
    * The details a PayHere checkout needs. 409 `checkout_details_required`
    * with `missing` when the phone or address isn't known (the app asks for

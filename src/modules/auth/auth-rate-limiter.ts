@@ -10,6 +10,8 @@ import { RedisService } from '../redis/redis.service';
  * - miniapp: runs on every Mini App launch and mobile carriers put many users
  *   behind one IP (CGNAT), so the IP limit is loose and the real limit is
  *   per Telegram user, counted after initData is verified
+ * - ceypassEmail/ceypassCode: the login dialog's two steps, per IP (CeyPass
+ *   also limits codes per email and tries per code)
  * - stats: the public member count (GET /stats/members), per IP; loose, as
  *   it's cached and the welcome screen reads it on every launch
  */
@@ -19,6 +21,8 @@ export const AUTH_RATE_LIMITS = {
   miniapp: 120,
   miniappUser: 10,
   passkey: 30,
+  ceypassEmail: 20,
+  ceypassCode: 30,
   stats: 60,
 } as const;
 

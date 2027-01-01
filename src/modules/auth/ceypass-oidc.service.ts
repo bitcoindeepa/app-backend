@@ -32,6 +32,14 @@ export function ceypassScopes(): string[] {
     .filter(Boolean);
 }
 
+/** What the login dialog and the profile box ask to see; the rest is asked when needed */
+const DIALOG_DETAILS = ['profile', 'contact', 'kyc.status'];
+
+export function ceypassDialogScopes(): string[] {
+  const allowed = ceypassScopes();
+  return DIALOG_DETAILS.filter((scope) => allowed.includes(scope));
+}
+
 /** Lets a member set a limit for payments from their CeyPass wallet */
 const WALLET_TRANSFER_SCOPE = 'wallet.transfer';
 
@@ -93,6 +101,22 @@ export class CeyPassConnectError extends LoginError {
   }
 }
 
+/** A CeyPass trip the login dialog or the profile box started */
+export interface DialogTrip {
+  /** The profile box's "Show my details": the member asking. Null: a login */
+  detailsFor: string | null;
+}
+
+/** A failed one: the browser goes back with `?ceypass=`, which those read */
+export class CeyPassDialogError extends LoginError {
+  constructor(
+    code: LoginErrorCode,
+    readonly trip: DialogTrip,
+  ) {
+    super(code);
+  }
+}
+
 /** CeyPass's origin (CEYPASS_URL, default https://pass.ceylon.cash) */
 export function ceypassOrigin(): string {
   return (process.env.CEYPASS_URL || DEFAULT_CEYPASS_URL).replace(/\/$/, '');
@@ -126,6 +150,8 @@ export interface CeyPassLoginResult {
   linkTelegramId: string | null;
   /** That connect may only renew the link they have (connectCeyPass) */
   linkSameOnly: boolean;
+  /** Set when the login dialog or the profile box started it */
+  dialog: DialogTrip | null;
 }
 
 /** A sign-in in progress, kept only in the browser's attempt cookie */
@@ -139,6 +165,7 @@ interface Attempt {
   /** That launch's Telegram account (null on the web) */
   linkTelegramId?: string | null;
   linkSameOnly?: boolean;
+  dialog?: DialogTrip | null;
   /** ms since the epoch */
   expiresAt: number;
 }
@@ -147,7 +174,7 @@ const sha256 = (value: string): Buffer =>
   createHash('sha256').update(value).digest();
 
 /** Bound into every sealed attempt, so nothing else we seal opens as one */
-const ATTEMPT_AAD = Buffer.from('ceypass_attempt.v1');
+const ATTEMPT_AAD = 'ceypass_attempt.v1';
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
 
@@ -192,19 +219,20 @@ export class CeyPassOidcService {
     return this.sealKey;
   }
 
-  private seal(attempt: Attempt): string {
+  /** Seals `value` for an HttpOnly cookie; only `unseal` with the same `purpose` opens it */
+  seal(value: object, purpose: string): string {
     const iv = randomBytes(IV_BYTES);
     const cipher = createCipheriv('aes-256-gcm', this.key(), iv);
-    cipher.setAAD(ATTEMPT_AAD);
+    cipher.setAAD(Buffer.from(purpose));
     const body = Buffer.concat([
-      cipher.update(JSON.stringify(attempt), 'utf8'),
+      cipher.update(JSON.stringify(value), 'utf8'),
       cipher.final(),
     ]);
     return Buffer.concat([iv, body, cipher.getAuthTag()]).toString('base64url');
   }
 
-  /** The attempt, or null for a missing, altered or foreign cookie */
-  private open(sealed: string | undefined): Attempt | null {
+  /** What was sealed, or null for a missing, altered or foreign cookie */
+  unseal(sealed: string | undefined, purpose: string): unknown {
     if (!sealed) return null;
     try {
       const raw = Buffer.from(sealed, 'base64url');
@@ -214,30 +242,34 @@ export class CeyPassOidcService {
         this.key(),
         raw.subarray(0, IV_BYTES),
       );
-      decipher.setAAD(ATTEMPT_AAD);
+      decipher.setAAD(Buffer.from(purpose));
       decipher.setAuthTag(raw.subarray(raw.length - TAG_BYTES));
       const json = Buffer.concat([
         decipher.update(raw.subarray(IV_BYTES, raw.length - TAG_BYTES)),
         decipher.final(),
       ]).toString('utf8');
-      const value = JSON.parse(json) as Partial<Attempt>;
-      if (
-        typeof value.state !== 'string' ||
-        typeof value.codeVerifier !== 'string' ||
-        typeof value.returnTo !== 'string' ||
-        typeof value.expiresAt !== 'number' ||
-        (value.linkUserId !== null && typeof value.linkUserId !== 'string') ||
-        (value.linkSessionId != null &&
-          typeof value.linkSessionId !== 'string') ||
-        (value.linkTelegramId != null &&
-          typeof value.linkTelegramId !== 'string')
-      ) {
-        return null;
-      }
-      return value as Attempt;
+      return JSON.parse(json) as unknown;
     } catch {
       return null;
     }
+  }
+
+  private open(sealed: string | undefined): Attempt | null {
+    const value = this.unseal(sealed, ATTEMPT_AAD) as Partial<Attempt> | null;
+    if (
+      !value ||
+      typeof value.state !== 'string' ||
+      typeof value.codeVerifier !== 'string' ||
+      typeof value.returnTo !== 'string' ||
+      typeof value.expiresAt !== 'number' ||
+      (value.linkUserId !== null && typeof value.linkUserId !== 'string') ||
+      (value.linkSessionId != null &&
+        typeof value.linkSessionId !== 'string') ||
+      (value.linkTelegramId != null && typeof value.linkTelegramId !== 'string')
+    ) {
+      return null;
+    }
+    return value as Attempt;
   }
 
   /** Forget the derived key (tests that change BETTER_AUTH_SECRET) */
@@ -279,6 +311,8 @@ export class CeyPassOidcService {
    * even to a member who allowed us before (to offer linking Telegram).
    * `switchAccount`: `prompt=login`, so CeyPass asks who is signing in even
    * when this browser is already signed in to a CeyPass account.
+   * `dialog`: started by the login dialog or the profile box, which ask for
+   * less (ceypassDialogScopes).
    */
   start(params: {
     returnTo: unknown;
@@ -289,13 +323,14 @@ export class CeyPassOidcService {
     codeVerifier?: string;
     forceConsent?: boolean;
     switchAccount?: boolean;
+    dialog?: DialogTrip;
   }): CeyPassLoginStart {
     if (!this.isConfigured()) throw new LoginError('not_configured');
     const state = randomBytes(32).toString('base64url');
     const codeVerifier = params.codeVerifier ?? newCodeVerifier();
     const codeChallenge = codeChallengeOf(codeVerifier);
 
-    const attempt = this.seal({
+    const sealed: Attempt = {
       state,
       codeVerifier,
       returnTo: safeReturnTo(params.returnTo),
@@ -303,14 +338,19 @@ export class CeyPassOidcService {
       linkSessionId: params.linkSessionId ?? null,
       linkTelegramId: params.linkTelegramId ?? null,
       linkSameOnly: params.linkSameOnly === true,
+      dialog: params.dialog ?? null,
       expiresAt: Date.now() + LOGIN_ATTEMPT_TTL_MS,
-    });
+    };
+    const attempt = this.seal(sealed, ATTEMPT_AAD);
 
     const url = new URL(`${this.baseUrl()}/api/auth/oauth2/authorize`);
     url.searchParams.set('client_id', this.clientId as string);
     url.searchParams.set('redirect_uri', this.redirectUri() as string);
     url.searchParams.set('response_type', 'code');
-    url.searchParams.set('scope', ceypassWebScopes().join(' '));
+    const scopes = params.dialog
+      ? ['openid', ...ceypassDialogScopes()]
+      : ceypassWebScopes();
+    url.searchParams.set('scope', scopes.join(' '));
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
@@ -333,6 +373,12 @@ export class CeyPassOidcService {
     try {
       return await this.finish(attempt, params);
     } catch (error) {
+      if (attempt?.dialog) {
+        throw new CeyPassDialogError(
+          error instanceof LoginError ? error.code : 'exchange_failed',
+          attempt.dialog,
+        );
+      }
       // A connect goes back to where it started, whatever went wrong
       if (attempt?.linkUserId) {
         throw new CeyPassConnectError(
@@ -378,6 +424,7 @@ export class CeyPassOidcService {
       linkSessionId: attempt.linkSessionId ?? null,
       linkTelegramId: attempt.linkTelegramId ?? null,
       linkSameOnly: attempt.linkSameOnly === true,
+      dialog: attempt.dialog ?? null,
     };
   }
 

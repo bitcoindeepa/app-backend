@@ -15,6 +15,8 @@ const user = (over: Partial<CeyPassUser> = {}): CeyPassUser => ({
   linkId: 'lnk_abcdefgh',
   email: 'nimal@example.com',
   name: 'Nimal Perera',
+  picture: null,
+  sharesProfile: true,
   ...over,
 });
 const kyc = (over: Partial<CeyPassKyc> = {}): CeyPassKyc => ({
