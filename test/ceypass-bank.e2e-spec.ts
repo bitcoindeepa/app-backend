@@ -635,6 +635,24 @@ describe('Bank accounts through CeyPass (e2e)', () => {
     );
   });
 
+  it("doesn't show the member CeyPay's own error", async () => {
+    await link();
+    answers['GET /v1/bank-account/list'] = [list(BAC_1())];
+    answers['GET /v1/bank-account/bac_1/payout-detail'] = [
+      detail('bac_1', '1234567890'),
+    ];
+    ctx.ceyPay.addBankAccount.mockRejectedValueOnce(
+      new Error('CeyPay request failed: internal detail (HTTP 500)'),
+    );
+    const res = await asUser(ctx, USER)
+      .post('/bank-accounts/ceypass/bac_1')
+      .expect(502);
+    expect(res.body.message).toBe(
+      "We couldn't set up this account right now. Try again in a few minutes, or contact support if it keeps happening.",
+    );
+    expect(await rows()).toHaveLength(0);
+  });
+
   it("never registers a payout detail that isn't the account CeyPass lists", async () => {
     await link();
     answers['GET /v1/bank-account/list'] = [list(BAC_1()), list(BAC_1())];

@@ -867,13 +867,18 @@ export class BankAccountService implements OnModuleInit {
       });
       return bank.userBankId;
     } catch (error) {
-      // What the ID lacks is for us (the log), not for the member
+      // Why is for us (the log), not for the member
+      this.logger.warn(
+        `CeyPass account ${account.id} of ${userId} not registered: ${errorMessage(error)}`,
+      );
       if (error instanceof UnprocessableEntityException) {
-        this.logger.warn(
-          `CeyPass account ${account.id} of ${userId} not registered: ${errorMessage(error)}`,
-        );
         throw new UnprocessableEntityException(
           "We couldn't set up payouts with your verified ID. Please contact support.",
+        );
+      }
+      if (error instanceof BadGatewayException) {
+        throw new BadGatewayException(
+          "We couldn't set up this account right now. Try again in a few minutes, or contact support if it keeps happening.",
         );
       }
       throw error;
