@@ -860,12 +860,25 @@ export class BankAccountService implements OnModuleInit {
       id: string;
       ceypay_user_id: string | null;
     }>('id', 'ceypay_user_id');
-    const bank = await this.ceyPayBankFor(user, {
-      bankCode: account.bankCode,
-      accountNumber: detail.accountNumber,
-      accountName: account.holderName,
-    });
-    return bank.userBankId;
+    try {
+      const bank = await this.ceyPayBankFor(user, {
+        bankCode: account.bankCode,
+        accountNumber: detail.accountNumber,
+        accountName: account.holderName,
+      });
+      return bank.userBankId;
+    } catch (error) {
+      // What the ID lacks is for us (the log), not for the member
+      if (error instanceof UnprocessableEntityException) {
+        this.logger.warn(
+          `CeyPass account ${account.id} of ${userId} not registered: ${errorMessage(error)}`,
+        );
+        throw new UnprocessableEntityException(
+          "We couldn't set up payouts with your verified ID. Please contact support.",
+        );
+      }
+      throw error;
+    }
   }
 
   /** No verified account left on CeyPass: nothing is chosen (unless a sale on it is in flight). */

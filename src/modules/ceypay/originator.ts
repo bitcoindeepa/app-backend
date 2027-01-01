@@ -242,6 +242,22 @@ export function originatorFromDecision(
 }
 
 /**
+ * CeyPass's nationality code, which is null when Didit read none off the
+ * card. Its `nationality` is the issuing country's name, so it stands in only
+ * for a Sri Lankan identity card: those are issued to citizens only.
+ */
+function ceyPassNationality(
+  profile: NonNullable<CeyPassKyc['profile']>,
+  document: NonNullable<CeyPassKyc['document']>,
+): string | null {
+  if (text(profile.nationalityCode)) return alpha2(profile.nationalityCode);
+  const sriLankanId =
+    text(document.type) === 'Identity Card' &&
+    text(profile.nationality) === 'Sri Lanka';
+  return sriLankanId ? 'LK' : null;
+}
+
+/**
  * The originator record for a member whose KYC CeyPass runs, from its
  * GET /v1/kyc (kyc.profile + kyc.document, and kyc.address; the ID number is
  * read for this call only, never stored). The address is the ID's, else the
@@ -262,7 +278,7 @@ export function originatorFromCeyPass(
   }
   const fullName = text(kyc.profile.fullName);
   const dateOfBirth = text(kyc.profile.dateOfBirth);
-  const nationality = alpha2(kyc.profile.nationalityCode);
+  const nationality = ceyPassNationality(kyc.profile, kyc.document);
   const address = addressOf(
     { formatted_address: kyc.address ?? null },
     profile,

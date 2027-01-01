@@ -196,6 +196,41 @@ describe('originatorFromCeyPass', () => {
     });
   });
 
+  it('takes a Sri Lankan identity card without a nationality code as Sri Lankan, and nothing else', () => {
+    const record = (
+      type: string,
+      nationality: string | null,
+      nationalityCode: string | null = null,
+    ) =>
+      originatorFromCeyPass(
+        kyc({
+          profile: {
+            fullName: 'Nimal Perera',
+            dateOfBirth: '1990-01-15',
+            nationality,
+            nationalityCode,
+          },
+          document: { type, number: '199012345678' },
+        }),
+        profile,
+      );
+    expect(record('Identity Card', 'Sri Lanka').nationality).toBe('LK');
+    // A code that was read always wins, also one we can't map
+    expect(record('Identity Card', 'Sri Lanka', 'IND').nationality).toBe('IN');
+    expect(() => record('Identity Card', 'Sri Lanka', 'XXX')).toThrow(
+      'nationality (XXX)',
+    );
+    // Elsewhere the issuing country isn't the holder's nationality
+    for (const [type, country] of [
+      ['Passport', 'Sri Lanka'],
+      ['Residence Permit', 'Sri Lanka'],
+      ['Identity Card', 'India'],
+      ['Identity Card', null],
+    ] as const) {
+      expect(() => record(type, country)).toThrow('nationality (none)');
+    }
+  });
+
   it("uses the member's own address only when the ID has none", () => {
     const k = kyc();
     k.address = null;
@@ -212,6 +247,7 @@ describe('originatorFromCeyPass', () => {
       originatorFromCeyPass(kyc({ document: undefined }), profile),
     ).toThrow(OriginatorUnavailableError);
     const k = kyc();
+    k.profile!.nationality = null;
     k.profile!.nationalityCode = null;
     k.profile!.dateOfBirth = null;
     expect(() => originatorFromCeyPass(k, profile)).toThrow(
