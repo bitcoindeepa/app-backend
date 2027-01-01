@@ -55,6 +55,8 @@ export interface MemberKyc {
   rejection_reason: string | null;
   /** The name on their ID, once approved (bank account name check) */
   full_name: string | null;
+  /** They don't let us see it: CeyPass has to ask them before one is started */
+  not_shared?: true;
 }
 
 /** What we cache of a CeyPass read: never the address or document */
@@ -112,7 +114,7 @@ export class CeyPassKycService {
         message: 'Verification is not available right now. Try again soon.',
       });
     }
-    if (!cached) return notStarted();
+    if (!cached) return { ...notStarted(), not_shared: true };
     const approved = cached.status === KycStatus.APPROVED;
     return {
       status: cached.status,

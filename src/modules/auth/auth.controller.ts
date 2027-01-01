@@ -88,6 +88,7 @@ import {
   CeyPassConnectError,
   CeyPassDialogError,
   CeyPassOidcService,
+  dialogTripOfState,
   type DialogTrip,
   codeChallengeOf,
   newCodeVerifier,
@@ -610,7 +611,8 @@ export class AuthController {
     // A connect goes back to where it started, whatever goes wrong after
     // CeyPass answered (e.g. the database down): not to the sign-in screen
     let connectReturnTo: string | undefined;
-    let dialog: DialogTrip | undefined;
+    // Until the attempt is opened: a trip that took too long has none
+    let dialog = dialogTripOfState(state);
     try {
       await this.rateLimiter.hit('callback', clientIp(req));
       const login = await this.ceypass.callback({

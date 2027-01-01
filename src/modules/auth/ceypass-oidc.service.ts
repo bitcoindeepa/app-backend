@@ -107,6 +107,20 @@ export interface DialogTrip {
   detailsFor: string | null;
 }
 
+/**
+ * Which trip a `state` is from, for where to send the browser when its
+ * attempt cookie is gone (it took over 10 minutes). Anyone can write one, so
+ * it says nothing about who is asking.
+ */
+export function dialogTripOfState(state: unknown): DialogTrip | undefined {
+  if (typeof state !== 'string') return undefined;
+  if (state.startsWith(DIALOG_STATE.login)) return { detailsFor: null };
+  if (state.startsWith(DIALOG_STATE.details)) return { detailsFor: 'unknown' };
+  return undefined;
+}
+
+const DIALOG_STATE = { login: 'dialog.', details: 'details.' };
+
 /** A failed one: the browser goes back with `?ceypass=`, which those read */
 export class CeyPassDialogError extends LoginError {
   constructor(
@@ -326,7 +340,10 @@ export class CeyPassOidcService {
     dialog?: DialogTrip;
   }): CeyPassLoginStart {
     if (!this.isConfigured()) throw new LoginError('not_configured');
-    const state = randomBytes(32).toString('base64url');
+    const prefix = params.dialog
+      ? DIALOG_STATE[params.dialog.detailsFor ? 'details' : 'login']
+      : '';
+    const state = prefix + randomBytes(32).toString('base64url');
     const codeVerifier = params.codeVerifier ?? newCodeVerifier();
     const codeChallenge = codeChallengeOf(codeVerifier);
 

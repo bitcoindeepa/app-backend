@@ -273,7 +273,13 @@ describe('CeyPass login dialog and profile box (e2e)', () => {
     });
     const code = await typeCode();
     const step = cookieFrom(code, 'ceypass_dialog')!;
-    await post('allow', {}, step).expect(401);
+    // Refused by a guard, still in the shape the dialog reads
+    expect((await post('allow', {}, step).expect(401)).body).toMatchObject({
+      error: 'consent_token_not_found',
+    });
+    expect((await post('code', {}).expect(400)).body).toMatchObject({
+      error: 'invalid_request',
+    });
     const other = await webSession(OTHER_USER, OTHER_LINK);
     await post('allow', {}, `${other}; ${step}`).expect(404);
     await post('allow', {}, other).expect(404);
@@ -378,6 +384,29 @@ describe('CeyPass login dialog and profile box (e2e)', () => {
       });
       expect(denied.headers.location).toBe(`${APP}/?ceypass=denied`);
       expect(cookieFrom(denied, 'sid')).toBeUndefined();
+    });
+
+    it('a trip that took too long, or too many of them, failed', async () => {
+      mockCeyPass({});
+      const session = await webSession(USER);
+      const expired = async (method: string) => {
+        const trip = await start(method, session);
+        // The browser dropped the cookie after 10 minutes
+        return (await back({ ...trip, attempt: undefined })).headers.location;
+      };
+      expect(await expired('ceypass')).toBe(`${APP}/?ceypass=failed`);
+      expect(await expired('details')).toBe(
+        `${APP}/dashboard/profile?ceypass=failed`,
+      );
+
+      const trip = await start('ceypass');
+      jest.spyOn(Date, 'now').mockReturnValue(Date.now());
+      for (let i = 0; i < AUTH_RATE_LIMITS.callback; i++) {
+        await http().get('/auth/ceypass/callback').expect(302);
+      }
+      const limited = await back(trip);
+      expect(limited.headers.location).toBe(`${APP}/?ceypass=failed`);
+      expect(cookieFrom(limited, 'sid')).toBeUndefined();
     });
 
     it('"Show my details" keeps the session, and only for their own CeyPass', async () => {

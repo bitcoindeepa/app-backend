@@ -11,6 +11,7 @@ import {
   Post,
   Req,
   Res,
+  UseFilters,
   UseGuards,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
@@ -26,6 +27,7 @@ import {
   CeyPassOidcService,
   ceypassDialogScopes,
 } from './ceypass-oidc.service';
+import { CeyPassDialogErrorFilter } from './ceypass-dialog-error.filter';
 import { CeyPassWebLoginService } from './ceypass-web-login.service';
 import {
   ConditionalAuthGuard,
@@ -60,6 +62,7 @@ const STEP_PURPOSE = 'ceypass_dialog.v1';
  * `{ error, attempts_left?, retry_after? }`.
  */
 @Controller('auth/ceypass')
+@UseFilters(CeyPassDialogErrorFilter)
 export class CeyPassDialogController {
   private readonly logger = new Logger(CeyPassDialogController.name);
 
