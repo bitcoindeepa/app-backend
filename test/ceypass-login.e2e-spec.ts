@@ -928,6 +928,59 @@ describe('Sign in with CeyPass (e2e)', () => {
     );
   });
 
+  it('a Mini App connect that began on the web ("Link your Telegram wallet") ends on the go-back-to-the-web page', async () => {
+    const token = ctx.tokenFor(USER);
+    const DONE = `${APP}/ceypass-connected?from=web`;
+    const connectLink = async () =>
+      new URL(
+        (
+          await http()
+            .post('/auth/ceypass/connect')
+            .set('Authorization', `Bearer ${token}`)
+            .send({
+              init_data: signedInitData(USER, { start_param: 'wl_ticket' }),
+              in_browser: true,
+            })
+            .expect(200)
+        ).body.url,
+      );
+
+    const link = await connectLink();
+    const start = await openInBrowser(http, link);
+    const again = await http()
+      .get(link.pathname + link.search)
+      .expect(302);
+    expect(again.headers.location).toBe(
+      `${DONE}&ceypass_error=attempt_expired`,
+    );
+    mockCeyPass(idToken());
+    const back = await http()
+      .get('/auth/ceypass/callback')
+      .query({
+        code: 'the-code',
+        state: new URL(start.headers.location).searchParams.get('state'),
+      })
+      .set('Cookie', cookieFrom(start, 'ceypass_attempt')!)
+      .expect(302);
+    expect(back.headers.location).toBe(`${DONE}&ceypass=connected`);
+
+    // Logged out meanwhile: that page too, not the sign-in screen
+    const late = await openInBrowser(http, await connectLink());
+    await http()
+      .post('/auth/logout')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(204);
+    const lateBack = await http()
+      .get('/auth/ceypass/callback')
+      .query({
+        code: 'the-code',
+        state: new URL(late.headers.location).searchParams.get('state'),
+      })
+      .set('Cookie', cookieFrom(late, 'ceypass_attempt')!)
+      .expect(302);
+    expect(lateBack.headers.location).toBe(`${DONE}&ceypass_error=signed_out`);
+  });
+
   it('a connect from the "Telegram removed" gate that leaves Telegram off their CeyPass says so', async () => {
     process.env.CEYPASS_API_KEY =
       'ak_live_0123456789abcdef.sk_live_test-secret';
