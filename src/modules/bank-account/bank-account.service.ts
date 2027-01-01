@@ -872,6 +872,19 @@ export class BankAccountService implements OnModuleInit {
         `CeyPass account ${account.id} of ${userId} not registered: ${errorMessage(error)}`,
       );
       if (error instanceof UnprocessableEntityException) {
+        // Every read of their list tries again, so once a day per member
+        if (
+          await this.redisService.setIfAbsent(
+            `dca:alert:payout-id:${userId}`,
+            24 * 60 * 60,
+          )
+        ) {
+          await this.telegramLogger.logAlert(
+            'Bank account',
+            `A member can't set a payout account, so they can't sell. ${errorMessage(error)}`,
+            { level: 'stopped', fields: [userField(userId)] },
+          );
+        }
         throw new UnprocessableEntityException(
           "We couldn't set up payouts with your verified ID. Please contact support.",
         );

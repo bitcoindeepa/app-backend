@@ -615,6 +615,9 @@ describe('Bank accounts through CeyPass (e2e)', () => {
         detail('bac_1', '1234567890'),
       ];
     };
+    const alert = jest
+      .spyOn(ctx.app.get(TelegramLoggerService), 'logAlert')
+      .mockResolvedValue(undefined);
     prepare('Passport');
     const refused = await asUser(ctx, USER)
       .post('/bank-accounts/ceypass/bac_1')
@@ -623,6 +626,17 @@ describe('Bank accounts through CeyPass (e2e)', () => {
       "We couldn't set up payouts with your verified ID. Please contact support.",
     );
     expect(ctx.ceyPay.addBankAccount).not.toHaveBeenCalled();
+
+    // Support hears about it once, though every read of the list tries again
+    prepare('Passport');
+    await picker();
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert).toHaveBeenCalledWith(
+      'Bank account',
+      expect.stringContaining('nationality'),
+      expect.objectContaining({ level: 'stopped' }),
+    );
+    alert.mockRestore();
 
     // Just reading the list chooses it: the app's home step ticks by itself
     prepare('Identity Card');
